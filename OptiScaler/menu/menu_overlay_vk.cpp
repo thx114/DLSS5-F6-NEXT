@@ -13,19 +13,29 @@
 // https://gist.github.com/mem99/0ec31ca302927457f86b1d6756aaa8c4
 // Need to check resize & recreate fixes
 
-static bool _isInited = false;
-
 static bool _vulkanObjectsCreated = false;
-static std::mutex _vkCleanMutex;
 static std::mutex _vkPresentMutex;
+static VkSwapchainKHR _menuSwapchain = VK_NULL_HANDLE;
+struct PendingMenuChain
+{
+    VkDevice device{};
+    VkPhysicalDevice physical{};
+    VkInstance instance{};
+    HWND window{};
+    VkSwapchainKHR chain{};
+    VkSwapchainCreateInfoKHR description{};
+};
+static PendingMenuChain pendingMenu;
+static bool ownerAbandoned = false;
+static bool ReleaseVulkanObjects();
 
 // imgui stuff
 struct ImGui_ImplVulkan_InitInfo _ImVulkan_Info = {};
-struct ImGui_ImplVulkanH_Frame* _ImVulkan_Frames = VK_NULL_HANDLE;
-static VkSemaphore* _ImVulkan_Semaphores = VK_NULL_HANDLE;
+static std::vector<ImGui_ImplVulkanH_Frame> _ImVulkan_Frames;
+static std::vector<VkSemaphore> _ImVulkan_Semaphores;
+static std::vector<VkPipelineStageFlags> menuWaitStages;
 static VkRenderPass _vkRenderPass = VK_NULL_HANDLE;
 static uint32_t _scImageCount;
-static ULONG64 _frameCount;
 
 // ImGui's renderer backend is the Vulkan one. Not a given: with the frame-generation bridge (native/VkPresentBridge.h)
 // the menu moves to the D3D12 swapchain and its backend, and when the game then makes a swapchain the bridge does not
@@ -59,29 +69,20 @@ static void SetVkObjectName(VkDevice device, VkInstance instance, VkObjectType o
 }
 
 static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance instance, HWND hwnd,
-                                const VkSwapchainCreateInfoKHR* pCreateInfo, VkSwapchainKHR* pSwapchain)
+                                const VkSwapchainCreateInfoKHR* pCreateInfo, VkSwapchainKHR* pSwapchain,
+                                VkQueue queue, uint32_t queueFamily)
 {
     LOG_FUNC();
 
-    if (device == VK_NULL_HANDLE || pCreateInfo == nullptr || *pSwapchain == VK_NULL_HANDLE)
+    if (device == VK_NULL_HANDLE || pCreateInfo == nullptr || !pSwapchain || *pSwapchain == VK_NULL_HANDLE)
     {
         LOG_WARN(
             "device({0:X}) == VK_NULL_HANDLE || pCreateInfo({1:X}) == nullptr || *pSwapchain({2:X}) == VK_NULL_HANDLE",
-            (UINT64) device, (UINT64) pCreateInfo, (UINT64) *pSwapchain);
+            (UINT64) device, (UINT64) pCreateInfo, pSwapchain ? (UINT64)*pSwapchain : 0);
         return;
     }
 
-    if (_vulkanObjectsCreated)
-    {
-        LOG_DEBUG("_vulkanObjectsCreated, releasing objects");
-
-        if (VulkanBackendIsUp())
-            ImGui_ImplVulkan_Shutdown(false);
-
-        MenuOverlayVk::DestroyVulkanObjects(false);
-
-        _vulkanObjectsCreated = false;
-    }
+    if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendRendererUserData && !VulkanBackendIsUp()) return;
 
     // Initialize ImGui
     if (!MenuOverlayBase::IsInited() || MenuOverlayBase::Handle() != hwnd)
@@ -107,8 +108,9 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
         return;
     }
 
-    VkImage images[8];
-    result = vkGetSwapchainImagesKHR(device, *pSwapchain, &_scImageCount, images);
+    if (_scImageCount < 2) return;
+    std::vector<VkImage> images(_scImageCount);
+    result = vkGetSwapchainImagesKHR(device, *pSwapchain, &_scImageCount, images.data());
     if (result != VK_SUCCESS)
     {
         LOG_ERROR("vkGetSwapchainImagesKHR error: {0:X}", (UINT) result);
@@ -117,63 +119,28 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
 
     // Alloc ImGui frame structure/semaphores for every image.
     // For convenience, I am using ImGui_ImplVulkanH_Frame in imgui_impl_vulkan.h
-    if (!_vulkanObjectsCreated)
-    {
-        _ImVulkan_Frames = (ImGui_ImplVulkanH_Frame*) IM_ALLOC(sizeof(ImGui_ImplVulkanH_Frame) * _scImageCount);
-        _ImVulkan_Semaphores = (VkSemaphore*) IM_ALLOC(sizeof(VkSemaphore) * _scImageCount);
-    }
-
-    // Select queue family.
-    uint32_t queueFamily = 0;
-    {
-        // get count
-        uint32_t count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &count, NULL);
-
-        // get queues
-        if (count > 0)
-        {
-            VkQueueFamilyProperties queues[8];
-            vkGetPhysicalDeviceQueueFamilyProperties(pd, &count, queues);
-
-            // find graphic queue
-            for (uint32_t i = 0; i < count; i++)
-            {
-                if (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
-                {
-                    queueFamily = i;
-                    break;
-                }
-            }
-        }
-        else
-        {
-            LOG_WARN("PD Queue property count is 0!");
-            return;
-        }
-    }
-
-    // Get device queue
-    VkQueue queue;
-    vkGetDeviceQueue(device, queueFamily, 0, &queue);
+    _ImVulkan_Frames.resize(_scImageCount);
+    _ImVulkan_Semaphores.resize(_scImageCount);
+    _ImVulkan_Info.Device = device;
+    _menuSwapchain = *pSwapchain;
 
     // Create the render pool
-    VkDescriptorPool pool = VK_NULL_HANDLE;
     {
         VkDescriptorPoolSize sampler_pool_size = {};
         sampler_pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        sampler_pool_size.descriptorCount = 8; // required by ImGui 1.92
+        sampler_pool_size.descriptorCount = 128; // fonts + user preview textures (ImGui 1.92)
 
         VkDescriptorPoolCreateInfo desc_pool_info = {};
         desc_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         desc_pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        desc_pool_info.maxSets = 8;
+        desc_pool_info.maxSets = 128;
         desc_pool_info.poolSizeCount = 1;
         desc_pool_info.pPoolSizes = &sampler_pool_size;
 
-        result = vkCreateDescriptorPool(device, &desc_pool_info, NULL, &pool);
+        result = vkCreateDescriptorPool(device, &desc_pool_info, NULL, &_ImVulkan_Info.DescriptorPool);
         if (result != VK_SUCCESS)
         {
+            _ImVulkan_Info.DescriptorPool = VK_NULL_HANDLE;
             LOG_ERROR("vkCreateDescriptorPool error: {0:X}", (UINT) result);
             return;
         }
@@ -221,6 +188,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
         result = vkCreateRenderPass(device, &render_pass_info, NULL, &_vkRenderPass);
         if (result != VK_SUCCESS)
         {
+            _vkRenderPass = VK_NULL_HANDLE;
             LOG_ERROR("vkCreateRenderPass error: {0:X}", (UINT) result);
             return;
         }
@@ -250,6 +218,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkCreateImageView(device, &info, NULL, &fd->BackbufferView);
             if (result != VK_SUCCESS)
             {
+                fd->BackbufferView = VK_NULL_HANDLE;
                 LOG_ERROR("vkCreateImageView error: {0:X}", (UINT) result);
                 return;
             }
@@ -282,6 +251,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkCreateFramebuffer(device, &info, NULL, &fd->Framebuffer);
             if (result != VK_SUCCESS)
             {
+                fd->Framebuffer = VK_NULL_HANDLE;
                 LOG_ERROR("vkCreateFramebuffer error: {0:X}", (UINT) result);
                 return;
             }
@@ -306,6 +276,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkCreateCommandPool(device, &info, NULL, &fd->CommandPool);
             if (result != VK_SUCCESS)
             {
+                fd->CommandPool = VK_NULL_HANDLE;
                 LOG_ERROR("vkCreateCommandPool error: {0:X}", (UINT) result);
                 return;
             }
@@ -325,6 +296,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkAllocateCommandBuffers(device, &info, &fd->CommandBuffer);
             if (result != VK_SUCCESS)
             {
+                fd->CommandBuffer = VK_NULL_HANDLE;
                 LOG_ERROR("vkAllocateCommandBuffers error: {0:X}", (UINT) result);
                 return;
             }
@@ -342,6 +314,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkCreateFence(device, &info, NULL, &fd->Fence);
             if (result != VK_SUCCESS)
             {
+                fd->Fence = VK_NULL_HANDLE;
                 LOG_ERROR("vkCreateFence error: {0:X}", (UINT) result);
                 return;
             }
@@ -357,6 +330,7 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
             result = vkCreateSemaphore(device, &info, NULL, fsd);
             if (result != VK_SUCCESS)
             {
+                *fsd = VK_NULL_HANDLE;
                 LOG_ERROR("vkCreateSemaphore error: {0:X}", (UINT) result);
                 return;
             }
@@ -374,9 +348,8 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
         _ImVulkan_Info.Device = device;
         _ImVulkan_Info.QueueFamily = queueFamily;
         _ImVulkan_Info.Queue = queue;
-        _ImVulkan_Info.DescriptorPool = pool;
         _ImVulkan_Info.Subpass = 0;
-        _ImVulkan_Info.MinImageCount = pCreateInfo->minImageCount;
+        _ImVulkan_Info.MinImageCount = std::max(2u, pCreateInfo->minImageCount);
         _ImVulkan_Info.ImageCount = _scImageCount;
         _ImVulkan_Info.Allocator = NULL;
         _ImVulkan_Info.RenderPass = _vkRenderPass;
@@ -396,55 +369,6 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
         if (!initResult)
             return;
 
-        // Upload Fonts
-        // Use any command queue
-        VkCommandPool command_pool = _ImVulkan_Frames[0].CommandPool;
-        VkCommandBuffer command_buffer = _ImVulkan_Frames[0].CommandBuffer;
-        result = vkResetCommandPool(device, command_pool, 0);
-        if (result != VK_SUCCESS)
-        {
-            LOG_ERROR("vkBeginCommandBuffer error: {0:X}", (UINT) result);
-            return;
-        }
-
-        VkCommandBufferBeginInfo begin_info = {};
-        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin_info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        result = vkBeginCommandBuffer(command_buffer, &begin_info);
-        if (result != VK_SUCCESS)
-        {
-            LOG_ERROR("vkBeginCommandBuffer error: {0:X}", (UINT) result);
-            return;
-        }
-
-        // initResult = ImGui_ImplVulkan_CreateFontsTexture();
-        // LOG_DEBUG("ImGui_ImplVulkan_CreateFontsTexture result: {}", initResult);
-
-        VkSubmitInfo end_info = {};
-        end_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        end_info.commandBufferCount = 1;
-        end_info.pCommandBuffers = &command_buffer;
-
-        result = vkEndCommandBuffer(command_buffer);
-        if (result != VK_SUCCESS)
-        {
-            LOG_ERROR("vkEndCommandBuffer error: {0:X}", (UINT) result);
-            return;
-        }
-
-        result = vkQueueSubmit(queue, 1, &end_info, VK_NULL_HANDLE);
-        if (result != VK_SUCCESS)
-        {
-            LOG_ERROR("vkQueueSubmit error: {0:X}", (UINT) result);
-            return;
-        }
-
-        result = vkDeviceWaitIdle(device);
-        if (result != VK_SUCCESS)
-        {
-            LOG_ERROR("vkDeviceWaitIdle error: {0:X}", (UINT) result);
-            return;
-        }
     }
 
     _vulkanObjectsCreated = true;
@@ -452,31 +376,21 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
     LOG_FUNC_RESULT(_vulkanObjectsCreated);
 }
 
-void MenuOverlayVk::DestroyVulkanObjects(bool shutdown)
+static bool ReleaseVulkanObjects()
 {
-    State::Instance().menuOverlayIsVulkan = false;
+    if (ownerAbandoned) return false;
     if (_ImVulkan_Info.Device == VK_NULL_HANDLE)
-        return;
+        return true;
 
-    if (!shutdown)
-        LOG_FUNC();
-
-    _vkCleanMutex.lock();
-
-    auto result = vkDeviceWaitIdle(_ImVulkan_Info.Device);
-    if (result != VK_SUCCESS && !shutdown)
-        LOG_WARN("vkDeviceWaitIdle error: {0:X}", (UINT) result);
-
-    if (shutdown)
+    auto result = _ImVulkan_Info.Queue ? vkQueueWaitIdle(_ImVulkan_Info.Queue) : VK_SUCCESS;
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
     {
-        if (_vkRenderPass)
-            vkDestroyRenderPass(_ImVulkan_Info.Device, _vkRenderPass, VK_NULL_HANDLE);
-
-        if (_ImVulkan_Info.DescriptorPool)
-            vkDestroyDescriptorPool(_ImVulkan_Info.Device, _ImVulkan_Info.DescriptorPool, VK_NULL_HANDLE);
+        LOG_WARN("Vulkan menu queue retirement unconfirmed: {0:X}", (UINT) result);
+        return false;
     }
+    if (VulkanBackendIsUp()) ImGui_ImplVulkan_Shutdown(false);
 
-    for (uint32_t i = 0; i < _ImVulkan_Info.ImageCount; i++)
+    for (size_t i = 0; i < _ImVulkan_Frames.size(); i++)
     {
         ImGui_ImplVulkanH_Frame* fd = &_ImVulkan_Frames[i];
 
@@ -498,17 +412,13 @@ void MenuOverlayVk::DestroyVulkanObjects(bool shutdown)
             fd->CommandPool = VK_NULL_HANDLE;
         }
 
-        if (fd->BackbufferView != VK_NULL_HANDLE)
-        {
-            vkDestroyImageView(_ImVulkan_Info.Device, fd->BackbufferView, VK_NULL_HANDLE);
-            fd->BackbufferView = VK_NULL_HANDLE;
-        }
-
         if (fd->Framebuffer != VK_NULL_HANDLE)
         {
             vkDestroyFramebuffer(_ImVulkan_Info.Device, fd->Framebuffer, VK_NULL_HANDLE);
             fd->Framebuffer = VK_NULL_HANDLE;
         }
+        if (fd->BackbufferView != VK_NULL_HANDLE)
+            vkDestroyImageView(_ImVulkan_Info.Device, fd->BackbufferView, VK_NULL_HANDLE);
 
         if (_ImVulkan_Semaphores[i] != VK_NULL_HANDLE)
         {
@@ -517,35 +427,66 @@ void MenuOverlayVk::DestroyVulkanObjects(bool shutdown)
         }
     }
 
+    if (_vkRenderPass) vkDestroyRenderPass(_ImVulkan_Info.Device, _vkRenderPass, nullptr);
+    if (_ImVulkan_Info.DescriptorPool) vkDestroyDescriptorPool(_ImVulkan_Info.Device, _ImVulkan_Info.DescriptorPool, nullptr);
     _ImVulkan_Info = {};
-
-    _vkCleanMutex.unlock();
+    _vkRenderPass = VK_NULL_HANDLE;
+    _menuSwapchain = VK_NULL_HANDLE;
+    _ImVulkan_Frames.clear();
+    _ImVulkan_Semaphores.clear();
+    _scImageCount = 0;
+    _vulkanObjectsCreated = false;
+    State::Instance().menuOverlayIsVulkan = false;
+    return true;
 }
 
-bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
+void MenuOverlayVk::ReleaseOwner(VkDevice device, VkSwapchainKHR chain)
+{
+    std::lock_guard lock(_vkPresentMutex);
+    if (pendingMenu.device == device && (!chain || chain == pendingMenu.chain)) pendingMenu = {};
+    if (device && _ImVulkan_Info.Device == device && (!chain || chain == _menuSwapchain) && !ReleaseVulkanObjects())
+    {
+        _vulkanObjectsCreated = false;
+        State::Instance().menuOverlayIsVulkan = false;
+        ownerAbandoned = true;
+    }
+}
+
+bool MenuOverlayVk::QueuePresent(VkDevice device, VkQueue queue, uint32_t family, VkPresentInfoKHR* pPresentInfo, std::unique_lock<std::mutex>& lease)
 {
     LOG_FUNC();
 
-    if (!_vulkanObjectsCreated)
+    std::unique_lock lock(_vkPresentMutex);
+    if (ownerAbandoned || pPresentInfo->swapchainCount != 1 || !queue || family == UINT32_MAX) return true;
+    const auto chain = pPresentInfo->pSwapchains[0];
+    if (pendingMenu.chain == chain && pendingMenu.device == device)
+    {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pendingMenu.physical, &count, nullptr);
+        if (family >= count) return true;
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(pendingMenu.physical, &count, families.data());
+        if (family >= count || !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) return true;
+        auto pending = std::exchange(pendingMenu, PendingMenuChain{});
+        CreateVulkanObjects(device, pending.physical, pending.instance, pending.window, &pending.description, &pending.chain, queue, family);
+        if (_vulkanObjectsCreated) MenuOverlayBase::VulkanReady();
+        else ReleaseVulkanObjects();
+    }
+    if (!_vulkanObjectsCreated || chain != _menuSwapchain || queue != _ImVulkan_Info.Queue)
         return true;
 
     if (!MenuOverlayBase::IsInited() || _ImVulkan_Info.Device == VK_NULL_HANDLE)
         return true;
 
-    if (pPresentInfo->swapchainCount == 0)
-        return false;
-
-    // std::lock_guard<std::mutex> lock(_vkPresentMutex);
     LOG_DEBUG("rendering menu, swapchain count: {0}", pPresentInfo->swapchainCount);
 
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
 
-    _frameCount++;
-
     {
-        auto semaphoreIndex = _frameCount % _scImageCount;
+        const auto semaphoreIndex = pPresentInfo->pImageIndices[0];
+        if (semaphoreIndex >= _scImageCount) return true;
 
         ImGui_ImplVulkan_NewFrame();
 
@@ -554,20 +495,35 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
         if (MenuOverlayBase::RenderMenu())
         {
+            ImGui::Render();
             if (State::Instance().delayMenuRenderBy == 0)
             {
+                auto* data = ImGui::GetDrawData();
+                if (!data) return true;
+                if (data->Textures)
+                {
+                    bool retiring = false;
+                    for (auto* texture : *data->Textures)
+                        retiring |= texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= static_cast<int>(_scImageCount);
+                    if (retiring && vkQueueWaitIdle(_ImVulkan_Info.Queue) != VK_SUCCESS) return false;
+                    if (!data->TotalIdxCount)
+                    {
+                        for (auto* texture : *data->Textures)
+                            if (texture->Status != ImTextureStatus_OK) ImGui_ImplVulkan_UpdateTexture(texture);
+                    }
+                }
+                if (!data->TotalIdxCount) return true;
                 uint32_t idx = pPresentInfo->pImageIndices[0];
                 ImGui_ImplVulkanH_Frame* fd = &_ImVulkan_Frames[idx];
 
-                vkWaitForFences(_ImVulkan_Info.Device, 1, &fd->Fence, VK_TRUE, UINT64_MAX);
-                vkResetFences(_ImVulkan_Info.Device, 1, &fd->Fence);
+                if (vkWaitForFences(_ImVulkan_Info.Device, 1, &fd->Fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
 
                 {
-                    vkResetCommandPool(_ImVulkan_Info.Device, fd->CommandPool, 0);
+                    if (vkResetCommandPool(_ImVulkan_Info.Device, fd->CommandPool, 0) != VK_SUCCESS) return false;
                     VkCommandBufferBeginInfo info = {};
                     info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                     info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    vkBeginCommandBuffer(fd->CommandBuffer, &info);
+                    if (vkBeginCommandBuffer(fd->CommandBuffer, &info) != VK_SUCCESS) return false;
                 }
 
                 {
@@ -580,8 +536,7 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
                     vkCmdBeginRenderPass(fd->CommandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
                 }
 
-                ImGui::Render();
-                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), fd->CommandBuffer);
+                ImGui_ImplVulkan_RenderDrawData(data, fd->CommandBuffer);
 
                 // Submit command buffer
                 vkCmdEndRenderPass(fd->CommandBuffer);
@@ -594,32 +549,30 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
                 // Submit queue and semaphores
                 LOG_DEBUG("waitSemaphoreCount: {0}", pPresentInfo->waitSemaphoreCount);
-                VkPipelineStageFlags waitStages[8] = { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT };
+                menuWaitStages.resize(pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
                 VkSubmitInfo submit_info = {};
                 submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit_info.commandBufferCount = 1;
                 submit_info.pCommandBuffers = &fd->CommandBuffer;
-                submit_info.pWaitDstStageMask = waitStages;
+                submit_info.pWaitDstStageMask = menuWaitStages.data();
                 submit_info.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
                 submit_info.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
                 submit_info.signalSemaphoreCount = 1;
                 submit_info.pSignalSemaphores = &_ImVulkan_Semaphores[semaphoreIndex];
 
+                if (vkResetFences(_ImVulkan_Info.Device, 1, &fd->Fence) != VK_SUCCESS) return false;
                 auto qResult = vkQueueSubmit(_ImVulkan_Info.Queue, 1, &submit_info, fd->Fence);
                 if (qResult != VK_SUCCESS)
                 {
+                    _vulkanObjectsCreated = false;
                     LOG_ERROR("vkQueueSubmit error: {0:X}", (UINT) qResult);
                     return false;
                 }
 
                 pPresentInfo->waitSemaphoreCount = 1;
                 pPresentInfo->pWaitSemaphores = &_ImVulkan_Semaphores[semaphoreIndex];
-            }
-            else
-            {
-                // To make RenderMenu happy as it expects this
-                ImGui::Render();
+                lease = std::move(lock);
             }
         }
     }
@@ -629,34 +582,9 @@ bool MenuOverlayVk::QueuePresent(VkQueue queue, VkPresentInfoKHR* pPresentInfo)
 
 void MenuOverlayVk::HandOverToBridge()
 {
-    // Bridged from the game's first swapchain: no Vulkan menu was made, only what a previous one left
-    if (!_vulkanObjectsCreated)
-    {
-        DestroyVulkanObjects(false);
-        return;
-    }
-
-    LOG_INFO("Vulkan bridge: the menu moves from the game's Vulkan swapchain to the D3D12 one");
-
-    // The backend frees its textures' descriptor sets from our pool, so it goes first; nothing of it may be in flight
-    if (_ImVulkan_Info.Device != VK_NULL_HANDLE)
-        vkDeviceWaitIdle(_ImVulkan_Info.Device);
-
-    if (VulkanBackendIsUp())
-        ImGui_ImplVulkan_Shutdown(false); // the font texture is made again by the D3D12 backend
-
-    // Render pass and descriptor pool included: the next Vulkan menu (if the bridge ever ends) makes its own
-    DestroyVulkanObjects(true);
-
-    IM_FREE(_ImVulkan_Frames);
-    _ImVulkan_Frames = nullptr;
-    IM_FREE(_ImVulkan_Semaphores);
-    _ImVulkan_Semaphores = nullptr;
-    _vkRenderPass = VK_NULL_HANDLE;
-    _scImageCount = 0;
-
-    _vulkanObjectsCreated = false;
-    _isInited = false;
+    std::lock_guard lock(_vkPresentMutex);
+    pendingMenu = {};
+    ReleaseVulkanObjects();
 }
 
 void MenuOverlayVk::CreateSwapchain(VkDevice device, VkPhysicalDevice pd, VkInstance instance, HWND hwnd,
@@ -665,29 +593,10 @@ void MenuOverlayVk::CreateSwapchain(VkDevice device, VkPhysicalDevice pd, VkInst
 {
     LOG_FUNC();
 
-    if (MenuOverlayBase::Handle() != hwnd)
-    {
-        LOG_DEBUG("MenuOverlayBase::Handle() != _hwnd");
-
-        if (MenuOverlayBase::IsInited())
-        {
-            if (VulkanBackendIsUp())
-                ImGui_ImplVulkan_Shutdown(false);
-
-            LOG_DEBUG("MenuOverlayBase::Shutdown();");
-            MenuOverlayBase::Shutdown();
-        }
-
-        LOG_DEBUG("MenuOverlayBase::Init({0:X})", (UINT64) hwnd);
-        MenuOverlayBase::Init(hwnd, false);
-    }
-
-    CreateVulkanObjects(device, pd, instance, hwnd, pCreateInfo, pSwapchain);
-
-    if (_ImVulkan_Info.Device != VK_NULL_HANDLE)
-    {
-        _isInited = true;
-        MenuOverlayBase::VulkanReady();
-        LOG_DEBUG("Vulkan ready");
-    }
+    std::lock_guard lock(_vkPresentMutex);
+    if (!device || !pd || !instance || !hwnd || !pCreateInfo || !pSwapchain || !*pSwapchain || !ReleaseVulkanObjects()) return;
+    pendingMenu = {device, pd, instance, hwnd, *pSwapchain};
+    pendingMenu.description.minImageCount = pCreateInfo->minImageCount;
+    pendingMenu.description.imageExtent = pCreateInfo->imageExtent;
+    pendingMenu.description.imageFormat = pCreateInfo->imageFormat;
 }

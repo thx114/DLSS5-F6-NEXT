@@ -26,6 +26,13 @@ public:
 
     void ParkFeature(void*& feature, ReleaseFeature overrideRelease = nullptr, NVSDK_NGX_Parameter** parameters = nullptr);
     void ParkResource(ID3D12Resource*& resource);
+    template<class T> void ParkObject(T*& object)
+    {
+        if (!object) return;
+        void* owned = object;
+        ParkFeature(owned, [](void* value) { delete static_cast<T*>(value); });
+        object = nullptr;
+    }
     void CollectCompleted(ReleaseFeature currentDefault, DestroyParameters destroyParameters);
     bool Empty() const noexcept { return retired_.empty(); }
     size_t RetiredCount() const noexcept { return retired_.size(); }

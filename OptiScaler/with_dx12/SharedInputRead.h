@@ -18,6 +18,7 @@ class SharedInputRead final {
 public:
     Microsoft::WRL::ComPtr<ID3D12Resource> color, depth;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> color11, depth11, sourceColor11, sourceDepth11;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> ready;
     uint64_t readyValue = 0, cacheFrame = 0, stream = 0, generation = 0, frame = 0;
@@ -28,11 +29,9 @@ public:
     }
     bool CanOverwrite() const noexcept {
         std::lock_guard lock(mutex);
-        if (quarantined) return false;
-        if (!active || returned) return true;
-        if (!completion || !completionValue) return false;
-        const auto value = completion->GetCompletedValue();
-        return value != UINT64_MAX && value >= completionValue;
+        // Filter completion retires its GPU work. The bridge still needs the
+        // filtered input for SR and only releases it after the final GPU wait.
+        return !quarantined && (!active || returned);
     }
     bool BindCompletion(ID3D12Fence* fence, uint64_t value) noexcept {
         std::lock_guard lock(mutex);

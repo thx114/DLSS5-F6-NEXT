@@ -5,6 +5,7 @@
 #include <resource_tracking/ResTrack_dx12.h>
 #include "shaders/depth_scale/DS_Dx12.h"
 #include "UpscalerFrameParameters.h"
+#include "GameHudlessInput.h"
 #include <framegen/dlssg/FgDepthContract.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
 #include <inputs/taa/TaaSourceOutput.h>
@@ -29,8 +30,8 @@ void UpscalerInputsDx12::Reset()
         Hudfix_Dx12::ResetCounters();
 }
 
-dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
-                                      IFeature_Dx12* feature)
+UpscalerInputsDx12::FrameInputs UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList,
+    NVSDK_NGX_Parameter* InParameters, IFeature_Dx12* feature, long sourceFrame)
 {
     if (!InCmdList || !InParameters || !feature) return {};
     if (native::OpticalFgNrEnabled() && feature->GetUpscalerType() != Upscaler::Optical) return {};
@@ -51,6 +52,7 @@ dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* 
     if (fg == nullptr || State::Instance().activeFgInput != FGInput::Upscaler || _device == nullptr)
         return {};
 
+    FrameInputs inputs { fg };
     const bool preparedRaster=feature->Handle() &&
         taa::source_output::PreparedRasterGuides(feature->Handle()->Id);
     auto fgConstants = fg_inputs::MakeFgConstants<FG_Constants, FG_Flags>(frame);
@@ -101,11 +103,9 @@ dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* 
     fg_inputs::ApplyFrameParameters(*fg, frame);
     if (checkedSource)
     {
-        // The actual selected feature's observed source ordinal, before this
-        // Evaluate. Do not add one or substitute a provider/SDK token for it.
-        const auto source=feature->FrameCount();
+        // The caller samples the ordinal before Evaluate, even when it stages guides after it.
         own->ObserveUpscalerGuideSource(static_cast<IFeature*>(feature),InParameters,
-            source>0?static_cast<UINT64>(source):0);
+            sourceFrame>0?static_cast<UINT64>(sourceFrame):0);
     }
 
     Hudfix_Dx12::UpscaleStart();
@@ -142,9 +142,12 @@ dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* 
                 feature->LowResMV()?feature->RenderHeight():feature->TargetHeight(),
                 (D3D12_RESOURCE_STATES)cfg.DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 (D3D12_RESOURCE_STATES)cfg.MVResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-            // Mint under the same Inputs guard as StartNewFrame and both tags.
-            // NGX must carry this receipt across Evaluate, not re-query a later slot.
-            return published && own->OwnsNativeZzzSource() ? own->NativeGuideSource(InCmdList) : dlssg::NativeSource{};
+            if (published)
+            {
+                if (nativeZzz) inputs.nativeSource = own->NativeGuideSource(InCmdList);
+                inputs.colourSource = own->CurrentUpscalerColourSource();
+            }
+            return inputs;
         }
 
         if (paramVelocity != nullptr)
@@ -231,49 +234,52 @@ dlssg::NativeSource UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* 
 
         LOG_DEBUG("(FG) copy buffers done, frame: {0}", fg->FrameCount());
     }
-    return {};
+    return inputs;
 }
 
 void UpscalerInputsDx12::UpscaleEnd(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
-                                    IFeature_Dx12* feature, bool succeeded,
-                                    const DLSSG_Dx12::UpscalerColourSourcePtr& colourSource,
-                                    ID3D12Resource* evaluatedOutput)
+                                    IFeature_Dx12* feature, ID3D12Resource* recordedOutput,
+                                    const FrameInputs& inputs)
 {
     if (native::OpticalFgNrEnabled() && feature->GetUpscalerType() != Upscaler::Optical) return;
 
     Hudfix_Dx12::SetSkipStatus(false);
-    if (!succeeded) return; // A failed Evaluate cannot publish a colour candidate.
-    if (feature->GetUpscalerType() == Upscaler::Optical) return; // final picture includes HUD; no raw HUDLess tag
-
     auto fg = State::Instance().currentFG;
 
-    if (fg == nullptr || State::Instance().activeFgInput != FGInput::Upscaler || _device == nullptr)
+    if (fg == nullptr || fg != inputs.owner || State::Instance().activeFgInput != FGInput::Upscaler || _device == nullptr)
         return;
+    auto* own = dynamic_cast<DLSSG_Dx12*>(fg);
+    if (own && inputs.nativeSource)
+        own->CompleteNativeGuideSource(InCmdList, inputs.nativeSource, recordedOutput, recordedOutput != nullptr);
+    if (!recordedOutput || feature->GetUpscalerType() == Upscaler::Optical) return;
 
     // FG Dispatch
     if (fg->IsActive() && Config::Instance()->FGEnabled.value_or_default() &&
         State::Instance().currentSwapchain != nullptr)
     {
+        // Explicit game input is independent of the automatic HUDfix heuristic.
+        if(own && own->OwnsUpscalerDepthContract())
+            if(const auto hudless=fg_inputs::ReadGameHudless<ID3D12Resource>(*InParameters,true)) {
+                own->StageGameHudless(inputs.colourSource,hudless->resource.Get(),
+                    static_cast<D3D12_RESOURCE_STATES>(hudless->state),hudless->flip);
+                return;
+            }
         if (Config::Instance()->FGHUDFix.value_or_default())
         {
             // For signal after mv & depth copies
             Hudfix_Dx12::UpscaleEnd();
 
-            if (auto* own=dynamic_cast<DLSSG_Dx12*>(fg); own && own->OwnsUpscalerDepthContract())
+            if (own && own->OwnsUpscalerDepthContract())
             {
-                own->CaptureUpscalerHudless(colourSource,InCmdList,evaluatedOutput,
+                own->CaptureUpscalerHudless(inputs.colourSource,InCmdList,recordedOutput,
                     (D3D12_RESOURCE_STATES)Config::Instance()->OutputResourceBarrier.value_or(
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 return;
             }
 
-            auto* output = fg_inputs::ReadResource<ID3D12Resource>(*InParameters, NVSDK_NGX_Parameter_Output);
-            if (output == nullptr)
-                return;
-
             ResourceInfo info {};
-            auto desc = output->GetDesc();
-            info.buffer = output;
+            auto desc = recordedOutput->GetDesc();
+            info.buffer = recordedOutput;
             info.width = desc.Width;
             info.height = desc.Height;
             info.format = desc.Format;

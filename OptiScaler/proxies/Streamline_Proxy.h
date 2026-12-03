@@ -14,6 +14,8 @@
 #include <sl_pcl.h>
 #include <sl_dlss_g.h>
 #include <sl_reflex.h>
+#include <atomic>
+#include "StreamlineDeviceStartup.h"
 
 #pragma comment(lib, "Version.lib")
 
@@ -60,13 +62,20 @@ class StreamlineProxy
     typedef decltype(&slPCLSetMarker) PFN_slPCLSetMarker;
     typedef decltype(&slPCLSetOptions) PFN_slPCLSetOptions;
 
-    static HMODULE Module() { return _dll; }
+    static HMODULE Module() { return _publishedModule.load(); }
 
-    static bool LoadStreamline()
+    static bool LoadStreamline(bool* busy = nullptr)
     {
+        if (busy) *busy = false;
         if (!AsiPluginStartup::AwaitGraphicsStartup()) return false;
-        if (_dll != nullptr)
+        if (Module())
             return true;
+        bool expected = false;
+        if (!_loading.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        { if (busy) *busy = true; return false; }
+        struct LoadingGuard { ~LoadingGuard() { StreamlineProxy::_loading.store(false, std::memory_order_release); } } guard;
+        if (Module()) return true;
+        if (_invalidExports) return false;
 
         auto owner = State::GetOwner();
         if (State::Instance().activeFgOutput == FGOutput::DLSSG &&
@@ -84,36 +93,29 @@ class StreamlineProxy
 
         std::filesystem::path slInterposerPath = localSlPath / L"sl.interposer.dll";
         LOG_INFO(L"Trying to load sl.interposer.dll from dll path: {}", slInterposerPath.wstring());
-        _dll = NtdllProxy::LoadLibraryExW_Ldr(slInterposerPath.c_str(), NULL, NULL);
+        auto loaded = NtdllProxy::LoadLibraryExW_Ldr(slInterposerPath.c_str(), NULL, NULL);
 
         State::EnableChecks(owner);
 
-        if (_dll != nullptr)
+        if (loaded != nullptr)
         {
-            State::Instance().optiSlInterposer = _dll;
+            State::Instance().optiSlInterposer = loaded;
             auto slCommonPath = localSlPath / L"sl.common.dll";
             State::Instance().optiSlCommon = NtdllProxy::LoadLibraryExW_Ldr(slCommonPath.c_str(), NULL, NULL);
             auto dlssgPath = localSlPath / L"nvngx_dlssg.dll"; // TODO: maybe some search?
             State::Instance().optiDLSSG = NtdllProxy::LoadLibraryExW_Ldr(dlssgPath.c_str(), NULL, NULL);
 
-            return HookStreamline(_dll);
+            if (HookStreamline(loaded)) { _publishedModule.store(loaded); return true; }
+            _invalidExports = true;
         }
 
         return false;
     }
 
-    static bool HookStreamline(HMODULE slModule)
+  private:
+    static bool HookStreamline(HMODULE _dll)
     {
-        // if already hooked
-        if (_dll != nullptr && _slInit != nullptr)
-            return true;
-
         spdlog::info("");
-
-        if (slModule == nullptr)
-            return false;
-
-        _dll = slModule;
 
         {
             ScopedSkipDxgiLoadChecks skipDxgiLoadChecks {};
@@ -159,25 +161,15 @@ class StreamlineProxy
             }
         }
 
-        bool result = _slInit != nullptr;
+        bool result = _slInit && _slSetD3DDevice && _slGetFeatureFunction && _slShutdown &&
+                      _slGetNewFrameToken && _slSetFeatureLoaded && _slUpgradeInterface && _slSetConstants &&
+                      _slSetTagForFrame && _slFreeResources;
         LOG_INFO("Result: {}", result);
         return result;
     }
 
-    static feature_version Version()
-    {
-        if (_slVersion.major == 0)
-        {
-            _slVersion.major = 1;
-            _slVersion.minor = 0;
-            _slVersion.patch = 0;
-        }
-
-        return _slVersion;
-    }
-
     template <typename T>
-    static bool ResolveActiveFeature(sl::Feature feature, const char* name, T& target, HMODULE& module,
+    static bool ResolveActiveFeature(sl::Feature feature, const char* name, T& target, std::atomic<HMODULE>& module,
                                      bool required = true)
     {
         void* function = nullptr;
@@ -189,16 +181,17 @@ class StreamlineProxy
                 LOG_ERROR("Active Streamline function {} unavailable: {}", name, (int) result);
             return !required;
         }
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(function), &module);
+        HMODULE resolved = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(function), &resolved)) { target = nullptr; return !required; }
+        module.store(resolved);
         return true;
     }
 
-    static sl::Result SetD3DDeviceAndBind(void* device)
+    static bool BindDevice(void* device, bool deferred)
     {
         auto result = _slSetD3DDevice(device);
-        if (result != sl::Result::eOk || !_isD3D12Requested)
-            return result;
+        if (result != sl::Result::eOk) return false;
 
         // OTA overrides may replace the bundled DLLs. Resolve only from the plugins
         // actually initialized by this interposer, after the device has been set.
@@ -215,17 +208,15 @@ class StreamlineProxy
         ok &= ResolveActiveFeature(sl::kFeaturePCL, "slPCLSetMarker", _slPCLSetMarker, state.optiSlPCL);
         ok &= ResolveActiveFeature(sl::kFeaturePCL, "slPCLSetOptions", _slPCLSetOptions, state.optiSlPCL);
         LOG_INFO("Active Streamline feature binding: {}", ok);
-        return ok ? sl::Result::eOk : sl::Result::eErrorFeatureMissing;
+        if (!ok) return false;
+        sl::ReflexOptions options{};
+        options.mode = deferred ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff;
+        options.useMarkersToOptimize = false;
+        return _slReflexSetOptions(options) == sl::Result::eOk;
     }
 
-    static bool InitWithD3D12(ID3D12Device* device)
+    static bool InitSdk()
     {
-        if (_isD3D12Inited)
-            return true;
-
-        if (!StreamlineProxy::LoadStreamline())
-            return false;
-
         sl::Preferences pref;
 
 #if _DEBUG
@@ -297,83 +288,66 @@ class StreamlineProxy
             State::DisableChecks(owner);
         }
 
-        _isD3D12Requested = true;
-        auto initResult = StreamlineProxy::Init()(pref, sl::kSDKVersion);
-
-        State::EnableChecks(owner);
-
-        if (initResult == sl::Result::eOk)
-        {
-            if (State::Instance().gameQuirks & GameQuirk::CreateSLOnThe2ndDevice)
-            {
-                // slSetD3DDevice moved to hkD3D12CreateDevice
-                _isD3D12Inited = true;
-            }
-            else
-            {
-                auto result = SetD3DDeviceAndBind(device);
-                if (result == sl::Result::eOk)
-                {
-                    auto reflexConst = sl::ReflexOptions {};
-                    reflexConst.mode = sl::ReflexMode::eOff;
-                    reflexConst.useMarkersToOptimize = false;
-
-                    result = _slReflexSetOptions(reflexConst);
-                    _isD3D12Inited = result == sl::Result::eOk;
-                }
-            }
-        }
-
-        return _isD3D12Inited;
+        struct RestoreChecks { UINT owner; ~RestoreChecks() { State::EnableChecks(owner); } } restore{owner};
+        const auto result = _slInit(pref, sl::kSDKVersion);
+        if (result != sl::Result::eOk) LOG_ERROR("Streamline slInit failed: {}", static_cast<int>(result));
+        return result == sl::Result::eOk;
     }
 
-    static bool IsD3D12Inited() { return _isD3D12Inited; }
+  public:
+    static feature_version Version() { return {1, 0, 0}; }
+    static void ObserveDevice(void* device) { _startup.ObserveDevice(device); }
+    static bool InitWithD3D12(ID3D12Device* device)
+    {
+        if (!device || (!Module() && !LoadStreamline())) return false;
+        const bool deferred = State::Instance().gameQuirks[GameQuirk::CreateSLOnThe2ndDevice];
+        return _startup.Ensure(device, deferred, InitSdk, [&] { return BindDevice(device, deferred); });
+    }
+    static bool IsD3D12Inited() { return _startup.Ready(); }
 
     static PFN_slInit Init() { return _slInit; }
-    static PFN_slShutdown Shutdown() { return _slShutdown; }
+    static PFN_slShutdown Shutdown() { return Module() ? _slShutdown : nullptr; }
     static PFN_slIsFeatureSupported IsFeatureSupported() { return _slIsFeatureSupported; }
     static PFN_slIsFeatureLoaded IsFeatureLoaded() { return _slIsFeatureLoaded; }
-    static PFN_slSetFeatureLoaded SetFeatureLoaded() { return _slSetFeatureLoaded; }
-    static PFN_slSetTagForFrame SetTagForFrame() { return _slSetTagForFrame; }
+    static PFN_slSetFeatureLoaded SetFeatureLoaded() { return Module() ? _slSetFeatureLoaded : nullptr; }
+    static PFN_slSetTagForFrame SetTagForFrame() { return Module() ? _slSetTagForFrame : nullptr; }
     static PFN_slSetTag SetTag() { return _slSetTag; }
-    static PFN_slSetConstants SetConstants() { return _slSetConstants; }
+    static PFN_slSetConstants SetConstants() { return Module() ? _slSetConstants : nullptr; }
     static PFN_slGetFeatureRequirements GetFeatureRequirements() { return _slGetFeatureRequirements; }
     static PFN_slGetFeatureVersion GetFeatureVersion() { return _slGetFeatureVersion; }
     static PFN_slAllocateResources AllocateResources() { return _slAllocateResources; }
-    static PFN_slFreeResources FreeResources() { return _slFreeResources; }
+    static PFN_slFreeResources FreeResources() { return Module() ? _slFreeResources : nullptr; }
     static PFN_slEvaluateFeature EvaluateFeature() { return _slEvaluateFeature; }
-    static PFN_slUpgradeInterface UpgradeInterface() { return _slUpgradeInterface; }
+    static PFN_slUpgradeInterface UpgradeInterface() { return Module() ? _slUpgradeInterface : nullptr; }
     static PFN_slGetNativeInterface GetNativeInterface() { return _slGetNativeInterface; }
     static PFN_slGetFeatureFunction GetFeatureFunction() { return _slGetFeatureFunction; }
-    static PFN_slGetNewFrameToken RawGetNewFrameToken() { return _slGetNewFrameToken; }
+    static PFN_slGetNewFrameToken RawGetNewFrameToken() { return IsD3D12Inited() ? _slGetNewFrameToken : nullptr; }
     static sl::Result GetFrameToken(sl::FrameToken*& token,const uint32_t* frame) {
         return StreamlineHooks::GetDlssgFrameToken(_slGetNewFrameToken,token,frame);
     }
-    static PFN_slGetNewFrameToken GetNewFrameToken() { return _slGetNewFrameToken ? &GetFrameToken : nullptr; }
-    static PFN_slSetD3DDevice SetD3DDevice() { return &SetD3DDeviceAndBind; }
+    static PFN_slGetNewFrameToken GetNewFrameToken() { return RawGetNewFrameToken() ? &GetFrameToken : nullptr; }
     static PFN_CreateDxgiFactory CreateDxgiFactory() { return _slCreateDxgiFactory; }
     static PFN_CreateDxgiFactory1 CreateDxgiFactory1() { return _slCreateDxgiFactory1; }
     static PFN_CreateDxgiFactory2 CreateDxgiFactory2() { return _slCreateDxgiFactory2; }
 
-    static PFN_slDLSSGSetOptions DLSSGSetOptions() { return _slDLSSGSetOptions; }
-    static PFN_slDLSSGGetState DLSSGGetState() { return _slDLSSGGetState; }
+    static PFN_slDLSSGSetOptions DLSSGSetOptions() { return IsD3D12Inited() ? _slDLSSGSetOptions : nullptr; }
+    static PFN_slDLSSGGetState DLSSGGetState() { return IsD3D12Inited() ? _slDLSSGGetState : nullptr; }
 
-    static PFN_slReflexGetState ReflexGetState() { return _slReflexGetState; }
-    static PFN_slReflexSleep ReflexSleep() { return _slReflexSleep; }
-    static PFN_slReflexSetOptions ReflexSetOptions() { return _slReflexSetOptions; }
-    static PFN_slReflexSetCameraData ReflexSetCameraData() { return _slReflexSetCameraData; }
-    static PFN_slReflexGetPredictedCameraData ReflexGetPredictedCameraData() { return _slReflexGetPredictedCameraData; }
+    static PFN_slReflexGetState ReflexGetState() { return IsD3D12Inited() ? _slReflexGetState : nullptr; }
+    static PFN_slReflexSleep ReflexSleep() { return IsD3D12Inited() ? _slReflexSleep : nullptr; }
+    static PFN_slReflexSetOptions ReflexSetOptions() { return IsD3D12Inited() ? _slReflexSetOptions : nullptr; }
+    static PFN_slReflexSetCameraData ReflexSetCameraData() { return IsD3D12Inited() ? _slReflexSetCameraData : nullptr; }
+    static PFN_slReflexGetPredictedCameraData ReflexGetPredictedCameraData() { return IsD3D12Inited() ? _slReflexGetPredictedCameraData : nullptr; }
 
-    static PFN_slPCLGetState PCLGetState() { return _slPCLGetState; }
-    static PFN_slPCLSetMarker PCLSetMarker() { return _slPCLSetMarker; }
-    static PFN_slPCLSetOptions PCLSetOptions() { return _slPCLSetOptions; }
+    static PFN_slPCLGetState PCLGetState() { return IsD3D12Inited() ? _slPCLGetState : nullptr; }
+    static PFN_slPCLSetMarker PCLSetMarker() { return IsD3D12Inited() ? _slPCLSetMarker : nullptr; }
+    static PFN_slPCLSetOptions PCLSetOptions() { return IsD3D12Inited() ? _slPCLSetOptions : nullptr; }
 
   private:
-    inline static HMODULE _dll = nullptr;
-    inline static feature_version _slVersion {};
-    inline static bool _isInited = false;
-    inline static bool _isD3D12Inited = false;
-    inline static bool _isD3D12Requested = false;
+    inline static std::atomic<HMODULE> _publishedModule { nullptr };
+    inline static StreamlineDeviceStartup _startup;
+    inline static std::atomic<bool> _loading = false;
+    inline static bool _invalidExports = false;
 
     // Interposer
     inline static PFN_slInit _slInit = nullptr;

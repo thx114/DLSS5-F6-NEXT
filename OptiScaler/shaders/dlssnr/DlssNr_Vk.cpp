@@ -4,6 +4,7 @@
 #include "DlssNr_Look.h"
 
 #include "precompile/DlssNr_Shader_Vk.h"
+#include "precompile/dlssnr_layer_resolution_spv.h"
 #if !defined(DLSSNR_LOOK_SHADER_ABI) || DLSSNR_LOOK_SHADER_ABI != 20261018
 #error Regenerate the NR Look DXIL and SPIR-V headers with the R5 recipe before building.
 #endif
@@ -13,8 +14,8 @@
 #include <algorithm>
 #include <cstring>
 
-DlssNr_Vk::DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice)
-    : Shader_Vk(InName, InDevice, InPhysicalDevice)
+DlssNr_Vk::DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice, bool layersOnly)
+    : Shader_Vk(InName, InDevice, InPhysicalDevice), _layersOnly(layersOnly)
 {
     if (InDevice == VK_NULL_HANDLE || InPhysicalDevice == VK_NULL_HANDLE)
     {
@@ -92,7 +93,9 @@ DlssNr_Vk::DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InP
         return;
     }
 
-    std::vector<char> shaderCode(dlssnr_spv, dlssnr_spv + sizeof(dlssnr_spv));
+    const auto* bytes = layersOnly ? dlssnr_layer_resolution_spv : dlssnr_spv;
+    std::vector<char> shaderCode(bytes, bytes + (layersOnly ? sizeof(dlssnr_layer_resolution_spv) : sizeof(dlssnr_spv)));
+    if (layersOnly) _immutableLayers.reserve(kSlots);
 
     if (!CreateComputePipeline(_device, _pipelineLayout, &_pipeline, shaderCode))
     {
@@ -342,17 +345,34 @@ bool DlssNr_Vk::Record(VkCommandBuffer InCmdList, VkPipeline pipeline, const Dls
         return false;
     }
 
-    if (!CreateDummy(InCmdList))
+    if (!_layersOnly && !CreateDummy(InCmdList))
         return false;
 
-    const uint32_t slot = _slot;
-    _slot = (_slot + 1) % kSlots;
+    uint32_t slot = _slot;
+    bool populate = true;
+    if (_layersOnly)
+    {
+        if ((InConstants.Mode != DlssNrMode_LayerInput && InConstants.Mode != DlssNrMode_LayerReturn) || !InSource) return false;
+        InModel = InModel ? InModel : InSource;
+        InOriginal = InOriginal ? InOriginal : InSource;
+        InMotion = InSource;
+        InKeep = InTarget;
+        const LayerBindings key {InSource, InModel, InOriginal, InTarget, InConstants.Mode, InConstants.Width, InConstants.Height};
+        const auto found = std::find(_immutableLayers.begin(), _immutableLayers.end(), key);
+        slot = static_cast<uint32_t>(found - _immutableLayers.begin());
+        if (slot >= kSlots) return false;
+        populate = found == _immutableLayers.end();
+        if (populate) _immutableLayers.push_back(key);
+    }
+    else _slot = (_slot + 1) % kSlots;
 
     const VkDeviceSize offset = _slotStride * slot;
-    std::memcpy((char*) _mappedConstantBuffer + offset, &InConstants, sizeof(DlssNrConstants));
-
-    WriteDescriptors(_descriptorSets[slot], offset, InSource, InModel, InOriginal, InMotion, InTarget, InKeep,
-                     InSourceLayout, InMotionLayout);
+    if (populate)
+    {
+        std::memcpy((char*) _mappedConstantBuffer + offset, &InConstants, sizeof(DlssNrConstants));
+        WriteDescriptors(_descriptorSets[slot], offset, InSource, InModel, InOriginal, InMotion, InTarget, InKeep,
+                         InSourceLayout, InMotionLayout);
+    }
 
     vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &_descriptorSets[slot], 0,

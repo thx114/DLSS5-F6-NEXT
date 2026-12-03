@@ -127,7 +127,7 @@ float Cost(int2 p, int2 d, float w[16], float cur[16])
         {
             int2 q = int2(2 * i - 3, 2 * j - 3);
             float c = cur[j * 4 + i];
-            float r = PrevLuma.Load(int3(clamp(p + q + d, 0, hi), 0));
+            float r = PrevLuma.Load(int3(clamp(clamp(p + q, 0, hi) + d, 0, hi), 0));
             diff[j * 4 + i] = c - r;
             mean += w[j * 4 + i] * (c - r);
             total += w[j * 4 + i];

@@ -80,8 +80,10 @@ inline Decision Resolve(const DlssNrFrameInfo& f, const Consumer& c)
     const auto reject = [&](const char* reason) { d.reason = reason; return d; };
     const bool ownedColourStage = (f.FinishedPicture && f.IndependentCommands) ||
         (f.SourceOutput && f.NativeSceneRoute && f.NativeBaseIdentityVerified && f.NativePresentQueueIdentity);
+    const bool packCanonical = f.OwnedEvaluateColour && f.NativeSceneRoute && f.FinishedPicture &&
+        f.IndependentCommands && !f.MotionIsPictureFlow;
     d.routeEligible = d.requested != Request::None && !c.vulkanOrigin && ownedColourStage &&
-        !f.BeforeUpscale && !f.FreshColorResetFallback && !c.spatial;
+        !f.BeforeUpscale && !f.FreshColorResetFallback && (!c.spatial || packCanonical);
     if (!d.routeEligible) return d;
     if (!ValidSerial(f.SourceCaptureSerial) || f.SourceCaptureEpoch == UINT64_MAX)
         return reject("source-identity");

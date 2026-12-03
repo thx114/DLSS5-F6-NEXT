@@ -10,4 +10,16 @@ inline bool BridgeProducerOrdered(bool bridgeCapture, bool outputHandoffQueued,
 {
     return bridgeCapture && outputHandoffQueued && presentWaitChainQueued && sameProducer;
 }
+
+inline constexpr bool DirectBridgeCompressionRecording(bool currentDirectSource, bool privateRecording,
+    bool orderedOriginalCopy, bool sameRealQueue, bool externalFg) noexcept
+{
+    return currentDirectSource && privateRecording && orderedOriginalCopy && sameRealQueue && !externalFg;
+}
+
+inline constexpr bool GenshinBridgeCompressionRecording(bool currentDirectSource, bool privateRecording,
+    bool orderedOriginalCopy, bool sameRealQueue, bool externalFg) noexcept
+{
+    return DirectBridgeCompressionRecording(currentDirectSource, privateRecording, orderedOriginalCopy, sameRealQueue, externalFg);
+}
 }

@@ -1,5 +1,7 @@
 #pragma once
 #include "GimiOutlineContract.h"
+#include <algorithm>
+#include <string_view>
 
 namespace gimi { namespace diffuse {
 // Exact supplied TexFx template, content-qualified at Load/Present only.
@@ -18,5 +20,37 @@ inline bool ExactTemplate(const ShaderRegexGroup& group)
     for (std::size_t i = 0; i < Declarations.size(); ++i)
         if (outline::CompactDeclaration(group.declarations[i]) != Declarations[i]) return false;
     return true;
+}
+// Ordered literals from the pinned pattern. A missing literal proves no
+// match; keep PCRE2 responsible for all captures, whitespace, and syntax.
+inline bool MayMatch(std::string_view text) noexcept
+{
+    const auto asciiLower = [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    const auto equal = [&](unsigned char a, unsigned char b) { return asciiLower(a) == b; };
+    const auto starts = [&](std::string_view line, std::string_view literal) {
+        return line.size() >= literal.size() && std::equal(literal.begin(), literal.end(), line.begin(),
+            [&](unsigned char a, unsigned char b) { return equal(b, a); });
+    };
+    // This literal ends at a newline, so the remaining view starts on an
+    // actual assembly line. The case-insensitive PCRE2 rule has LF anchors.
+    constexpr std::string_view threshold = "l(0.950000)\n";
+    const auto found = std::search(text.begin(), text.end(), threshold.begin(), threshold.end(), equal);
+    if (found == text.end()) return false;
+    auto tail = text.substr(static_cast<std::size_t>(found - text.begin()) + threshold.size());
+    bool sampled = false;
+    const auto hspace = [](unsigned char c) { return c == ' ' || c == '\t' || c == 0xa0; };
+    while (!tail.empty())
+    {
+        const auto end = tail.find('\n');
+        const auto line = tail.substr(0, end);
+        if (sampled && line.size() >= 6 && starts(line, "mov") && hspace(static_cast<unsigned char>(line[3])) &&
+            starts(line.substr(4), "o4")) return true;
+        sampled |= starts(line, "sample_");
+        if (end == tail.npos) break;
+        tail.remove_prefix(end + 1);
+    }
+    return false;
 }
 } } // namespace gimi::diffuse

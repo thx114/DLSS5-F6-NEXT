@@ -6,6 +6,53 @@
 #include <proxies/DXGI_Proxy.h>
 #include <proxies/D3D12_Proxy.h>
 #include <hooks/D3D12_Hooks.h>
+#include <mutex>
+
+namespace
+{
+void EnableBridgeDredSettingsOnce() noexcept
+{
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        try
+        {
+            auto getDebug = D3d12Proxy::Module() != nullptr
+                ? D3d12Proxy::D3D12GetDebugInterface_Hooked()
+                : &D3D12GetDebugInterface;
+            if (!getDebug)
+            {
+                LOG_INFO("WithDx12 pre-device DRED enablement: debug interface entry point unavailable");
+                return;
+            }
+
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> settings1;
+            HRESULT hr = getDebug(IID_PPV_ARGS(&settings1));
+            if (SUCCEEDED(hr) && settings1)
+            {
+                settings1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                settings1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                settings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                LOG_INFO("WithDx12 pre-device DRED enablement: hr={:X} version=1", static_cast<UINT>(hr));
+                return;
+            }
+
+            Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> settings0;
+            HRESULT hr0 = getDebug(IID_PPV_ARGS(&settings0));
+            if (SUCCEEDED(hr0) && settings0)
+            {
+                settings0->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                settings0->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                LOG_INFO("WithDx12 pre-device DRED enablement: hr={:X} version=0", static_cast<UINT>(hr0));
+                return;
+            }
+
+            LOG_INFO("WithDx12 pre-device DRED enablement unavailable: hr1={:X} hr0={:X}",
+                     static_cast<UINT>(hr), static_cast<UINT>(hr0));
+        }
+        catch (...) {}
+    });
+}
+}
 
 HRESULT CreateD3D12DeviceOnAdapter(IDXGIAdapter* adapter, D3D_FEATURE_LEVEL featureLevel, ID3D12Device** device)
 {
@@ -13,6 +60,8 @@ HRESULT CreateD3D12DeviceOnAdapter(IDXGIAdapter* adapter, D3D_FEATURE_LEVEL feat
         return E_POINTER;
 
     *device = nullptr;
+
+    EnableBridgeDredSettingsOnce();
 
     if (D3d12Proxy::Module() == nullptr)
         return D3D12CreateDevice(adapter, featureLevel, IID_PPV_ARGS(device));

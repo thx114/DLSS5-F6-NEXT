@@ -1,4 +1,5 @@
 #include "GimiUserState.h"
+#include <SimpleIni.h>
 #include <Windows.h>
 #include <ShlObj.h>
 #include <charconv>
@@ -141,7 +142,7 @@ std::optional<std::string> Find(const Values& values, const std::string& key)
     if (found == values.end()) return {};
     return found->second;
 }
-bool ProductPath(std::filesystem::path& path, std::string& error)
+bool ProductPath(runtime::Game game, std::filesystem::path& path, std::string& error)
 {
     PWSTR known = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &known)) || !known)
@@ -149,8 +150,8 @@ bool ProductPath(std::filesystem::path& path, std::string& error)
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owner(known, &CoTaskMemFree);
     path = std::filesystem::path(owner.get());
     if (!path.is_absolute()) return Fail(error, "F6 state root must be absolute");
-    path /= L"HoYoShadeHub\\F6\\GIMI\\Genshin\\persist-v1.ini";
-    return true;
+    path = PerGameUserStatePath(path, game);
+    return !path.empty() || Fail(error, "Unknown MI game has no persistent-state authority");
 }
 bool Import(std::string_view originalRoot, Values& imported, std::string& error, const Config* importedConfig)
 {
@@ -214,13 +215,187 @@ bool Import(std::string_view originalRoot, Values& imported, std::string& error,
 }
 } // namespace
 
-bool PersistentState::Load(CommandState& commands, std::string_view originalRoot, std::string& error, const Config* importedConfig)
+std::filesystem::path PerGameUserStatePath(const std::filesystem::path& localDataRoot, runtime::Game game)
+{
+    const auto* profile = runtime::ProfileFor(game);
+    if (!profile || !localDataRoot.is_absolute()) return {};
+    return localDataRoot / L"HoYoShadeHub" / L"F6" / L"GIMI" / profile->stateDirectory / L"persist-v1.ini";
+}
+
+std::filesystem::path ProductUserStatePath(runtime::Game game, std::string& error)
+{
+    std::filesystem::path path;
+    return ProductPath(game, path, error) ? path : std::filesystem::path{};
+}
+
+std::filesystem::path ProductSelectionPath(runtime::Game game, std::string& error)
+{
+    const auto path = ProductUserStatePath(game, error);
+    return path.empty() ? path : path.parent_path() / L"selection-v1.ini";
+}
+
+namespace
+{
+std::filesystem::path CanonicalSelectionPath(std::string_view value)
+{
+    if (value.empty()) return {};
+    const auto path = std::filesystem::u8path(value);
+    if (!path.is_absolute()) return {};
+    std::error_code ec;
+    const auto canonical = std::filesystem::weakly_canonical(path, ec);
+    return ec ? std::filesystem::path{} : canonical;
+}
+
+}
+
+bool RepairSelectionPaths(runtime::Selection& selection, runtime::Game game, HostGraphicsApi api)
+{
+    if (game == runtime::Game::Unknown || !selection.bundledHost.empty() || !selection.scanRoot.empty() || !selection.PackageMode() ||
+        !selection.libraries.empty() || !selection.namespaceRoot.empty() || !selection.importRoot.empty()) return false;
+    LoadRequest input;
+    input.hostApi = api;
+    input.packages = ParsePackagePaths(selection.ini);
+    if (input.packages.empty()) return false;
+    const auto selected = CanonicalSelectionPath(PathUtf8(input.packages.front()));
+    if (selected.empty()) return false;
+    std::error_code ec;
+    const bool selectedIsDirectory = std::filesystem::is_directory(selected, ec);
+    if (ec) return false;
+    const auto selectedRoot = selectedIsDirectory ? selected : selected.parent_path();
+    // Check only the nearest launcher-shaped ancestor, never enumerate other packages.
+    auto mods = selectedRoot.parent_path();
+    for (; mods != mods.root_path() && LowerAscii(PathUtf8(mods.parent_path().filename())) != "mods";
+         mods = mods.parent_path()) {}
+    if (mods == mods.root_path()) return false;
+    const auto candidate = RocketHostForMods(mods);
+    if (!std::filesystem::is_regular_file(candidate, ec)) return false;
+
+    const auto samePath = [](const auto& a, const auto& b) { return LowerAscii(PathUtf8(a)) == LowerAscii(PathUtf8(b)); };
+    const auto host = CanonicalSelectionPath(selection.hostRoot);
+    const auto originalMods = CanonicalSelectionPath(selection.modsRoot);
+    if (samePath(host, candidate) && samePath(originalMods, mods)) return false;
+    if (!host.empty())
+    {
+        input.hostRoot = host;
+        input.modsRoot = originalMods;
+        const auto explicitHost = LoadConfig(input);
+        if (explicitHost && explicitHost.config->host.AcceptsGame(game)) return false;
+    }
+    input.hostRoot = candidate;
+    input.modsRoot = mods;
+    const auto validated = LoadConfig(input);
+    if (!validated || validated.config->host.targetGame != game) return false;
+    selection.hostRoot = PathUtf8(candidate);
+    selection.modsRoot = PathUtf8(mods);
+    return true;
+}
+
+namespace
+{
+constexpr std::size_t RecentSelectionLimit = 12;
+using Selection = runtime::Selection;
+using runtime::SelectionFields;
+bool ValidSelection(const Selection& selection)
+{
+    if (!selection.entries.empty()) return false; // menu stores the serialized selection
+    for (const auto& [key, field] : SelectionFields)
+    {
+        const auto& value = selection.*field;
+        if (value.size() > 16384 || value.find_first_of("\r\n\0", 0, 3) != value.npos) return false;
+    }
+    return true;
+}
+}
+
+bool LoadSelections(const std::filesystem::path& path, std::vector<runtime::Selection>& history, std::string& error)
+{
+    error.clear();
+    if (!path.is_absolute()) return Fail(error, "MI selection path unavailable");
+    File file;
+    bool missing = false;
+    if (!Open(file, path, false, false, missing, error)) return false;
+    if (missing) { history.clear(); return true; }
+    std::string bytes;
+    if (!Read(file, bytes, error)) return false;
+    CSimpleIniA ini(true, false, false);
+    if (ini.LoadData(bytes.data(), bytes.size()) < 0 || ini.GetLongValue("MI", "Version", 0) != 1)
+        return Fail(error, "Invalid MI selection history");
+    const auto count = ini.GetLongValue("MI", "Count", 0);
+    if (count < 1 || count > static_cast<long>(RecentSelectionLimit))
+        return Fail(error, "Invalid MI selection count");
+    std::vector<Selection> loaded;
+    for (long index = 0; index < count; ++index)
+    {
+        const auto section = "Selection" + std::to_string(index);
+        Selection choice;
+        choice.enabled = ini.GetBoolValue(section.c_str(), "Enabled", false);
+        for (const auto& [key, field] : SelectionFields)
+            choice.*field = ini.GetValue(section.c_str(), key, (choice.*field).c_str());
+        if (!ValidSelection(choice)) return Fail(error, "Invalid entry in MI selection history");
+        // This URI belonged to the removed embedded importer. It is never an external package path.
+        const auto entries = ParsePackagePaths(choice.ini);
+        if (std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+                return LowerAscii(PathUtf8(entry)).starts_with("f6-builtin:");
+            })) continue;
+        loaded.push_back(std::move(choice));
+    }
+    history = std::move(loaded);
+    return true;
+}
+
+bool SaveSelection(const std::filesystem::path& path, const runtime::Selection& selection,
+                   std::vector<runtime::Selection>& history, std::string& error)
+{
+    if (!ValidSelection(selection)) return Fail(error, "Invalid MI selection fields");
+    std::vector<Selection> next;
+    if (!LoadSelections(path, next, error)) return false;
+    const auto same = [&](const Selection& previous) {
+        return previous.ini.empty() || std::all_of(std::begin(SelectionFields), std::end(SelectionFields),
+            [&](const auto& field) { return previous.*field.second == selection.*field.second; });
+    };
+    std::erase_if(next, same);
+    next.insert(next.begin(), selection);
+    if (next.size() > RecentSelectionLimit) next.resize(RecentSelectionLimit);
+    CSimpleIniA ini(true, false, false);
+    if (ini.SetLongValue("MI", "Version", 1) < 0 || ini.SetLongValue("MI", "Count", static_cast<long>(next.size())) < 0)
+        return Fail(error, "Cannot encode MI selection history");
+    for (std::size_t index = 0; index < next.size(); ++index)
+    {
+        const auto section = "Selection" + std::to_string(index);
+        const auto& choice = next[index];
+        if (ini.SetBoolValue(section.c_str(), "Enabled", choice.enabled) < 0)
+            return Fail(error, "Cannot encode MI selection history");
+        for (const auto& [key, field] : SelectionFields)
+            if (ini.SetValue(section.c_str(), key, (choice.*field).c_str()) < 0)
+                return Fail(error, "Cannot encode MI selection history");
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return Fail(error, "Cannot create MI selection directory");
+    // Save a complete document beside the destination before publishing it.
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(path.parent_path().c_str(), L"mis", 0, temporary))
+        return Fail(error, "Cannot create temporary MI selection file");
+    const bool saved = ini.SaveFile(temporary) >= 0 &&
+        MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!saved)
+    {
+        DeleteFileW(temporary);
+        return Fail(error, "Cannot save MI selection history");
+    }
+    history = std::move(next);
+    return true;
+}
+
+bool PersistentState::Load(CommandState& commands, const std::filesystem::path& sidecar,
+    std::string_view originalRoot, std::string& error, const Config* importedConfig)
 {
     if (!commands.CanInitialize()) return Fail(error, "State load cannot cross a pending interpreter transaction");
+    if (!sidecar.is_absolute()) return Fail(error, "Persistent-state owner must provide an absolute sidecar path");
     const auto& variables = commands.PlanOwner()->Variables();
     std::size_t serializedBudget = 256; // transaction/header plus finite scalar spelling
     for (Id i = 0; i < variables.size(); ++i)
-        if (variables[i].persistent)
+        if (variables[i].persistent && !variables[i].locked)
         {
             const auto& name = variables[i].name;
             if (variables[i].local || name.empty() || name[0] != '$' ||
@@ -232,7 +407,7 @@ bool PersistentState::Load(CommandState& commands, std::string_view originalRoot
             ids_.push_back(i); saved_.push_back(variables[i].initial);
         }
     if (ids_.empty()) return true;
-    if (!ProductPath(path_, error)) return false;
+    path_ = sidecar;
     File file; bool missing = false; std::string bytes;
     if (!Open(file, path_, false, false, missing, error)) return false;
     existed_ = !missing;

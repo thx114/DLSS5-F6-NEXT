@@ -9,7 +9,7 @@
 #include <imgui/imgui_impl_win32.h>
 
 long frameCounter = 0;
-static int const SRV_HEAP_SIZE = 64;
+static int const SRV_HEAP_SIZE = 128;
 
 struct ImGui_ImplDX12_Texture
 {

@@ -1,8 +1,7 @@
 #pragma once
 
 // Constants of precompile/dlssnr_detail_reuse.hlsl (reuse detail between frames, dlssnr/DlssNrDetailReuse.h). No dependencies, so
-// tests/nr_detail_reuse_shader_smoke.cpp can fill it too. Same 256-byte slot as DlssNrConstants, so it goes through
-// DlssNr_Dx12's constant-buffer ring.
+// tests/nr_detail_reuse_shader_smoke.cpp can fill it too. Fits DlssNr_Dx12's shared constant-buffer ring.
 
 #include <cstdint>
 #include <cstddef>
@@ -15,6 +14,7 @@ enum DlssNrDetailReuseMode : uint32_t
     // u1 original residual/age, u2 birth RGB/current canonical far-zero Z.
     // Optional t6/u3 carry an independent filtered NR residual/mean lag.
     DlssNrDetailReuse_FeedbackResolve = 24,
+    DlssNrDetailReuse_CameraFit = 29,
     DlssNrDetailReuse_FeedbackInspect = 25, // demand-only, same inputs, u0 visualization; no u1/u2 writes
     // DX12 t3 retained scene MV, t4 scene depth, t5 optional picture MV,
     // t2 optional picture distrust -> u0 work-pixel scene MV / far-zero Z / support,
@@ -119,7 +119,7 @@ struct alignas(256) DlssNrDetailReuseConstants
     uint32_t TemporalHandoffIncoming;
     float TemporalHandoffBlend;
     uint32_t TemporalContent; // DX12 handoff: 1 positive-light log edit with regional low/detail split; 0 legacy residual
-    uint32_t SceneGuideFlags; // Prepare only: 1 depth row flip, 2 motion row flip, 4 vector-Y negate, 8 final flow present
+    union { uint32_t SceneGuideFlags; uint32_t SceneColourContract; };
     uint32_t ScenePictureWidth;
     uint32_t ScenePictureHeight;
     // DX12-only HLSL extension. Do not append these to VK_MODE's Params.
@@ -135,6 +135,11 @@ struct alignas(256) DlssNrDetailReuseConstants
     float FeedbackStabilitySeconds; // Residual filter time constant, 0 disables.
     float FeedbackStabilityFloor;   // Minimum guide confidence, explicit user control.
     float FeedbackStabilityClamp;   // Maximum correction per channel in model-proxy units.
+    uint32_t Reconstruction;       // DX12: 0 legacy, 1 residual, 2 split model-grid, 3 compact resolved scene.
+    float ReconstructionStrength;
+    float ReconstructionSpatial;
+    float ReconstructionResponse;
+    float ReconstructionFinalStabilityMix;
 
 };
 static_assert(offsetof(DlssNrDetailReuseConstants, TemporalMode) == 104);
@@ -151,6 +156,11 @@ static_assert(offsetof(DlssNrDetailReuseConstants, FeedbackRasterOffsetUvY) == 2
 static_assert(offsetof(DlssNrDetailReuseConstants, FeedbackStabilitySeconds) == 224);
 static_assert(offsetof(DlssNrDetailReuseConstants, FeedbackStabilityFloor) == 228);
 static_assert(offsetof(DlssNrDetailReuseConstants, FeedbackStabilityClamp) == 232);
+static_assert(offsetof(DlssNrDetailReuseConstants, Reconstruction) == 236);
+static_assert(offsetof(DlssNrDetailReuseConstants, ReconstructionStrength) == 240);
+static_assert(offsetof(DlssNrDetailReuseConstants, ReconstructionSpatial) == 244);
+static_assert(offsetof(DlssNrDetailReuseConstants, ReconstructionResponse) == 248);
+static_assert(offsetof(DlssNrDetailReuseConstants, ReconstructionFinalStabilityMix) == 252);
 static_assert(sizeof(DlssNrDetailReuseConstants) == 256);
 
 // The defaults behind the DetailReuse* config entries of the same name. These were starting values, never

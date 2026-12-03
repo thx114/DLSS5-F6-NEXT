@@ -26,17 +26,28 @@ enum TimingType : uint32_t
 class ReflexHooks
 {
     inline static bool _inited = false;
-    inline static uint32_t _minimumIntervalUs = 0; // Last accepted override, not the attempted value.
+    inline static std::atomic<uint32_t> _minimumIntervalUs = 0; // Last accepted override, not the attempted value.
     inline static std::atomic<bool> _fpsLimitRetry = false;
     inline static NV_SET_SLEEP_MODE_PARAMS _lastSleepParams {};
     inline static IUnknown* _lastSleepDev = nullptr;
-    // Optical F5Low's own Sleep device: only the timing graph reads it (never update()'s fps cap hand-over)
+    enum class GameSleepMode { Untracked, Original, Blocked };
+    inline static std::atomic<GameSleepMode> _lastD3DBlocked = GameSleepMode::Untracked;
+    inline static std::atomic<GameSleepMode> _lastVulkanBlocked = GameSleepMode::Untracked;
+    inline static uint64_t _nextGameModeRetryAt = 0;
+    // Timing observations do not authorize a cap or replace its SetSleepMode device.
     inline static IUnknown* _ownSleepDev = nullptr;
-    inline static uint8_t _FgNumFramesToGenerate = 0;
-    inline static uint64_t _lastAsyncMarkerFrameId = 0;
-    inline static uint64_t _updatesWithoutMarker = 0;
+    inline static IUnknown* _observedSleepDev = nullptr;
+    inline static IUnknown* _sourceReportD3D = nullptr;
+    inline static HANDLE _sourceReportVulkan = nullptr;
+    inline static uint64_t _sourceReportD3DFirstFrame = 0;
+    inline static uint64_t _sourceReportVulkanFirstFrame = 0;
+    inline static std::mutex _sleepObservationMutex;
+    inline static std::mutex _updateMutex;
+    inline static std::atomic<uint8_t> _FgNumFramesToGenerate = 0;
+    inline static std::atomic<uint64_t> _lastAsyncMarkerFrameId = 0;
+    inline static std::atomic<uint64_t> _updatesWithoutMarker = 0;
 
-    inline static uint64_t _lastMarkerFrame = 0;
+    inline static std::atomic<uint64_t> _lastMarkerFrame = 0;
 
     inline static NV_VULKAN_SET_SLEEP_MODE_PARAMS _lastVkSleepParams {};
     inline static HANDLE _lastVkSleepDev = nullptr;
@@ -69,12 +80,16 @@ class ReflexHooks
     {
         ReflexMarkerTiming::Device device;
         bool markerOnly = false; // Emulated/marker-only provider, NOT native marker estimates.
+        bool sourcePresentOnly = false;
     };
     static NvAPI_Status readD3DLatency(IUnknown*, NV_LATENCY_RESULT_PARAMS*, ReportRoute* = nullptr);
     static NvAPI_Status readVulkanLatency(HANDLE, NV_VULKAN_LATENCY_RESULT_PARAMS*, ReportRoute* = nullptr);
     inline static std::atomic<bool> _gameCalledSetSleepMode = false;
-    // SetSleepMode and the stored device: the game's call and ours never interleave, and a released device is dropped
+    // Keep mode parameters bound to their device. Sleep observations use a
+    // separate short lock so driver Sleep callbacks never wait on cap setters.
     inline static std::recursive_mutex _sleepModeMutex;
+    static void noteSleepDevice(IUnknown* device, bool ownCall);
+    static void refreshGameMode(bool isVulkan);
 
     // D3D
     inline static decltype(&NvAPI_D3D_SetSleepMode) o_NvAPI_D3D_SetSleepMode = nullptr;
@@ -122,6 +137,7 @@ class ReflexHooks
         std::optional<TimingEntry> timingData[TimingType::TimingTypeCOUNT] {};
         uint64_t frameId = 0;
         std::optional<uint32_t> gpuActiveRenderTimeUs;
+        std::optional<double> simulationLatencyMs;
         std::optional<double> beforeGpuQueueMs; // actual nested endpoints, same report; absent is unknown
         // fakenvapi reports marker times only; its driver/queue/GPU placeholders are not measurements.
         bool markerOnly = false;
@@ -153,6 +169,14 @@ class ReflexHooks
     // wrappers, so XeFG's routing and fakenvapi's modes apply as for the game's calls, without counting as the game's.
     // OptiScaler's stored fps cap is never put into them: our SetSleepMode carries its own.
     static bool ensureTable(PFN_NvApi_QueryInterface queryInterface);
+    static bool hasSourceReflex(ReflexMarkerTiming::Api api);
+    static NvAPI_Status sourceSleepMode(IUnknown* device, NV_SET_SLEEP_MODE_PARAMS* params);
+    static NvAPI_Status sourceSleepModeVulkan(HANDLE device, NV_VULKAN_SET_SLEEP_MODE_PARAMS* params);
+    static NvAPI_Status sourceSleep(IUnknown* device);
+    static NvAPI_Status sourceSleepVulkan(HANDLE device, NvU64 value);
+    static NvAPI_Status sourceMarker(ReflexMarkerTiming::Api api, void* device, uint64_t frame,
+                                     ReflexMarkerTiming::Point point);
+    static void forgetSourceReport(ReflexMarkerTiming::Api api, void* device);
     static NvAPI_Status ownSetSleepMode(IUnknown* pDev, NV_SET_SLEEP_MODE_PARAMS* pParams);
     static NvAPI_Status ownSleep(IUnknown* pDev);
     static NvAPI_Status ownSetLatencyMarker(IUnknown* pDev, NV_LATENCY_MARKER_PARAMS* pParams,

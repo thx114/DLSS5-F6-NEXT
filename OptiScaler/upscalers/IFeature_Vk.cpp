@@ -30,15 +30,15 @@ bool IFeature_Vk::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice In
     return result;
 }
 
-bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     // Optical F5Low stands aside while the game calls an upscaler of its own.
     GenericDepthVk::NoteUpscalerCall();
 
-    if (!IsInited())
+    if (!InParameters || !IsInited())
     {
         LOG_ERROR("Not inited!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     if (Config::Instance()->OverrideSharpness.value_or_default())
@@ -79,11 +79,13 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
     NVSDK_NGX_Resource_VK* paramDepth = nullptr;
 
     InParameters->Get(NVSDK_NGX_Parameter_Output, (void**) &paramOutput);
+    if (!paramOutput || paramOutput->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW ||
+        !paramOutput->Resource.ImageViewInfo.Image || !paramOutput->Resource.ImageViewInfo.ImageView)
+        return FeatureEvaluation::Failed;
     InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, (void**) &paramMotion);
     InParameters->Get(NVSDK_NGX_Parameter_Depth, (void**) &paramDepth);
 
-    // The pipeline borrows the game's wrapper. Restore it on failure as well as success
-    // (y4my4my4m's Vulkan split exposed this pre-existing dangling-output bug).
+    // Restore the borrowed wrapper on every exit, including an accepted rebuild.
     struct RestoreOutput
     {
         NVSDK_NGX_Resource_VK* output;
@@ -177,7 +179,7 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
               [&](const VkImageInfo& input, const VkImageInfo& output) -> bool
               {
                   if (!RCAS->CanRender() || !paramMotion || !paramDepth || !paramOutput)
-                      return true;
+                      return false;
 
                   RCAS->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL,
                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input.SubresourceRange);
@@ -246,14 +248,10 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
               [&](const VkImageInfo& input, const VkImageInfo& output) -> bool
               {
                   if (!Magnifier->CanRender())
-                      return true;
+                      return false;
 
                   Magnifier->SetImageLayout(InCmdBuffer, input.Image, VK_IMAGE_LAYOUT_GENERAL,
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, input.SubresourceRange);
-
-                  // In Vulkan we pass the Info structs instead of raw resources
-                  VkImageInfo mvInfo = *(VkImageInfo*) &paramMotion->Resource.ImageViewInfo;
-                  VkImageInfo depthInfo = *(VkImageInfo*) &paramDepth->Resource.ImageViewInfo;
 
                   return Magnifier->Dispatch(InCmdBuffer, input, output);
               } });
@@ -284,14 +282,9 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
         paramOutput->Resource.ImageViewInfo.Height = currentTarget.Height;
     }
 
-    // UpscalerTime->Start(InCmdBuffer);
-
-    auto evalResult = EvaluateInternal(InCmdBuffer, InParameters);
-
-    // UpscalerTime->End(InCmdBuffer);
-
-    if (!evalResult)
-        return false;
+    const auto evaluation = EvaluateInternal(InCmdBuffer, InParameters);
+    if (evaluation != FeatureEvaluation::OutputRecorded)
+        return evaluation;
 
     // Iterate FORWARDS to execute the shaders in the defined order
     for (auto& pass : pipeline)
@@ -300,23 +293,11 @@ bool IFeature_Vk::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InP
         {
             if (!pass.Dispatch(pass.inputBuffer, pass.outputBuffer))
             {
-                return false;
+                return FeatureEvaluation::Failed;
             }
         }
     }
 
-    // Restore original output pointer
-    if (paramOutput)
-    {
-        paramOutput->Resource.ImageViewInfo.Image = originalOutput.Image;
-        paramOutput->Resource.ImageViewInfo.ImageView = originalOutput.ImageView;
-        paramOutput->Resource.ImageViewInfo.SubresourceRange = originalOutput.SubresourceRange;
-        paramOutput->Resource.ImageViewInfo.Format = originalOutput.Format;
-        paramOutput->Resource.ImageViewInfo.Width = originalOutput.Width;
-        paramOutput->Resource.ImageViewInfo.Height = originalOutput.Height;
-    }
-
     _frameCount++;
-
-    return evalResult;
+    return FeatureEvaluation::OutputRecorded;
 }

@@ -1,6 +1,12 @@
 #include "pch.h"
 #include "input_uell.h"
 
+static bool IsUeInputError(InputResult result)
+{
+    return result != InputResult::Ok && result != InputResult::UsingDifferentInput &&
+           result != InputResult::NoReadyOutput;
+}
+
 void InputUeLowLatency::init()
 {
     if (inited)
@@ -29,26 +35,22 @@ void InputUeLowLatency::init()
 
         auto result = InputCommon::set_sleep_mode(inputContext, device, &sleepMode);
 
-        if (result == InputResult::Ok || result == InputResult::UsingDifferentInput)
-            return;
-        else
+        if (IsUeInputError(result))
             LOG_ERROR("set_sleep_mode result: {}", magic_enum::enum_name(result));
     }
 }
 
-void InputUeLowLatency::tickStart(int64_t frameId, float DeltaSeconds, bool bIdleMode)
+void InputUeLowLatency::tickStart(int64_t frameId, float, bool)
 {
     if (!inited)
         InputUeLowLatency::init();
 
     auto result = InputCommon::sleep(inputContext, device, frameId);
 
-    if (result == InputResult::UsingDifferentInput)
-        return;
-
     if (result != InputResult::Ok)
     {
-        LOG_ERROR("sleep result: {}", magic_enum::enum_name(result));
+        if (IsUeInputError(result))
+            LOG_ERROR("sleep result: {}", magic_enum::enum_name(result));
         return;
     }
 
@@ -58,14 +60,11 @@ void InputUeLowLatency::tickStart(int64_t frameId, float DeltaSeconds, bool bIdl
 
     result = InputCommon::set_marker(inputContext, device, markerParams);
 
-    if (result != InputResult::Ok)
-    {
+    if (IsUeInputError(result))
         LOG_ERROR("set_marker result: {}", magic_enum::enum_name(result));
-        return;
-    }
 }
 
-void InputUeLowLatency::tickEnd(int64_t frameId, float DeltaSeconds, bool bIdleMode)
+void InputUeLowLatency::tickEnd(int64_t frameId, float, bool)
 {
     MarkerParams markerParams {};
     markerParams.frame_id = frameId;
@@ -73,9 +72,6 @@ void InputUeLowLatency::tickEnd(int64_t frameId, float DeltaSeconds, bool bIdleM
 
     auto result = InputCommon::set_marker(inputContext, device, markerParams);
 
-    if (result != InputResult::Ok)
-    {
+    if (IsUeInputError(result))
         LOG_ERROR("set_marker result: {}", magic_enum::enum_name(result));
-        return;
-    }
 }

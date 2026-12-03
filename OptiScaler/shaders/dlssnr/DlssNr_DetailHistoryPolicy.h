@@ -26,6 +26,10 @@ inline bool RequiresFullModelEvaluation(bool legacyReuseEnabled, uint32_t legacy
 }
 
 inline constexpr uint64_t ByteLimit = 512ull * 1024 * 1024;
+inline constexpr unsigned ReconstructionSceneExtent(unsigned extent) noexcept
+{
+    return extent / 2u + extent % 2u;
+}
 inline constexpr uint32_t ResolveMode = 24;
 enum class Placement : uint32_t { FinishedCanonical = 1, PreSrRaster = 2, SourceOutputCanonical = 3 };
 enum class TimeDomain : uint32_t { SourceCaptureMilliseconds = 1, ConsumerSourceEntrySeconds = 2 };
@@ -130,7 +134,7 @@ struct Identity
     std::array<uint64_t, 3> sourceOwner {};
     // Effective/original rects, source flags, units, formats and normalization controls.
     std::array<uint64_t, 40> mapping {};
-    std::array<uint64_t, 16> settings {};
+    std::array<uint64_t, 15> settings {};
     std::array<uint64_t, 8> exposure {};
     std::array<uint64_t, 23> scene {};
     bool operator==(const Identity& b) const

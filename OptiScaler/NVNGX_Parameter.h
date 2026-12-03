@@ -228,6 +228,7 @@ struct NVNGX_Parameters : public NVSDK_NGX_Parameter
     void Reset() override;
 
     std::vector<std::string> enumerate() const;
+    void Erase(const char* key); // internal optional per-source parameters; no SDK ABI change
 
   private:
     ankerl::unordered_dense::map<std::string, Parameter> m_values;

@@ -1,4 +1,4 @@
-#include "pch.h"
+﻿#include "pch.h"
 
 #include "RCAS_Dx11.h"
 #include "../Shader_Common.h"
@@ -319,6 +319,5 @@ RCAS_Dx11::~RCAS_Dx11()
     SAFE_RELEASE(_computeShaderDASDA);
     SAFE_RELEASE(_srvMotionVectors);
     SAFE_RELEASE(_srvDepth);
-    SAFE_RELEASE(_currentMotionVectors);
-    SAFE_RELEASE(_currentDepth);
+    // 2026-11-17：它们只是缓存键；InitializeSRV 未持有引用，只有上面的 SRV 拥有资源引用。
 }

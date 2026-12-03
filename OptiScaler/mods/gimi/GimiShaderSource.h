@@ -3,6 +3,7 @@
 #include "GimiDrawCache.h"
 #include <d3d11shader.h>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace gimi
@@ -26,39 +27,61 @@ struct ShaderSignature
     std::array<ShaderSignatureParameter, GimiSignatureCapacity> inputs{}, outputs{};
     UINT inputCount = 0, outputCount = 0;
 };
+struct ShaderSignatureView
+{
+    std::span<const ShaderSignatureParameter> inputs, outputs;
+};
 enum class ShaderSourceStatus : std::uint8_t
 {
     Unknown, Ready, InvalidIdentity, UnsupportedModel, SizeLimit, BudgetLimit,
-    ReflectionUnavailable, InvalidSignature, AllocationFailure
+    ReflectionUnavailable, InvalidSignature, AllocationFailure, StageMismatch, UnprovenLinkage
 };
+const char* ShaderSourceStatusName(ShaderSourceStatus) noexcept;
+std::size_t RetainedShaderSourceBytes() noexcept;
 class ShaderSource;
 struct ShaderSourceResult
 {
     std::shared_ptr<const ShaderSource> source;
     ShaderSourceStatus status = ShaderSourceStatus::Unknown;
+    std::size_t requestedBytes = 0, usedAtBudgetRefusal = 0;
 };
-// Caller supplies the reflection obtained from these exact creation bytes.
+// Caller proves static executable linkage and supplies reflection from these
+// exact creation bytes.
 // The original identity is never replaced by a transformed-byte identity.
 ShaderSourceResult CaptureShaderSource(ShaderIdentity, ShaderModel, const void*, std::size_t,
-    ID3D11ShaderReflection&, const D3D11_SHADER_DESC&, std::size_t availableBytes) noexcept;
+    ID3D11ShaderReflection&, const D3D11_SHADER_DESC&) noexcept;
 class ShaderSource final
 {
     friend ShaderSourceResult CaptureShaderSource(ShaderIdentity, ShaderModel, const void*, std::size_t,
-        ID3D11ShaderReflection&, const D3D11_SHADER_DESC&, std::size_t) noexcept;
+        ID3D11ShaderReflection&, const D3D11_SHADER_DESC&) noexcept;
     ShaderIdentity original_;
     ShaderModel model_ = ShaderModel::Unknown;
-    ShaderSignature signature_;
+    UINT inputCount_ = 0, outputCount_ = 0;
+    std::unique_ptr<ShaderSignatureParameter[]> signature_;
     std::vector<std::uint8_t> bytes_;
+    std::size_t payloadBytes_ = 0;
 public:
     ShaderSource() = default;
+    ~ShaderSource();
     const auto& Original() const noexcept { return original_; }
     auto Model() const noexcept { return model_; }
-    const auto& Signature() const noexcept { return signature_; }
+    ShaderSignatureView Signature() const noexcept
+    {
+        if (!signature_) return {};
+        return {{signature_.get(), inputCount_}, {signature_.get() + inputCount_, outputCount_}};
+    }
     const auto& Bytes() const noexcept { return bytes_; }
-    // Retained payload budget includes the bounded signature arrays. This is
-    // not a process-heap accounting claim (shared_ptr allocator overhead aside).
-    auto PayloadBytes() const noexcept { return sizeof(ShaderSource) + bytes_.capacity(); }
+    auto PayloadBytes() const noexcept { return payloadBytes_; }
 };
+
+enum class ShaderReceiptFailure : std::uint8_t
+{
+    None, MissingSource, UnsupportedStageModel, SourceModelMismatch, CaptureGenerationMismatch,
+    SourceIdentityMismatch, MissingShaderOrDevice, InvalidPlanGeneration, InvalidReplacementLease
+};
+ShaderReceiptFailure CheckShaderReceipt(const ShaderSource*, ShaderIdentity, ShaderModel, bool vertex,
+    bool hasShaderAndDevice, std::uint64_t planGeneration, std::uint64_t replacementLease) noexcept;
+const char* ShaderReceiptFailureName(ShaderReceiptFailure) noexcept;
 
 // A REQUESTED signature for the known TexFx ps_5_0 float4 o6 patch. Not proof
 // of generated instructions, t120 loads, a shader object, MRT binding or pixels.
@@ -71,6 +94,14 @@ struct PixelTarget6Signature
     bool valid = false;
 };
 bool MatchesOriginalShaderSignature(const ShaderSource&, ID3D11ShaderReflection&) noexcept;
+struct PixelInputUse
+{
+    UINT registerIndex = 0;
+    BYTE mask = 0;
+    bool position = false;
+};
+bool PreparePixelCoverageSignature(const ShaderSource&, const ShaderSource*, const std::vector<PixelInputUse>&, ShaderSignature&) noexcept;
+bool MatchesShaderSignature(ShaderModel, const ShaderSignature&, ID3D11ShaderReflection&) noexcept;
 bool PreparePixelTarget6Signature(const ShaderSource&, PixelTarget6Signature&) noexcept;
 // Invoke on the final assembled bytes' actual D3DReflect result, BEFORE
 // CreatePixelShader/publication. Reflection alone never certifies instruction

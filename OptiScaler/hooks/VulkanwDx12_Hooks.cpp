@@ -15,6 +15,8 @@
 #include <vulkan/vulkan_core.h>
 #include <misc/IdentifyGpu.h>
 #include <dlssnr/DlssNrNative.h>
+#include <dlssnr/NrVkRecordings.h>
+namespace NrVkRecordings = DlssNr::VkNrRecordings;
 
 static PFN_vkQueueSubmit o_vkQueueSubmit = nullptr;
 static PFN_vkQueueSubmit2 o_vkQueueSubmit2 = nullptr;
@@ -6311,6 +6313,8 @@ static const VkTimelineSemaphoreSubmitInfo* FindTimelineSubmitInfo(const void* p
 VkResult Vulkan_wDx12::hk_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits,
                                         VkFence fence)
 {
+    const auto through = NrVkRecordings::Cutoff();
+    const auto observed = [&](VkResult result) { return NrVkRecordings::Submitted(result, through, submitCount, pSubmits); };
     if (o_vkQueueSubmit == nullptr)
     {
         LOG_ERROR("Invalid parameters to hk_vkQueueSubmit");
@@ -6344,7 +6348,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit(VkQueue queue, uint32_t submitCount, con
     }
 
     if (submitIndex == UINT32_MAX)
-        return o_vkQueueSubmit(queue, submitCount, pSubmits, fence);
+        return observed(o_vkQueueSubmit(queue, submitCount, pSubmits, fence));
 
     const auto& original = pSubmits[submitIndex];
 
@@ -6369,7 +6373,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit(VkQueue queue, uint32_t submitCount, con
                      unsupported);
 
         AbortPendingD3D12Wait(pending, "unsupported legacy VkSubmitInfo pNext chain");
-        return o_vkQueueSubmit(queue, submitCount, pSubmits, fence);
+        return observed(o_vkQueueSubmit(queue, submitCount, pSubmits, fence));
     }
 
     const auto* originalTimeline = FindTimelineSubmitInfo(original.pNext);
@@ -6491,7 +6495,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit(VkQueue queue, uint32_t submitCount, con
         AbortPendingD3D12Wait(pending, "vkQueueSubmit failed");
     }
 
-    return result;
+    return observed(result);
 }
 
 template <typename SubmitFn>
@@ -6606,6 +6610,7 @@ static VkResult Submit2WithDx12Interop(SubmitFn originalSubmit, VkQueue queue, u
 VkResult Vulkan_wDx12::hk_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
                                          VkFence fence)
 {
+    const auto through = NrVkRecordings::Cutoff();
     if (o_vkQueueSubmit2 == nullptr)
     {
         LOG_ERROR("Invalid parameters to hk_vkQueueSubmit2");
@@ -6634,7 +6639,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, co
     }
 
     if (submitIndex == UINT32_MAX)
-        return o_vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+        return NrVkRecordings::Submitted(o_vkQueueSubmit2(queue, submitCount, pSubmits, fence), through, submitCount, pSubmits);
 
     LOG_DEBUG("Injected Vulkan w/Dx12 submit2 for command buffer {:X}", (size_t) pending.submitCommandBuffer);
     auto result = Submit2WithDx12Interop(o_vkQueueSubmit2, queue, submitCount, pSubmits, fence, pending, submitIndex,
@@ -6645,12 +6650,13 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, co
         AbortPendingD3D12Wait(pending, "vkQueueSubmit2 failed");
     }
 
-    return result;
+    return NrVkRecordings::Submitted(result, through, submitCount, pSubmits);
 }
 
 VkResult Vulkan_wDx12::hk_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits,
                                             VkFence fence)
 {
+    const auto through = NrVkRecordings::Cutoff();
     if (o_vkQueueSubmit2KHR == nullptr)
     {
         LOG_ERROR("Invalid parameters to hk_vkQueueSubmit2KHR");
@@ -6679,7 +6685,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount,
     }
 
     if (submitIndex == UINT32_MAX)
-        return o_vkQueueSubmit2KHR(queue, submitCount, pSubmits, fence);
+        return NrVkRecordings::Submitted(o_vkQueueSubmit2KHR(queue, submitCount, pSubmits, fence), through, submitCount, pSubmits);
 
     LOG_DEBUG("Injected Vulkan w/Dx12 submit2KHR for command buffer {:X}", (size_t) pending.submitCommandBuffer);
     auto result = Submit2WithDx12Interop(o_vkQueueSubmit2KHR, queue, submitCount, pSubmits, fence, pending, submitIndex,
@@ -6690,7 +6696,7 @@ VkResult Vulkan_wDx12::hk_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount,
         AbortPendingD3D12Wait(pending, "vkQueueSubmit2KHR failed");
     }
 
-    return result;
+    return NrVkRecordings::Submitted(result, through, submitCount, pSubmits);
 }
 
 VkResult Vulkan_wDx12::hk_vkBeginCommandBuffer(VkCommandBuffer commandBuffer,
@@ -6704,7 +6710,15 @@ VkResult Vulkan_wDx12::hk_vkBeginCommandBuffer(VkCommandBuffer commandBuffer,
 #endif
 
     GenericDepthVk::BeginCommandBuffer(commandBuffer, pBeginInfo);
-    return o_vkBeginCommandBuffer(commandBuffer, pBeginInfo);
+    const auto through = NrVkRecordings::Cutoff();
+    const auto result = o_vkBeginCommandBuffer(commandBuffer, pBeginInfo);
+    if (result == VK_SUCCESS)
+    {
+        if (pBeginInfo && NrVkRecordings::observing.load(std::memory_order_relaxed))
+            cmdBufferStateTracker.SetNrBeginFlags(commandBuffer, pBeginInfo->flags);
+        NrVkRecordings::Discard(1, &commandBuffer, through);
+    }
+    return result;
 }
 
 VkResult Vulkan_wDx12::hk_vkEndCommandBuffer(VkCommandBuffer commandBuffer)
@@ -6739,7 +6753,10 @@ VkResult Vulkan_wDx12::hk_vkResetCommandBuffer(VkCommandBuffer commandBuffer, Vk
         cmdBufferStateTracker.OnReset(commandBuffer);
 
     GenericDepthVk::ForgetCommandBuffers(1, &commandBuffer);
-    return o_vkResetCommandBuffer(commandBuffer, flags);
+    const auto through = NrVkRecordings::Cutoff();
+    const auto result = o_vkResetCommandBuffer(commandBuffer, flags);
+    if (result == VK_SUCCESS) NrVkRecordings::Discard(1, &commandBuffer, through);
+    return result;
 }
 
 void Vulkan_wDx12::hk_vkFreeCommandBuffers(VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount,
@@ -6755,7 +6772,9 @@ void Vulkan_wDx12::hk_vkFreeCommandBuffers(VkDevice device, VkCommandPool comman
 
     // Call original function
     GenericDepthVk::ForgetCommandBuffers(commandBufferCount, pCommandBuffers);
+    const auto through = NrVkRecordings::Cutoff();
     o_vkFreeCommandBuffers(device, commandPool, commandBufferCount, pCommandBuffers);
+    NrVkRecordings::Discard(commandBufferCount, pCommandBuffers, through);
 }
 
 VkResult Vulkan_wDx12::hk_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo,
@@ -6808,7 +6827,9 @@ void Vulkan_wDx12::hk_vkDestroyCommandPool(VkDevice device, VkCommandPool comman
         commandPoolToQueueFamilyMap.erase(commandPool);
     }
 
+    const auto through = NrVkRecordings::Cutoff();
     o_vkDestroyCommandPool(device, commandPool, pAllocator);
+    NrVkRecordings::DiscardPool(commandPool, through);
 }
 
 VkResult Vulkan_wDx12::hk_vkResetCommandPool(VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags)
@@ -6821,7 +6842,10 @@ VkResult Vulkan_wDx12::hk_vkResetCommandPool(VkDevice device, VkCommandPool comm
     cmdBufferStateTracker.OnResetPool(commandPool);
 
     // Call original function
-    return o_vkResetCommandPool(device, commandPool, flags);
+    const auto through = NrVkRecordings::Cutoff();
+    const auto result = o_vkResetCommandPool(device, commandPool, flags);
+    if (result == VK_SUCCESS) NrVkRecordings::DiscardPool(commandPool, through);
+    return result;
 }
 
 PFN_vkVoidFunction Vulkan_wDx12::GetDeviceProcAddr(const PFN_vkVoidFunction original, const char* pName)

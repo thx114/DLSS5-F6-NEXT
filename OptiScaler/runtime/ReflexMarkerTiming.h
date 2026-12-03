@@ -23,9 +23,11 @@ struct Marks
 {
     std::array<Source, static_cast<size_t>(Point::Count)> points {};
 
+    Source At(Point point) const noexcept { return points[static_cast<size_t>(point)]; }
+
     Source Span(Point first, Point last) const noexcept
     {
-        const auto a = points[static_cast<size_t>(first)], b = points[static_cast<size_t>(last)];
+        const auto a = At(first), b = At(last);
         for (auto detail : { Source::PresentFallback, Source::FirstSubmit, Source::Synthetic })
             if (a == detail || b == detail) return detail;
         return a == b ? a : Source::Unknown;

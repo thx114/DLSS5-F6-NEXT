@@ -1,6 +1,7 @@
-#include <pch.h>
+﻿#include <pch.h>
 #include "IFeature_Dx11.h"
 #include "FeatureProvider_Dx11.h"
+#include "Dx11BridgeStateGuard.h"
 #include <integration/HoYoShadeBeforeSrInput.h>
 #include <State.h>
 #include <resource_tracking/GenericDepth_Dx11.h>
@@ -60,47 +61,7 @@ bool IFeature_Dx11::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext,
 
     auto result = true;
 
-    ComPtr<ID3D11ShaderResourceView> restoreSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-    ComPtr<ID3D11SamplerState> restoreSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-    ComPtr<ID3D11Buffer> restoreCBVs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
-    ComPtr<ID3D11UnorderedAccessView> restoreUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
-    ComPtr<ID3D11RenderTargetView> restoreRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    ID3D11RenderTargetView* rawRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    ComPtr<ID3D11DepthStencilView> restoreDSV = nullptr;
-    const UINT uavCount = Device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1
-                              ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
-
-    // backup compute shader resources
-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetShaderResources(i, 1, restoreSRVs[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetSamplers(i, 1, restoreSamplerStates[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
-    {
-        InDeviceContext->CSGetConstantBuffers(i, 1, restoreCBVs[i].GetAddressOf());
-    }
-
-    for (UINT i = 0; i < uavCount; i++)
-    {
-        InDeviceContext->CSGetUnorderedAccessViews(i, 1, restoreUAVs[i].GetAddressOf());
-    }
-
-    InDeviceContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.GetAddressOf());
-
-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-    {
-        restoreRTVs[i].Attach(rawRTVs[i]);
-    }
-
-    // Unbind RenderTargets
-    ID3D11RenderTargetView* nullRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRTVs, nullptr);
+    Dx11BridgeStateGuard savedState(InDeviceContext, Device->GetFeatureLevel());
 
     if (Config::Instance()->OverrideSharpness.value_or_default())
         _sharpness = Config::Instance()->Sharpness.value_or_default();
@@ -366,32 +327,7 @@ bool IFeature_Dx11::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext,
 
     InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
 
-    // Restore null bindings too, but batch the API calls rather than adding hundreds of
-    // per-slot calls to the ordinary D3D11 path.
-    ID3D11ShaderResourceView* rawSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] {};
-    ID3D11SamplerState* rawSamplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] {};
-    ID3D11Buffer* rawCBVs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] {};
-    ID3D11UnorderedAccessView* rawUAVs[D3D11_1_UAV_SLOT_COUNT] {};
-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
-        rawSRVs[i] = restoreSRVs[i].Get();
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
-        rawSamplers[i] = restoreSamplerStates[i].Get();
-
-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
-        rawCBVs[i] = restoreCBVs[i].Get();
-
-    for (UINT i = 0; i < uavCount; i++)
-        rawUAVs[i] = restoreUAVs[i].Get();
-    // Remove our UAVs first so restoring SRVs cannot collide with stale write bindings.
-    ID3D11UnorderedAccessView* nullUAVs[D3D11_1_UAV_SLOT_COUNT] {};
-    InDeviceContext->CSSetUnorderedAccessViews(0, uavCount, nullUAVs, nullptr);
-    InDeviceContext->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, rawSRVs);
-    InDeviceContext->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, rawSamplers);
-    InDeviceContext->CSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, rawCBVs);
-    InDeviceContext->CSSetUnorderedAccessViews(0, uavCount, rawUAVs, nullptr);
-
-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.Get());
+    savedState.Restore();
 
     _frameCount++;
 

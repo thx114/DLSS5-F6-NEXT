@@ -280,7 +280,7 @@ class CommandBufferStateTracker
             for (uint32_t i = 0; i < count; ++i)
             {
                 _cmdBufferToPool[pCommandBuffers[i]] = pool;
-                _cmdBufferLevels[pCommandBuffers[i]] = level;
+                _cmdBufferLevels[pCommandBuffers[i]] = {level, std::nullopt};
             }
         }
     }
@@ -1138,7 +1138,24 @@ class CommandBufferStateTracker
         auto it = _cmdBufferLevels.find(cmd);
         if (it == _cmdBufferLevels.end())
             return std::nullopt;
-        return it->second;
+        return it->second.level;
+    }
+
+    struct NrRecordingInfo { VkCommandPool pool {}; std::optional<VkCommandBufferUsageFlags> flags; };
+    NrRecordingInfo GetNrRecordingInfo(VkCommandBuffer command) const
+    {
+        std::shared_lock lock(_statesMapMutex);
+        const auto pool = _cmdBufferToPool.find(command);
+        const auto info = _cmdBufferLevels.find(command);
+        if (pool == _cmdBufferToPool.end() || info == _cmdBufferLevels.end()) return {};
+        return {pool->second, info->second.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ? info->second.flags : std::nullopt};
+    }
+
+    void SetNrBeginFlags(VkCommandBuffer command, VkCommandBufferUsageFlags flags)
+    {
+        std::unique_lock lock(_statesMapMutex);
+        const auto info = _cmdBufferLevels.find(command);
+        if (info != _cmdBufferLevels.end()) info->second.flags = flags;
     }
 
   private:
@@ -1797,7 +1814,8 @@ class CommandBufferStateTracker
 
     // Per-pool epoch tracking for accurate invalidation
     std::unordered_map<VkCommandBuffer, VkCommandPool> _cmdBufferToPool;
-    std::unordered_map<VkCommandBuffer, VkCommandBufferLevel> _cmdBufferLevels;
+    struct AllocationInfo { VkCommandBufferLevel level; std::optional<VkCommandBufferUsageFlags> flags; };
+    std::unordered_map<VkCommandBuffer, AllocationInfo> _cmdBufferLevels;
     std::unordered_map<VkCommandPool, uint32_t> _poolToQueueFamily;
     std::unordered_map<VkCommandPool, std::shared_ptr<std::atomic<uint64_t>>> _poolEpochs;
     std::atomic<uint64_t> _globalEpochCounter { 1 };

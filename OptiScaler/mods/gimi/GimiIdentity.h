@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GimiFormats.h"
+#include <mods/MiCrc32c.h>
 
 namespace gimi
 {
@@ -34,6 +35,7 @@ struct ResourceIdentity
     ResourceOrigin origin = ResourceOrigin::Unknown; // Custom has known-empty upstream candidates
     bool gpuOrdered = false; // real immediate GPU writer observed; NOT a CPU image/hash proof
     bool contentKnown = false; // false for GPU-only/no initial bytes/dirty writes
+    bool stableTextureCreationHash = false; // initialized SRV identity under track_texture_updates=0
     D3D11_BUFFER_DESC buffer{};
     D3D11_TEXTURE2D_DESC texture{};
     static ResourceIdentity KnownNull() noexcept;
@@ -42,10 +44,11 @@ struct ResourceIdentity
 // Off-draw CPU/initialization operations only; includes descriptor bytes exactly
 // as passed at creation, not GetDesc-normalized replacements. CRC32C is a product
 // identity algorithm, not a deployment verifier. No external CRC library needed.
-std::uint32_t ResourceCrc32c(std::uint32_t seed, const void* bytes, std::size_t count) noexcept;
 bool HashBuffer(const D3D11_BUFFER_DESC&, CpuImage, std::uint32_t& dataHash, std::uint32_t& hash) noexcept;
 bool HashTexture2D(const D3D11_TEXTURE2D_DESC&, CpuImage, const HashPolicy&,
                    std::uint32_t& dataHash, std::uint32_t& hash) noexcept;
+std::uint32_t AppendTextureDescriptor(std::uint32_t, const D3D11_TEXTURE2D_DESC&, const HashPolicy&) noexcept;
+DXGI_FORMAT TextureHashLayout(DXGI_FORMAT) noexcept;
 
 // Embed one record in each retained resource lease. O(1) event calls, no maps,
 // COM calls, locks, allocations, readback, logging, hashing, or upload. The same

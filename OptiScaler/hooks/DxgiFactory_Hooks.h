@@ -16,6 +16,9 @@ class DxgiFactoryHooks
     static void NoteCreateStatus(HRESULT result, IDXGISwapChain* swapChain, IDXGISwapChain* presentationOwner,
                                  DXGI_SWAP_CHAIN_DESC* creationDesc = nullptr);
 
+    static void PublishNativeFgSwapchain(IDXGISwapChain* chain, ID3D12CommandQueue* gameQueue,
+                                         const DXGI_SWAP_CHAIN_DESC* creationDesc = nullptr);
+
     // The D3D12 swapchain a bridged game presents through (the Vulkan present bridge, native/VkPresentBridge.cpp), made as a
     // D3D11 game's is: frame generation's own swapchain, else a plain D3D12 one. `desc` is a flip-model description.
     // *realFG: the swapchain is frame generation's own (its present is hooked); false: a plain one. systemFactory: `factory`

@@ -94,7 +94,7 @@ class VkFrameSource : public IFrameSource
     static void NoteDevice(VkPhysicalDevice physical, VkDevice device, const VkDeviceCreateInfo& info);
     // The device a queue belongs to and the physical device it was made on, as seen at vkCreateDevice. False for a queue
     // that was not seen (the caller keeps what it had).
-    static bool DeviceOfQueue(VkQueue queue, VkDevice* device, VkPhysicalDevice* physical);
+    static bool DeviceOfQueue(VkQueue queue, VkDevice* device, VkPhysicalDevice* physical, uint32_t* family = nullptr);
     // The physical device a Vulkan device was made on; null when it was not seen.
     static VkPhysicalDevice PhysicalDeviceOf(VkDevice device);
     // The usage a swapchain is made with: TRANSFER_SRC and TRANSFER_DST added when the surface allows them and NR is on.

@@ -25,6 +25,7 @@ PluginStartup::Gate gate;
 std::filesystem::path pluginDirectory;
 int lateDelay = 0;
 void (*patchSucceeded)() = nullptr;
+PluginSkipReason pluginSkipReason = nullptr;
 
 struct Handle
 {
@@ -201,6 +202,11 @@ Status LoadDirectory()
         auto name = entry.path().filename().wstring();
         std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return std::towlower(c); });
         if (!name.ends_with(L".asi")) continue;
+        if (const auto reason = pluginSkipReason ? pluginSkipReason(name) : nullptr)
+        {
+            LOG_INFO(L"ASI startup: skipped path={} reason={}", entry.path().wstring(), reason);
+            continue;
+        }
         (name.find(L"-loadlate") == std::wstring::npos ? ordinary : late).push_back(entry.path());
     }
     std::sort(ordinary.begin(), ordinary.end());
@@ -223,7 +229,8 @@ Status LoadDirectory()
 }
 }
 
-void Configure(const std::filesystem::path& directory, int lateDelaySeconds, void (*onPatchSucceeded)())
+void Configure(const std::filesystem::path& directory, int lateDelaySeconds,
+               void (*onPatchSucceeded)(), PluginSkipReason skipReason)
 {
     if (gate.Selected()) return;
     try
@@ -231,6 +238,7 @@ void Configure(const std::filesystem::path& directory, int lateDelaySeconds, voi
         pluginDirectory = std::filesystem::absolute(directory);
         lateDelay = (std::max)(0, lateDelaySeconds);
         patchSucceeded = onPatchSucceeded;
+        pluginSkipReason = skipReason;
         gate.Arm();
     }
     catch (...)

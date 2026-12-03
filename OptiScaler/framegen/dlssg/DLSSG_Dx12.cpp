@@ -25,7 +25,11 @@
 #include <iterator>
 #include <type_traits>
 #include <runtime/GameIdentity.h>
+#if defined(F6_PRESENTATION_PROBE)
+#include <runtime/F6PresentationProbe.h>
+#endif
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include "Kcd2Hdr.h"
 
 #include <hudfix/Hudfix_Dx12.h>
@@ -46,6 +50,25 @@
 using namespace DirectX;
 
 using dlssg::detail::g_dlssgTeardownQuarantined;
+
+DLSSG_Dx12* DLSSG_Dx12::Create()
+{
+    return new DLSSG_Dx12();
+}
+
+DLSSG_Dx12::DLSSG_Dx12() : IFGFeature_Dx12(), IFGFeature()
+{
+    _maxInterpolationCount = 0; // No capability until this provider's GetState succeeds.
+    _framesToInterpolate = 0; // No acknowledged configuration yet.
+    if (StreamlineProxy::Module() == nullptr)
+        StreamlineProxy::LoadStreamline();
+
+    if (StreamlineProxy::Module() != nullptr && !StreamlineProxy::IsD3D12Inited() &&
+        State::Instance().currentD3D12Device != nullptr)
+    {
+        StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device);
+    }
+}
 
 feature_version DLSSG_Dx12::Version()
 {
@@ -128,8 +151,7 @@ bool DLSSG_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQ
 
     if (!StreamlineProxy::IsD3D12Inited())
     {
-        if (State::Instance().currentD3D12Device != nullptr &&
-            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
+        if (!StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
         {
             return false;
         }
@@ -257,8 +279,7 @@ bool DLSSG_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue* cmd
 
     if (!StreamlineProxy::IsD3D12Inited())
     {
-        if (State::Instance().currentD3D12Device != nullptr &&
-            !StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
+        if (!StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device))
         {
             return false;
         }
@@ -381,8 +402,9 @@ bool DLSSG_Dx12::CanRetainForInputGap() const
 dlssg::InputOwner DLSSG_Dx12::CurrentInputOwner() const
 {
     const auto orientation = framegen::ResolveGuideOrientation(*Config::Instance(), PreparedRasterGuides());
+    const bool liveStarRailMultiplier = _starRailRuntimeOwner || IsStarRailF5DsOwner();
     return {(uintptr_t) _device, (uintptr_t) _gameCommandQueue, _inputOwnerEpoch, _width, _height,
-            (uint32_t) Config::Instance()->FGDLSSGInterpolationCount.value_or_default(),
+            liveStarRailMultiplier ? 0u : (uint32_t) Config::Instance()->FGDLSSGInterpolationCount.value_or_default(),
             (uint32_t) Config::Instance()->FGDLSSGForceDMFG.value_or_default(),
             (uint32_t) Config::Instance()->FGDLSSGFramerateTargetDMFG.value_or_default(),
             _constants.displayWidth, _constants.displayHeight,
@@ -459,8 +481,10 @@ UINT64 DLSSG_Dx12::StartNewFrame()
         _nativeGuideFailed=true; _managedRetained=true; Deactivate();
         return _frameCount;
     }
+    const auto previousFrame = _frameCount;
     const auto generation = _inputContinuity.SourceGeneration();
     const auto frame = IFGFeature::StartNewFrame();
+    if (frame != previousFrame) _passiveGuideReceipts[GetIndex()].Reset();
     if (IsStarRailContinuousOwner())
     {
         // NewFrame may call vendor code recursively. A clock change during it
@@ -539,7 +563,44 @@ bool DLSSG_Dx12::IsStarRailContinuousOwner() const
 {
     // Exact StarRail DLSS-on-DX12 source, not native DX12, Genshin, ZZZ,
     // the optical producer or a game-owned Streamline provider.
-    return IsStarRailF5DsOwner();
+    if (IsStarRailF5DsOwner()) return true;
+    const auto revision = _exposureRebuild.lock();
+    if (revision && *revision == BackendSelection::Dx11Revision() && IsStarRailUiOwner() &&
+        !FeatureProvider_Dx11::ActiveBackend() && CurrentInputOwner() == _runningInputOwner)
+        return true;
+    // StarRail routinely releases and recreates identical DX11 NGX DLSS handles
+    // during combat animations, cutscenes and menus without changing backend,
+    // swapchain or device. Treat a same-revision null-backend window as a
+    // retained input gap (Off + eRetainResourcesWhenOff) instead of calling
+    // slFreeResources() and forcing a 250-700ms DLSS-G reallocation every time.
+    const auto& state = State::Instance();
+    return _starRailRuntimeOwner && StarRailF5Ds::Executable() && IsStarRailUiOwner() &&
+        _haveRunningOptions &&
+        (static_cast<uint32_t>(_lastRunningOptions.flags) &
+         static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff)) != 0 &&
+        !FeatureProvider_Dx11::ActiveBackend() &&
+        BackendSelection::Dx11Revision() == _starRailBackendRevision &&
+        state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 &&
+        state.activeFgInput == FGInput::Upscaler &&
+        state.activeFgOutput == FGOutput::DLSSG &&
+        !native::OpticalFgNrEnabled() &&
+        CurrentInputOwner() == _runningInputOwner;
+}
+
+bool DLSSG_Dx12::HoldExposureRebuild(const std::shared_ptr<const uint64_t>& revision)
+{
+    std::lock_guard lock(_inputContinuityMutex);
+    if (!revision || *revision != BackendSelection::Dx11Revision() || !_starRailRuntimeOwner ||
+        !_haveRunningOptions || !IsStarRailF5DsOwner() || _starRailUiFailed ||
+        !(CurrentInputOwner() == _runningInputOwner) ||
+        !(static_cast<uint32_t>(_lastRunningOptions.flags) &
+          static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff))) return false;
+    if (!_inputContinuity.RestartSource(_frameCount, CurrentInputOwner())) return false;
+    _starRailDispatchPending = false;
+    _starRailGapOffAccepted = false;
+    _starRailRecordingGeneration = 0;
+    _exposureRebuild = revision;
+    return true;
 }
 
 bool DLSSG_Dx12::IsStarRailF5DsOwner() const
@@ -580,7 +641,7 @@ int DLSSG_Dx12::SelectStarRailF5DsFrame(UINT64& frame)
 
 bool DLSSG_Dx12::PresentStarRailInputGap()
 {
-    if (!IsStarRailF5DsOwner() || !_haveRunningOptions ||
+    if (!(IsStarRailF5DsOwner() || IsStarRailContinuousOwner()) || !_haveRunningOptions ||
         !(CurrentInputOwner() == _runningInputOwner)) return false;
     // A retained provider has no new source token to pace. Leaving SDK On for
     // several original Presents would require markers for an absent source.
@@ -619,20 +680,57 @@ bool DLSSG_Dx12::SuppressStarRailGapForPresent()
             if (!completed) provider.InvalidateDispatchOptions();
         }
     } finish {*this};
-    auto options = _lastRunningOptions;
-    options.mode = sl::DLSSGMode::eOff;
-    options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
+    const bool releasing = _starRailRecovery.active;
+    const auto options = releasing ? dlssg::options::StarRailReleasePauseOptions(_lastRunningOptions) :
+                                     dlssg::options::StarRailRetainedPauseOptions(_lastRunningOptions);
     if (!StarRailResidency::SuppressFgGap(_starRailGapOffAccepted, current,
         [&]() {
-            // FG is Off, but Reflex stays running on this exact owner. Revoke
-            // only FG's acknowledgement; a fresh source must really send On.
+            if (releasing && _starRailRecovery.warningFrame == frame &&
+                _starRailRecovery.warningGeneration == generation) return false;
             InvalidateDlssgOptions();
             CallerCpuTrace::Scope optionsCpu(CallerCpuTrace::Op::FgDlssgOptions, this,
                 lifecycle, frame);
             const auto setOptions = StreamlineProxy::DLSSGSetOptions();
-            const auto result = setOptions ? StreamlineHooks::SubmitDlssgOptions(setOptions,viewport,options) :
+            bool submitted = setOptions != nullptr;
+#if defined(F6_PRESENTATION_PROBE)
+            const bool simulateWarning = F6PresentationProbe::starRailFault &&
+                F6PresentationProbe::starRailFault(F6PresentationProbe::StarRailFault::RetainedOff, frame);
+            if (simulateWarning) submitted = false;
+            auto result = simulateWarning ? sl::Result::eWarnOutOfVRAM :
+#else
+            const auto result =
+#endif
+                setOptions ? StreamlineHooks::SubmitDlssgOptions(setOptions,viewport,options) :
                 sl::Result::eErrorMissingOrInvalidAPI;
-            optionsCpu.Finish(static_cast<uint32_t>(result), true);
+#if defined(F6_PRESENTATION_PROBE)
+            if (releasing && result == sl::Result::eOk && F6PresentationProbe::starRailFault &&
+                F6PresentationProbe::starRailFault(F6PresentationProbe::StarRailFault::ReleaseOff, frame))
+                result = sl::Result::eWarnOutOfVRAM;
+#endif
+            optionsCpu.Finish(static_cast<uint32_t>(result), submitted);
+            if (releasing && submitted && current() &&
+                (result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM))
+            {
+                LOG_INFO("StarRail release Off submitted: frame={} generation={} flags={} result={}",
+                    frame, generation, static_cast<unsigned>(options.flags), static_cast<int>(result));
+                return true;
+            }
+            if (result != sl::Result::eOk)
+            {
+                const bool stillCurrent = current();
+                LOG_INFO("StarRail gap Off rejected: frame={} generation={} submitted={} result={} current={}",
+                    frame, generation, submitted, static_cast<int>(result), stillCurrent);
+                if (result == sl::Result::eWarnOutOfVRAM && stillCurrent)
+                {
+                    if (!_starRailRecovery.active)
+                    {
+                        _starRailRecovery.active = true;
+                        _starRailRecovery.warningFrame = frame;
+                        _starRailRecovery.warningGeneration = generation;
+                        _pacingLifetime->CloseAdmission();
+                    }
+                }
+            }
             return result == sl::Result::eOk;
         }, [&]() {
             // Reacquire a token only for the actual observed source ordinal.
@@ -651,17 +749,25 @@ bool DLSSG_Dx12::SuppressStarRailGapForPresent()
             tags[3].type = sl::kBufferTypeUIColorAndAlpha;
             return setTags(*token, viewport, tags, 4, nullptr) == sl::Result::eOk;
         })) return false;
-    finish.completed=true;
-    if (_starRailGapOffAccepted) return true; // Only Off was cached; THIS frame's null tags just succeeded.
-    // F5-DS leaves Reflex running during input gaps. User Off and real
-    // resize/device teardown still use the existing complete Off recipe.
-    _starRailGapOffAccepted = true;
-    _starRailDispatchPending = false;
-    State::Instance().dlssgDetectedInterpolationCount = 0;
-    ReflexHooks::setDlssgFrameCount(0);
-    if (!_starRailUiGap)
-        LOG_INFO("StarRail FG input gap: forced_resident={} SDK Off+retain, Reflex retained; owner/slots retained, frame {}; no synthetic guide dispatch, displayed output UNKNOWN",
-            ForceStarRailFgResident(), _frameCount);
+    if (!_starRailGapOffAccepted)
+    {
+        _pacingLifetime->CloseAdmission();
+        _reflexOptionsAck.valid = false;
+        if (_reflexOwnership == ReflexOwnership::Running)
+        {
+            _reflexOwnership = ReflexOwnership::ReleasePending;
+            RetryReflexOff();
+            if (!current()) return false;
+        }
+        _starRailGapOffAccepted = true;
+        _starRailDispatchPending = false;
+        State::Instance().dlssgDetectedInterpolationCount = 0;
+        ReflexHooks::setDlssgFrameCount(0);
+        if (!_starRailUiGap)
+            LOG_INFO("StarRail FG input gap: forced_resident={} release={} provider_reflex_release_pending={} frame={}",
+                ForceStarRailFgResident(), releasing, _reflexOwnership == ReflexOwnership::ReleasePending, _frameCount);
+    }
+    finish.completed = true;
     return true;
 }
 
@@ -677,7 +783,7 @@ dlssg::options::ProviderOwner DLSSG_Dx12::CurrentProviderOwner() const
     return { _providerOwnerGeneration, _providerOptionsLifecycle,
         reinterpret_cast<uintptr_t>(_device), reinterpret_cast<uintptr_t>(_gameCommandQueue),
         reinterpret_cast<uintptr_t>(_swapChain), reinterpret_cast<uintptr_t>(StreamlineProxy::Module()),
-        reinterpret_cast<uintptr_t>(state.optiSlDLSSG),
+        reinterpret_cast<uintptr_t>(state.optiSlDLSSG.load()),
         direct ? reinterpret_cast<uintptr_t>(setOptions) : 0,
         direct ? reinterpret_cast<uintptr_t>(getState) : 0,
         static_cast<uint32_t>(viewport), _width, _height };
@@ -707,6 +813,82 @@ void DLSSG_Dx12::InvalidateProviderCapabilities()
     _generationState.InvalidateCapability();
     _maxInterpolationCount = 0;
     _supportsDMFG = false;
+}
+
+void DLSSG_Dx12::ReportStarRailRecovery(dlssg::recovery::Step step, int sdkResult, int64_t presentResult)
+{
+    if (!_starRailRecovery.active || !_starRailRecovery.trace.First(step)) return;
+    const auto generation = _inputContinuity.SourceGeneration();
+    const auto& guides = _dx11GuideSubmissions[_frameCount % BUFFER_COUNT];
+    const bool sameGuides = guides.frame == _frameCount && guides.generation == generation && guides.queue == _gameCommandQueue;
+    LOG_INFO("StarRail FG recovery: first={} pid={} warningFrame={} warningGeneration={} frame={} generation={} owner={} lifecycle={} queue={:X} basePresents={} lastBase={} baseGeneration={} guide_fence={:X} guide_target={} sdk_result={} present_hr={} generated=UNKNOWN retirement=UNKNOWN",
+        magic_enum::enum_name(step), GetCurrentProcessId(), _starRailRecovery.warningFrame, _starRailRecovery.warningGeneration, _frameCount, generation,
+        _providerOwnerGeneration, _providerOptionsLifecycle, reinterpret_cast<uintptr_t>(_gameCommandQueue),
+        _starRailRecovery.sourcePresents, _starRailRecovery.lastPresented, _starRailRecovery.presentedGeneration,
+        sameGuides ? reinterpret_cast<uintptr_t>(guides.fence) : 0, sameGuides ? guides.value : 0, sdkResult, presentResult);
+}
+
+DLSSG_Dx12::StarRailRecoveryPresent DLSSG_Dx12::CaptureStarRailRecoveryPresent(
+    IDXGISwapChain* chain, UINT flags, bool base, UINT64 dispatchedFrame)
+{
+    if (!_starRailRecovery.active || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE))) return {};
+    if (chain != _swapChain) { ReportStarRailRecovery(dlssg::recovery::Step::ChainMismatch); return {}; }
+    if (!IsStarRailContinuousOwner()) return {};
+    if (base ? (!_starRailGapOffAccepted || !_inputContinuity.Held()) :
+        (!_starRailRecovery.resumeAttempted || !dispatchedFrame || dispatchedFrame != _frameCount))
+        return {};
+    const auto provider = CurrentProviderOwner();
+    if (!provider.Known()) { ReportStarRailRecovery(dlssg::recovery::Step::ProviderUnknown); return {}; }
+    return {provider, CurrentInputOwner(), _frameCount, _inputContinuity.SourceGeneration(), base};
+}
+
+void DLSSG_Dx12::CompleteStarRailRecoveryPresent(const StarRailRecoveryPresent& present, HRESULT result)
+{
+    if (!present.frame || !_starRailRecovery.active) return;
+    if (!IsStarRailContinuousOwner() || !(present.provider == CurrentProviderOwner()) || !(present.input == CurrentInputOwner()))
+    {
+        ReportStarRailRecovery(dlssg::recovery::Step::OwnerChanged, -1, static_cast<uint32_t>(result));
+        return;
+    }
+    const auto generation = _inputContinuity.SourceGeneration();
+    const bool current = present.frame == _frameCount && present.generation == generation;
+    if (present.base)
+    {
+        if (!_starRailGapOffAccepted || !_inputContinuity.Held()) return;
+        if (!current || result != S_OK || generation != _starRailRecovery.presentedGeneration)
+            _starRailRecovery.sourcePresents = 0;
+        if (current && result == S_OK && (present.frame != _starRailRecovery.lastPresented ||
+            generation != _starRailRecovery.presentedGeneration))
+        {
+            _starRailRecovery.lastPresented = present.frame;
+            _starRailRecovery.presentedGeneration = generation;
+            if (_starRailRecovery.sourcePresents < 2)
+            {
+                ++_starRailRecovery.sourcePresents;
+                ReportStarRailRecovery(_starRailRecovery.sourcePresents == 1 ? dlssg::recovery::Step::BasePresentOne :
+                    dlssg::recovery::Step::BasePresentTwo, -1, static_cast<uint32_t>(result));
+            }
+        }
+        if (!current || result != S_OK)
+            ReportStarRailRecovery(current ? dlssg::recovery::Step::BasePresentRejected : dlssg::recovery::Step::StalePresent,
+                -1, static_cast<uint32_t>(result));
+        return;
+    }
+    if (!_starRailRecovery.resumeAttempted || _inputContinuity.Held()) return;
+    if (current && result == S_OK)
+    {
+        LOG_INFO("StarRail FG resumed after retained Off retry: frame={} generation={} sourcePresents={}",
+            present.frame, present.generation, _starRailRecovery.sourcePresents);
+        _starRailRecovery = {};
+        return;
+    }
+    // A failed generated Present consumes the single enable attempt. The
+    // visible swapchain must prove Off again before showing another base frame.
+    ReportStarRailRecovery(current ? dlssg::recovery::Step::GeneratedPresentRejected : dlssg::recovery::Step::StalePresent,
+        -1, static_cast<uint32_t>(result));
+    _inputContinuity.Hold(_frameCount, present.input);
+    _starRailDispatchPending = false;
+    _pacingLifetime->CloseAdmission();
 }
 
 void DLSSG_Dx12::ObservePresentReturned(IDXGISwapChain* chain, UINT flags, HRESULT result)
@@ -942,8 +1124,9 @@ dlssg::options::Scope DLSSG_Dx12::CurrentDispatchScope(int index) const
     dlssg::options::Scope scope {};
     scope.provider = CurrentProviderOwner();
     scope.input = CurrentInputOwner();
+    scope.input.frames = static_cast<uint32_t>(Config::Instance()->FGDLSSGInterpolationCount.value_or_default());
     scope.sourceGeneration = _inputContinuity.SourceGeneration();
-    scope.reflexPlugin = reinterpret_cast<uintptr_t>(state.optiSlReflex);
+    scope.reflexPlugin = reinterpret_cast<uintptr_t>(state.optiSlReflex.load());
     scope.reflexSetOptions = reinterpret_cast<uintptr_t>(StreamlineProxy::ReflexSetOptions());
     scope.inputPath = static_cast<uint32_t>(state.activeFgInput);
     scope.outputPath = static_cast<uint32_t>(state.activeFgOutput);
@@ -1079,7 +1262,10 @@ bool DLSSG_Dx12::WaitForStarRailF5DsUIAllocator(UINT index)
         }
 
         const auto remaining = static_cast<DWORD>(deadline - now);
+        const auto waitBegin = PipelineTiming::QpcNow();
         waitResult = WaitForSingleObject(_uiFenceEvent, remaining);
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::FgUiAllocatorWait,
+            PipelineTiming::QpcDeltaMs(waitBegin, PipelineTiming::QpcNow()));
         const auto completedAfterWait = _uiFence->GetCompletedValue();
         if (completedAfterWait != UINT64_MAX && completedAfterWait >= fenceValue) return true;
         if (waitResult != WAIT_OBJECT_0 || completedAfterWait == UINT64_MAX)
@@ -1182,8 +1368,10 @@ bool DLSSG_Dx12::SubmitUICommandList(UINT index)
                 (ID3D12CommandList**)&_uiCommandList[index],previewReceipt);
         _uiCommandListResetted[index]=false; // Execute cannot be replayed after a failed Signal.
         if (FAILED(_gameCommandQueue->Signal(_uiFence,_uiAllocatorFenceValues[index]))) return false;
+        ObserveRetiredCopySubmission(index,_uiAllocatorFenceValues[index]);
         RecordDx11GuideSubmission(index);
         ObserveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
+        ObservePassiveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
         return true;
     }
     if (index >= BUFFER_COUNT || !_uiCommandListResetted[index]) return true;
@@ -1204,6 +1392,7 @@ bool DLSSG_Dx12::SubmitUICommandList(UINT index)
     }
     RecordDx11GuideSubmission(index);
     ObserveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
+    ObservePassiveGuideSubmission(index,_uiFence,_uiAllocatorFenceValues[index]);
     return true;
 }
 
@@ -1212,13 +1401,26 @@ DLSSG_Dx12::StarRailPresent DLSSG_Dx12::PrepareStarRailPresent(bool beforeSdkPre
     std::lock_guard continuityLock(_inputContinuityMutex);
     if (dispatchedFrame) *dispatchedFrame = 0;
     if (_starRailUiFailed) return StarRailPresent::Failed;
+    if (!_exposureRebuild.expired() && IsStarRailContinuousOwner())
+    {
+        if (beforeSdkPresent && !SuppressStarRailGapForPresent()) return StarRailPresent::Failed;
+        return StarRailPresent::NativeFallback;
+    }
     if (beforeSdkPresent && OwnsUpscalerDepthContract() && _starRailDispatchPending &&
         !GuideTagsCurrent(_starRailDispatchFrame%BUFFER_COUNT,_starRailDispatchFrame))
         RefuseDepthContract("starrail-pre-sdk-present-guide-pair");
     if (_starRailRuntimeOwner && !IsStarRailContinuousOwner())
     {
         // A changed backend/config/owner is a real teardown, not an input pause.
+        // Only allow visible source fallback if SDK Off + owned queue fence +
+        // slFreeResources=eOk all completed cleanly on a non-removed device.
         Deactivate();
+        const bool cleanlyReleased = !_isActive && !_teardownPending && !_teardownCompleting &&
+            !_teardownQuarantined && !g_dlssgTeardownQuarantined.load() &&
+            !_starRailUiFailed && !_managedRetained && !_starRailRuntimeOwner &&
+            (_device == nullptr || _device->GetDeviceRemovedReason() == S_OK);
+        if (cleanlyReleased)
+            return StarRailPresent::NativeFallback;
         return StarRailPresent::Failed;
     }
     if (IsStarRailContinuousOwner() && _haveRunningOptions)
@@ -1255,10 +1457,24 @@ DLSSG_Dx12::StarRailPresent DLSSG_Dx12::PrepareStarRailPresent(bool beforeSdkPre
                 return StarRailPresent::Proceed;
         }
 
+        if (!beforeSdkPresent && _starRailRecovery.active)
+            ReportStarRailRecovery(_starRailUiBusy ? dlssg::recovery::Step::UiBusy : dlssg::recovery::Step::FreshGuidesMissing);
+
         // Only final SDK admission changes generation state. Early NR selection
         // cannot authorize an On Present without a successful fresh Dispatch.
+        if (beforeSdkPresent && _starRailRecovery.active && !_starRailGapOffAccepted)
+        {
+            if (_frameCount == _starRailRecovery.warningFrame &&
+                _inputContinuity.SourceGeneration() == _starRailRecovery.warningGeneration)
+                return StarRailPresent::Failed;
+            _starRailRecovery.offRetried = true;
+        }
         if (beforeSdkPresent && !PresentStarRailInputGap())
         {
+            if (_starRailRecovery.active && !_starRailRecovery.offRetried &&
+                _frameCount == _starRailRecovery.warningFrame &&
+                _inputContinuity.SourceGeneration() == _starRailRecovery.warningGeneration)
+                return StarRailPresent::Failed;
             FailStarRailUiFrame();
             return StarRailPresent::Failed;
         }
@@ -1328,6 +1544,12 @@ std::shared_ptr<framegen::DlssgPacingLifetime> DLSSG_Dx12::PacingLifetime()
     return _pacingLifetime->OpenAdmission() ? _pacingLifetime : nullptr;
 }
 
+ID3D12Device* DLSSG_Dx12::SourceSimulationDevice(UINT64 frame) const
+{
+    return frame && frame == _frameCount && _haveRunningOptions && _generationState.acceptedGenerated &&
+        _generationState.Accepted(CurrentDispatchScope(static_cast<int>(frame % BUFFER_COUNT)), frame) ? _device : nullptr;
+}
+
 bool DLSSG_Dx12::Dispatch()
 {
     std::lock_guard continuityLock(_inputContinuityMutex);
@@ -1347,6 +1569,13 @@ bool DLSSG_Dx12::Dispatch()
     const bool resumingInputGap = _inputContinuity.Held();
     const bool starRailFrame = IsStarRailContinuousOwner();
     const bool restartStarRailRuntime = starRailFrame && _starRailGapOffAccepted;
+    if (starRailFrame && _starRailRecovery.active)
+    {
+        const auto gate = dlssg::recovery::ResumeGate(_starRailGapOffAccepted, _starRailRecovery.sourcePresents,
+            dlssg::detail::starRailRecoverySpent.load(std::memory_order_acquire),
+            _starRailRecovery.presentedGeneration == _inputContinuity.SourceGeneration(), _starRailRecovery.resumeAttempted);
+        if (gate != dlssg::recovery::Step::Count) { ReportStarRailRecovery(gate); return false; }
+    }
     const auto sourceGeneration = _inputContinuity.SourceGeneration();
     const bool resetStarRailHistory = starRailFrame && (resumingInputGap ||
         restartStarRailRuntime || _starRailDispatchGeneration != sourceGeneration);
@@ -1390,7 +1619,10 @@ bool DLSSG_Dx12::Dispatch()
     if (!IsActive() || IsPaused())
         return false;
     if (depthContractFrame && !GuideTagsCurrent(fIndex,willDispatchFrame))
+    {
+        ReportStarRailRecovery(dlssg::recovery::Step::GuideContractRejected);
         return RefuseDepthContract("current-guide-pair");
+    }
     const auto sourceStillCurrent = [&]() {
         return sourceGeneration == _inputContinuity.SourceGeneration() && willDispatchFrame == _frameCount &&
             _inputContinuity.Current(fIndex, willDispatchFrame, CurrentInputOwner());
@@ -1415,14 +1647,30 @@ bool DLSSG_Dx12::Dispatch()
     // newly lowered raw maximum bounds this very submission. This is not a
     // post-Present completion read or permission to reuse tagged resources.
     sl::DLSSGState actualState {};
-    auto stateResult = sl::Result::eErrorInvalidState;
-    stateResult = QueryProviderState(actualState);if (!CanSubmitInputs() || !_isActive || sourceFrameCount != _frameCount ||
+    const auto stateResult = QueryProviderState(actualState);
+    if (!CanSubmitInputs() || !_isActive || sourceFrameCount != _frameCount ||
         sourceGeneration != _inputContinuity.SourceGeneration() || !(sourceInputOwner == CurrentInputOwner()))
+    {
+        if (starRailFrame) LOG_INFO("StarRail FG query invalidated: frame={} generation={} currentFrame={} currentGeneration={} result={}",
+            sourceFrameCount, sourceGeneration, _frameCount, _inputContinuity.SourceGeneration(), static_cast<int>(stateResult));
         return false;
+    }
+#if defined(F6_PRESENTATION_PROBE)
+    if (starRailFrame && stateResult == sl::Result::eOk && F6PresentationProbe::starRailFault &&
+        F6PresentationProbe::starRailFault(F6PresentationProbe::StarRailFault::Capability, sourceFrameCount))
+        _generationState.InvalidateCapability();
+#endif
     const int requestedInterpolationCount = Config::Instance()->FGDLSSGInterpolationCount.value_or_default();
     const auto selection = _generationState.Select(CurrentProviderOwner(), requestedInterpolationCount,
         Config::Instance()->FGDLSSGForceDMFG.value_or_default());
-    if (!selection) return false; // Unknown/zero capability is never assumed to support 2x, let alone 6x.
+    if (!selection || (starRailFrame && _starRailRecovery.active && stateResult != sl::Result::eOk))
+    {
+        if (starRailFrame && _starRailRecovery.active)
+            ReportStarRailRecovery(dlssg::recovery::Step::CapabilityRejected, static_cast<int>(stateResult));
+        else if (starRailFrame) LOG_INFO("StarRail FG capability unavailable: frame={} generation={} result={} reportedMax={} status={}",
+            sourceFrameCount, sourceGeneration, static_cast<int>(stateResult), actualState.numFramesToGenerateMax, static_cast<int>(actualState.status));
+        return false;
+    }
 
     sl::DLSSGOptions options {};
     options.mode = sl::DLSSGMode::eOn;
@@ -1435,6 +1683,11 @@ bool DLSSG_Dx12::Dispatch()
         const auto tag = _resourceReady[fIndex].find(type);
         return tag != _resourceReady[fIndex].end() && tag->second;
     };
+    if (starRailFrame && _starRailRecovery.active && !tagAccepted(FG_ResourceType::PresentColor))
+    {
+        ReportStarRailRecovery(dlssg::recovery::Step::PresentColourMissing);
+        return false;
+    }
     const bool currentColourPair = _guideUiTagFrame[fIndex] == willDispatchFrame &&
         _guideUiTagGeneration[fIndex] == sourceGeneration;
     options.enableUserInterfaceRecomposition =
@@ -1456,6 +1709,7 @@ bool DLSSG_Dx12::Dispatch()
         options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
     StreamlineHooks::applyMenuDlssgInterlock(options, true);
     const auto optionsScope = CurrentDispatchScope(fIndex);
+    if (optionsScope.input.frames != static_cast<uint32_t>(requestedInterpolationCount)) return false;
     const auto optionsFrame = _frameCount;
     const auto setAndObserveOptions = [&]() {
         // Any enable attempt can supersede an old Off, even if it reenters a
@@ -1593,7 +1847,8 @@ bool DLSSG_Dx12::Dispatch()
             LOG_ERROR("Couldn't set Reflex options, error: {}", magic_enum::enum_name(result));
         return result;
     };
-    // F5-DS submits DLSSG options before Reflex on real guide Dispatches.
+    // Initial dispatch applies DLSSG before Reflex. Retained-gap recovery
+    // reacquires Reflex before re-enabling DLSSG below.
     sl::Result dispatchOptionsResult = sl::Result::eOk;
     if (!resumingInputGap && (dispatchOptionsResult = setAndObserveOptions()) != sl::Result::eOk)
     {
@@ -1605,6 +1860,7 @@ bool DLSSG_Dx12::Dispatch()
     const auto reflexResult = setReflexOptions();
     if (reflexResult != sl::Result::eOk)
     {
+        ReportStarRailRecovery(dlssg::recovery::Step::ReflexRejected, static_cast<int>(reflexResult));
         InvalidateDispatchOptions();
         if (nativeSource) return RefuseDepthContract("native-reflex-options");
         return false;
@@ -1659,6 +1915,7 @@ bool DLSSG_Dx12::Dispatch()
         StreamlineProxy::GetNewFrameToken()(frameToken, &frameId);
     if (tokenResult != sl::Result::eOk || frameToken == nullptr)
     {
+        ReportStarRailRecovery(dlssg::recovery::Step::TokenRejected, static_cast<int>(tokenResult));
         LOG_ERROR("GetNewFrameToken error: {} ({})", magic_enum::enum_name(tokenResult), (UINT) tokenResult);
 
         state.fgChanged = true;
@@ -1706,6 +1963,7 @@ bool DLSSG_Dx12::Dispatch()
     if (result != sl::Result::eOk)
     {
         LOG_ERROR("SetConstants error: {} ({})", magic_enum::enum_name(result), (UINT) result);
+        ReportStarRailRecovery(dlssg::recovery::Step::ConstantsRejected, static_cast<int>(result));
 
         state.fgChanged = true;
         UpdateTarget();
@@ -1717,9 +1975,24 @@ bool DLSSG_Dx12::Dispatch()
     if (starRailFrame && !sourceStillCurrent()) return false;
     if (resumingInputGap)
     {
-        if (options.mode == sl::DLSSGMode::eOff ||
-            setAndObserveOptions() != sl::Result::eOk)
+        if (starRailFrame && _starRailRecovery.active)
         {
+            if (options.mode == sl::DLSSGMode::eOff ||
+                dlssg::detail::starRailRecoverySpent.exchange(true, std::memory_order_acq_rel)) return false;
+            _starRailRecovery.resumeAttempted = true;
+            ReportStarRailRecovery(dlssg::recovery::Step::EnableAttempt);
+        }
+        if (options.mode == sl::DLSSGMode::eOff ||
+            (dispatchOptionsResult = setAndObserveOptions()) != sl::Result::eOk)
+        {
+            if (starRailFrame && _starRailRecovery.active && sourceStillCurrent())
+            {
+                ReportStarRailRecovery(dlssg::recovery::Step::EnableRejected, static_cast<int>(dispatchOptionsResult));
+                // An unsuccessful On request invalidates the previous Off proof.
+                _starRailGapOffAccepted = false;
+                InvalidateDispatchOptions();
+                return false;
+            }
             Deactivate();
             UpdateTarget();
             return false;
@@ -1763,6 +2036,7 @@ bool DLSSG_Dx12::Dispatch()
             LOG_INFO("R957 StarRail F5-DS scheduling selected: input_epoch={} source_frame={}; SDK unchanged, real GPU owners retained",
                 _inputOwnerEpoch, willDispatchFrame);
         _starRailRuntimeOwner = true;
+        _starRailBackendRevision = BackendSelection::Dx11Revision();
         _starRailGapOffAccepted = false;
         _starRailDispatchPending = _haveRunningOptions;
         _starRailDispatchFrame = willDispatchFrame;
@@ -1776,6 +2050,7 @@ bool DLSSG_Dx12::Dispatch()
             auto& observation=_guideObservations[fIndex];auto& snapshot=observation.snapshot;
             snapshot.scaleX=constData.mvecScale.x;snapshot.scaleY=constData.mvecScale.y;
             snapshot.jitterX=constData.jitterOffset.x;snapshot.jitterY=constData.jitterOffset.y;
+            snapshot.sdkConstantsKnown=true;
             snapshot.depthInverted=constData.depthInverted==sl::Boolean::eTrue;
             snapshot.accepted=true;
             snapshot.uiProtected=options.enableUserInterfaceRecomposition==sl::eTrue;
@@ -1805,6 +2080,8 @@ bool DLSSG_Dx12::Dispatch()
         }
         catch (...) {}
     }
+    else if (!OwnsDepthContract())
+        ObservePassiveGuideConstantsAccepted(fIndex, willDispatchFrame, sourceGeneration, constData);
 
     // Menu interlocks may successfully submit Off. That does not authorize a
     // native source transaction at the next SDK Present.
@@ -2044,15 +2321,6 @@ void DLSSG_Dx12::CreateObjects(ID3D12Device* InDevice)
                 }
             }
 
-            if (_scFenceEvent == nullptr)
-            {
-                _scFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-                if (_scFenceEvent == nullptr)
-                {
-                    LOG_ERROR("CreateEvent for SC fence failed");
-                    break;
-                }
-            }
         }
 
     } while (false);
@@ -2072,24 +2340,24 @@ bool DLSSG_Dx12::IsZzzSCOwner() const
         state.currentFG == this && dlssg::depth_contract::SameOwner(state.currentFGSwapchain, _swapChain);
 }
 
-bool DLSSG_Dx12::HasZzzSCWork() const
+bool DLSSG_Dx12::HasSCWork() const
 {
-    for (const auto& work : _zzzSCWork)
+    for (const auto& work : _scWork)
         if (work.queue) return true;
     return false;
 }
 
-bool DLSSG_Dx12::FailZzzSCWork(UINT index, const char* stage, HRESULT result)
+bool DLSSG_Dx12::FailSCWork(UINT index, const char* stage, HRESULT result)
 {
-    auto& work = _zzzSCWork[index];
+    auto& work = _scWork[index];
     work.poisoned = true;
-    _zzzSCFailed = true;
+    _scFailed = true;
     // Also covers Reset / partially recorded shader failure. Only the existing
     // completed host drain may discard and reconstruct this list.
     _scCloseFailed[index] = true;
-    if (!_zzzSCFailureReported)
+    if (!_scFailureReported)
     {
-        _zzzSCFailureReported = true;
+        _scFailureReported = true;
         LOG_ERROR("R711 SC failure: pid={} stage={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} submitted={} signalled={} hr={:X}; owners retained",
             GetCurrentProcessId(), stage, index, (size_t)_scCommandList[index], (size_t)_scCommandAllocator[index],
             (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[index],
@@ -2098,28 +2366,28 @@ bool DLSSG_Dx12::FailZzzSCWork(UINT index, const char* stage, HRESULT result)
     return false;
 }
 
-bool DLSSG_Dx12::PollZzzSCWork(bool* busy)
+bool DLSSG_Dx12::PollSCWork(bool* busy)
 {
     if (busy) *busy = false; // Missing/failed ownership or Signal is never ordinary busy.
     // Caller holds _inputContinuityMutex. No CPU wait and no frame-number proof.
     for (UINT i = 0; i < BUFFER_COUNT; ++i)
     {
-        auto& work = _zzzSCWork[i];
+        auto& work = _scWork[i];
         if (!work.queue) continue;
         if (work.poisoned) return false;
-        if (work.queue.Get() != _gameCommandQueue || work.fence.Get() != _scFence ||
+        if (work.queue.Get() != _gameCommandQueue || work.fence.Get() != _scFence || work.swapchain != _swapChain ||
             !dlssg::depth_contract::SameOwner(work.device.Get(), _device))
-            return FailZzzSCWork(i, "owner-changed", DXGI_ERROR_INVALID_CALL);
+            return FailSCWork(i, "owner-changed", DXGI_ERROR_INVALID_CALL);
         if (!work.submitted || !work.signalled || !_scAllocatorFenceValues[i]) return false;
         const auto completed = work.fence->GetCompletedValue();
         if (completed == UINT64_MAX || work.device->GetDeviceRemovedReason() != S_OK)
-            return FailZzzSCWork(i, "device-removed", DXGI_ERROR_DEVICE_REMOVED);
+            return FailSCWork(i, "device-removed", DXGI_ERROR_DEVICE_REMOVED);
         if (completed < _scAllocatorFenceValues[i])
         {
             if (busy) *busy = true;
-            if (!_zzzSCReuseReported)
+            if (!_scReuseReported)
             {
-                _zzzSCReuseReported = true;
+                _scReuseReported = true;
                 LOG_INFO("R711 SC reuse refused: pid={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} completed={}; poll only",
                     GetCurrentProcessId(), i, (size_t)_scCommandList[i], (size_t)_scCommandAllocator[i],
                     (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[i], completed);
@@ -2137,10 +2405,10 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
 {
     std::lock_guard continuityLock(_inputContinuityMutex);
     if (!CanSubmitInputs()) return nullptr;
-    if (!_zzzSCCompletion && !IsZzzSCOwner()) return IFGFeature_Dx12::GetSCCommandList(index);
-    _zzzSCBusy = false;
-    _zzzSCCompletion = true;
-    if (!IsZzzSCOwner() || !CanSubmitInputs()) return nullptr;
+    _scBusy = false;
+    const bool zzzOwner = IsZzzSCOwner();
+    if (_requireZzzSCOwner && !zzzOwner) return nullptr;
+    _requireZzzSCOwner = _requireZzzSCOwner || zzzOwner;
     if (index < 0) index = GetIndex();
     if (index < 0 || index >= BUFFER_COUNT) return nullptr;
     if (!_scCommandAllocator[0])
@@ -2150,22 +2418,24 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
     }
     if (!_scCommandAllocator[index] || !_scCommandList[index] || !_scFence || !_gameCommandQueue || !_swapChain)
         return nullptr;
-    auto& work = _zzzSCWork[index];
+    auto& work = _scWork[index];
     if (work.poisoned || _scCloseFailed[index]) return nullptr;
     if (_scCommandListResetted[index])
     {
-        if (work.queue.Get() == _gameCommandQueue && work.fence.Get() == _scFence && !work.submitted)
+        if (work.queue.Get() == _gameCommandQueue && work.fence.Get() == _scFence && work.swapchain == _swapChain &&
+            !work.submitted && dlssg::depth_contract::SameOwner(work.device.Get(), _device))
             return _scCommandList[index]; // Append the second SC shader to this exact recording.
-        FailZzzSCWork((UINT)index, "recording-owner", DXGI_ERROR_INVALID_CALL);
+        FailSCWork((UINT)index, "recording-owner", DXGI_ERROR_INVALID_CALL);
         return nullptr;
     }
     // RenderUI / HudlessCompare share mutable two-entry shader heaps across the
     // SC slots. Poll the SC pool before opening another recording as well as
     // protecting this allocator. Do not close/discard a different open slot.
-    if (!PollZzzSCWork(&_zzzSCBusy)) return nullptr;
+    if (!PollSCWork(&_scBusy)) return nullptr;
     work.device = _device;
     work.queue = _gameCommandQueue;
     work.fence = _scFence;
+    work.swapchain = _swapChain;
     Microsoft::WRL::ComPtr<ID3D12Device> queueDevice, fenceDevice;
     if (work.device->GetDeviceRemovedReason() != S_OK ||
         work.queue->GetDevice(IID_PPV_ARGS(&queueDevice)) != S_OK ||
@@ -2173,48 +2443,50 @@ ID3D12GraphicsCommandList* DLSSG_Dx12::GetSCCommandList(int index)
         !dlssg::depth_contract::SameOwner(queueDevice.Get(), _device) ||
         !dlssg::depth_contract::SameOwner(fenceDevice.Get(), _device))
     {
-        FailZzzSCWork((UINT)index, "recording-device", DXGI_ERROR_DEVICE_REMOVED);
+        FailSCWork((UINT)index, "recording-device", DXGI_ERROR_DEVICE_REMOVED);
         return nullptr;
     }
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
     if (FAILED(_swapChain->QueryInterface(IID_PPV_ARGS(&swapchain))) ||
         FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&work.backbuffer))))
     {
-        FailZzzSCWork((UINT)index, "backbuffer", DXGI_ERROR_INVALID_CALL);
+        FailSCWork((UINT)index, "backbuffer", DXGI_ERROR_INVALID_CALL);
         return nullptr;
     }
     auto result = _scCommandAllocator[index]->Reset();
     if (result == S_OK) result = _scCommandList[index]->Reset(_scCommandAllocator[index], nullptr);
     if (result != S_OK)
     {
-        FailZzzSCWork((UINT)index, "Reset", result);
+        FailSCWork((UINT)index, "Reset", result);
         return nullptr;
     }
     _scCommandListResetted[index] = true;
     return _scCommandList[index];
 }
 
-bool DLSSG_Dx12::SubmitZzzSCWork(UINT index)
+bool DLSSG_Dx12::SubmitSCWork(UINT index)
 {
-    auto& work = _zzzSCWork[index];
+    if (index >= BUFFER_COUNT) return false;
+    auto& work = _scWork[index];
     if (work.poisoned || _scCloseFailed[index]) return false;
     if (!_scCommandListResetted[index]) return true;
-    if (!work.queue || !work.fence || work.submitted || work.queue.Get() != _gameCommandQueue ||
-        work.fence.Get() != _scFence || !dlssg::depth_contract::SameOwner(work.device.Get(), _device) ||
-        work.device->GetDeviceRemovedReason() != S_OK || _zzzSCFenceValue >= UINT64_MAX - 1)
-        return FailZzzSCWork(index, "submit-owner", DXGI_ERROR_INVALID_CALL);
+    if (!_scCommandList[index] || !work.queue || !work.fence || work.submitted || work.queue.Get() != _gameCommandQueue ||
+        work.fence.Get() != _scFence || work.swapchain != _swapChain ||
+        !dlssg::depth_contract::SameOwner(work.device.Get(), _device) ||
+        work.device->GetDeviceRemovedReason() != S_OK || _scFenceValue >= UINT64_MAX - 1)
+        return FailSCWork(index, "submit-owner", DXGI_ERROR_INVALID_CALL);
     const auto closeResult = _scCommandList[index]->Close();
-    if (closeResult != S_OK) return FailZzzSCWork(index, "Close", closeResult);
-    _scAllocatorFenceValues[index] = ++_zzzSCFenceValue;
+    if (closeResult != S_OK) return FailSCWork(index, "Close", closeResult);
+    _scAllocatorFenceValues[index] = ++_scFenceValue;
     work.submitted = true; // Execute is void; subsequent Signal failure cannot cancel it.
     work.queue->ExecuteCommandLists(1, (ID3D12CommandList**)&_scCommandList[index]);
     _scCommandListResetted[index] = false;
     const auto result = work.queue->Signal(work.fence.Get(), _scAllocatorFenceValues[index]);
-    if (result != S_OK) return FailZzzSCWork(index, "Signal", result);
+    if (result != S_OK) return FailSCWork(index, "Signal", result);
     work.signalled = true;
-    if (!_zzzSCSubmitReported)
+    if (!_scSubmitReported)
     {
-        _zzzSCSubmitReported = true;
+        _scSubmitReported = true;
         LOG_INFO("R711 SC submitted: pid={} slot={} list={:X} allocator={:X} queue={:X} fence={:X} target={} completed={}; SC only, FG reader completion UNKNOWN",
             GetCurrentProcessId(), index, (size_t)_scCommandList[index], (size_t)_scCommandAllocator[index],
             (size_t)work.queue.Get(), (size_t)work.fence.Get(), _scAllocatorFenceValues[index], work.fence->GetCompletedValue());
@@ -2225,9 +2497,9 @@ bool DLSSG_Dx12::SubmitZzzSCWork(UINT index)
 bool DLSSG_Dx12::Present()
 {
     std::lock_guard continuityLock(_inputContinuityMutex);
-    if (!CanSubmitInputs()) return false;
+    if (!CanSubmitInputs()) { ReportStarRailRecovery(dlssg::recovery::Step::InputAdmissionClosed); return false; }
     ResetCompletedGuideRecordings();
-    if (OwnsUpscalerDepthContract() && _depthSourceRejected) return false;
+    if (OwnsUpscalerDepthContract() && _depthSourceRejected) { ReportStarRailRecovery(dlssg::recovery::Step::GuideContractRejected); return false; }
     const bool inputGap = _inputContinuity.Held();
     if (inputGap)
     {
@@ -2250,17 +2522,22 @@ bool DLSSG_Dx12::Present()
     UINT64 selectedStarRailFrame = 0;
     auto fIndex = IsStarRailF5DsOwner() && !inputGap ? SelectStarRailF5DsFrame(selectedStarRailFrame) :
         (inputGap || IsStarRailUiOwner() || OwnsDepthContract()) ? GetIndex() : GetIndexWillBeDispatched();
-    if (fIndex < 0) return false;
+    if (fIndex < 0 || fIndex >= BUFFER_COUNT) return false;
     if (!OrderNativeGuides(static_cast<UINT>(fIndex)))
         return CanSubmitInputs() ? RefuseDepthContract("native-source-not-submitted",false) : false;
     if (!inputGap && OwnsUpscalerDepthContract() &&
         (_dx11GuideSealedFrame[fIndex]!=_frameCount ||
          GuideCapture::GetPreviewMode()==GuideCapture::PreviewMode::FgColour))
         CaptureAcceptedGuides(static_cast<UINT>(fIndex));
+    if (!inputGap && !OwnsDepthContract() &&
+        GuideCapture::GetPreviewMode()==GuideCapture::PreviewMode::FgColour)
+        CapturePassivePresentColour(static_cast<UINT>(fIndex));
     LOG_DEBUG("fIndex: {}", fIndex);const auto failSubmission = [&]() {
         // Includes a UI Execute followed by failed Signal: commands are already
         // submitted, so retain every real owner until the existing safe host drain.
         // No drain or reconstruction runs on this Present/recording stack.
+        if (_scCommandListResetted[fIndex] && !_scCloseFailed[fIndex])
+            FailSCWork(static_cast<UINT>(fIndex), "frame-aborted", E_FAIL);
         _managedRetained = true;
         Deactivate();
         UpdateTarget();
@@ -2268,6 +2545,7 @@ bool DLSSG_Dx12::Present()
         _resourceReady[fIndex].clear();
         return false;
     };
+    if (_scFailed) return failSubmission();
 
     bool scRecordingFailed = false;
     bool scDeferred = false;
@@ -2289,11 +2567,11 @@ bool DLSSG_Dx12::Present()
                 if (Config::Instance()->FGUIPremultipliedAlpha.value_or_default() != _renderUI->IsPreMultipliedAlpha())
                 {
                     bool busy = false;
-                    if (_zzzSCCompletion && !PollZzzSCWork(&busy))
+                    if (!PollSCWork(&busy))
                     {
                         // Keep the old shader and its actual SC owners. Only this
                         // optional work is deferred; independent FG inputs still submit.
-                        if (busy && !_zzzSCFailed) scDeferred = true;
+                        if (busy && !_scFailed) scDeferred = true;
                         else scRecordingFailed = true;
                     }
                     else
@@ -2308,18 +2586,17 @@ bool DLSSG_Dx12::Present()
                     auto commandList = GetSCCommandList(fIndex);
                     if (!commandList)
                     {
-                        if (!_zzzSCCompletion) return false; // Preserve non-ZZZ failure handling.
-                        if (_zzzSCBusy && !_zzzSCFailed) scDeferred = true;
+                        if (_scBusy && !_scFailed) scDeferred = true;
                         else scRecordingFailed = true;
                     }
                     else
                     {
-                        if (_zzzSCCompletion) _zzzSCWork[fIndex].ui = ui->GetResource();
+                        _scWork[fIndex].ui = ui->GetResource();
                         const bool recorded = _renderUI->Dispatch(
                             (IDXGISwapChain3*)_swapChain, commandList, ui->GetResource(), ui->state);
-                        if (_zzzSCCompletion && !recorded)
+                        if (!recorded)
                         {
-                            FailZzzSCWork((UINT)fIndex, "RenderUI", E_FAIL);
+                            FailSCWork((UINT)fIndex, "RenderUI", E_FAIL);
                             scRecordingFailed = true;
                         }
                     }
@@ -2357,18 +2634,17 @@ bool DLSSG_Dx12::Present()
                         auto commandList = GetSCCommandList(fIndex);
                         if (!commandList)
                         {
-                            if (!_zzzSCCompletion) return false;
-                            if (_zzzSCBusy && !_zzzSCFailed) scDeferred = true;
+                            if (_scBusy && !_scFailed) scDeferred = true;
                             else scRecordingFailed = true;
                         }
                         else
                         {
-                            if (_zzzSCCompletion) _zzzSCWork[fIndex].hudless = hudless->GetResource();
+                            _scWork[fIndex].hudless = hudless->GetResource();
                             const bool recorded = _hudlessCompare->Dispatch(
                                 (IDXGISwapChain3*)_swapChain, commandList, hudless->GetResource(), hudless->state);
-                            if (_zzzSCCompletion && !recorded)
+                            if (!recorded)
                             {
-                                FailZzzSCWork((UINT)fIndex, "HudlessCompare", E_FAIL);
+                                FailSCWork((UINT)fIndex, "HudlessCompare", E_FAIL);
                                 scRecordingFailed = true;
                             }
                         }
@@ -2401,25 +2677,11 @@ bool DLSSG_Dx12::Present()
             // optional final-colour preview and ordinary Present recordings.
             if (!SubmitUICommandList(static_cast<UINT>(fIndex))) return failSubmission();
         }
+        if (!OwnsDepthContract() && _dx11PassiveGuideBorrowed[fIndex] &&
+            !SealPassiveDx11GuideInputs(_gameCommandQueue))
+            return failSubmission();
 
-        if (_zzzSCCompletion)
-        {
-            if (!SubmitZzzSCWork((UINT)fIndex)) return failSubmission();
-        }
-        else if (_scCommandListResetted[fIndex])
-        {
-            LOG_DEBUG("Executing _scCommandList[{}]: {:X}", fIndex, (size_t) _scCommandList[fIndex]);
-            auto closeResult = _scCommandList[fIndex]->Close();
-
-            if (closeResult != S_OK)
-            {
-                LOG_ERROR("_scCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
-                _scCloseFailed[fIndex] = true; // UI may already be executing on the real queue.
-                return failSubmission();
-            }
-            _gameCommandQueue->ExecuteCommandLists(1, (ID3D12CommandList**) &_scCommandList[fIndex]);
-            _scCommandListResetted[fIndex] = false;
-        }
+        if (!SubmitSCWork((UINT)fIndex)) return failSubmission();
     }
 
     // StarRail uses the successful fresh Dispatch at final SDK admission, never
@@ -2480,6 +2742,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
     if (fIndex < 0 || fIndex >= BUFFER_COUNT) return false;
 
     auto& type = inputResource->type;
+    if (type == FG_ResourceType::HudlessColor && !AllowsHudless()) return false;
     if (OwnsUpscalerDepthContract() && type==FG_ResourceType::HudlessColor &&
         inputResource!=_upscalerColourPublication)
     {
@@ -2508,6 +2771,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
     const bool checkedGuide=OwnsDepthContract() &&
         (type==FG_ResourceType::Depth || type==FG_ResourceType::Velocity);
     const auto publicationOwner=CurrentInputOwner();
+    const auto passivePublicationOwner=CurrentPassiveGuideOwner();
     if (checkedGuide)
     {
         if (!_upscalerGuidePublication || inputResource!=_upscalerGuidePublication->resource)
@@ -2553,13 +2817,8 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 
     std::unique_lock<std::shared_mutex> lock(_resourceMutex[fIndex]);
 
-    if (native::OpticalFgNrEnabled() && type == FG_ResourceType::HudlessColor) return false;
-
     if (type == FG_ResourceType::HudlessColor)
     {
-        if (Config::Instance()->FGDisableHudless.value_or_default())
-            return false;
-
         // Making a copy if it's just valid now to be able to use it later
         if (State::Instance().fgHudlessCompare && inputResource->validity == FG_ResourceValidity::ValidNow)
             inputResource->validity = FG_ResourceValidity::ValidButMakeCopy;
@@ -2629,7 +2888,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
         _resourceReady[fIndex].erase(type);
     }
     auto fResource = &_frameResources[fIndex][type];
-    if (checkedGuide) fResource->copy = nullptr; // An old allocation is not this guide publication's result.
+    if (checkedGuide || joinedColour) fResource->copy = nullptr; // An old allocation is not this guide publication's result.
     fResource->type = type;
     fResource->state = inputResource->state;
     fResource->validity = inputResource->validity;
@@ -2787,6 +3046,8 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             indexDiff += BUFFER_COUNT;
 
         // We will us UI color later with Render UI
+        uint32_t acceptedToken = 0;
+        bool passiveTokenCaptured = false;
         {
             auto frameId = nativeSource ? nativeSource.sdkFrame : static_cast<uint32_t>(_frameCount - indexDiff);
 
@@ -2810,6 +3071,7 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             // owner change must not publish the result into a newer slot.
 
             const auto nativeTagToken=nativeSource ? static_cast<uint32_t>(*frameToken) : 0;
+            if (type == FG_ResourceType::HudlessColor && !AllowsHudless()) return false;
             auto result = StreamlineProxy::SetTagForFrame()(*frameToken, viewport, &resourceTag, 1, fResource->cmdList);
             if (nativeSource && (nativeSource.serial<=3 || nativeSource.serial%600==0))
                 LOG_INFO("F6 ZZZ source tag: api={} game_viewport={} provider_viewport={} serial={} frame={} upstream_raw={} sdk_frame={} token_frame={} type={} list={} thread={} result={}",
@@ -2817,9 +3079,10 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
                     nativeSource.serial,nativeSource.frame,
                     nativeSource.sdkFrame,nativeSource.sdkFrame,nativeTagToken,static_cast<uint32_t>(resourceTag.type),
                     reinterpret_cast<uintptr_t>(fResource->cmdList),GetCurrentThreadId(),static_cast<int>(result));
-            LOG_DEBUG("SetTagForFrame, frameId: {}, type: {} result: {} ({})", frameId, magic_enum::enum_name(type),
-                          magic_enum::enum_name(result), (int32_t) result);if (result != sl::Result::eOk)
+            if (result != sl::Result::eOk)
             {
+                LOG_WARN("SetTagForFrame failed, frameId: {}, type: {} result: {} ({})", frameId, magic_enum::enum_name(type),
+                         magic_enum::enum_name(result), (int32_t) result);
                 // This optional colour join cannot revoke the independent
                 // accepted guide contract. Preserve normal failure handling
                 // for required guides and all other publication routes.
@@ -2831,6 +3094,12 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
                 }
 
                 return false;
+            }
+            LOG_TRACE("SetTagForFrame, frameId: {}, type: {} result: eOk (0)", frameId, magic_enum::enum_name(type));
+            if (!checkedGuide && WantsPassiveGuideToken(fIndex, type))
+            {
+                acceptedToken = static_cast<uint32_t>(*frameToken);
+                passiveTokenCaptured = true;
             }
             // Map retention is not SDK tag acceptance. Observe only the exact
             // leased HUDless input after its real successful SetTagForFrame.
@@ -2863,6 +3132,28 @@ bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
             // The SDK token clock remains separate from the Evaluate/cache ID.
             _guideObservations[fIndex].snapshot.providerFrame=nativeSource ?
                 nativeSource.sdkFrame : static_cast<uint32_t>(sourceFrame);
+        }
+        else if ((type == FG_ResourceType::Depth || type == FG_ResourceType::Velocity) &&
+                 passiveTokenCaptured &&
+                 (GuideDiagnostics::ConsumerObservationDemand().load(std::memory_order_acquire) ||
+                  GuideCapture::PreviewWanted(GuideCapture::Stream::Fg) ||
+                  GuideCapture::OfflineWanted(GuideCapture::Stream::Fg)) &&
+                 !OwnsDepthContract() && CanSubmitInputs() && sourceFrame == _frameCount &&
+                 sourceGeneration == _inputContinuity.SourceGeneration() &&
+                 publicationOwner == CurrentInputOwner() &&
+                 passivePublicationOwner == CurrentPassiveGuideOwner())
+        {
+            auto* taggedResource = fResource->GetResource();
+            const auto actualDesc = taggedResource->GetDesc();
+            const GuideDiagnostics::Resource actual {
+                true, static_cast<UINT>(actualDesc.Format), actualDesc.Width, actualDesc.Height,
+                { fResource->left, fResource->top, static_cast<UINT>(fResource->width), fResource->height }
+            };
+            const bool regionValid = dlssg::depth_contract::Region(
+                actualDesc, fResource->left, fResource->top, fResource->width, fResource->height);
+            RecordPassiveGuideTag(fIndex, type == FG_ResourceType::Depth, passivePublicationOwner,
+                sourceFrame, sourceGeneration, fResource->cmdList, acceptedToken, actual,
+                taggedResource, fResource->state, regionValid, orientation, flipped);
         }
         if ((type==FG_ResourceType::HudlessColor || type==FG_ResourceType::UIColor) &&
             sourceFrame==_frameCount && sourceGeneration==_inputContinuity.SourceGeneration() &&
@@ -2903,7 +3194,7 @@ void DLSSG_Dx12::SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue
         _starRailGuideQueueCurrent=_starRailGuidePresentQueue &&
             dlssg::depth_contract::SameOwner(_starRailGuidePresentQueue.Get(),queue);
         // Keep the old queue and its owners when SC completion is still unknown.
-        if (_zzzSCCompletion && !PollZzzSCWork()) return;
+        if (!PollSCWork()) return;
         if (_managedRetained || _inputContinuity.Held()) Deactivate();
         if (!CompletePendingTeardown())
         {
@@ -2912,6 +3203,8 @@ void DLSSG_Dx12::SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue
         }
         ++_inputOwnerEpoch;
         _inputContinuity.Clear();
+        for (auto& receipt : _passiveGuideReceipts)
+            receipt.Reset();
     }
     _gameCommandQueue = queue;
 }

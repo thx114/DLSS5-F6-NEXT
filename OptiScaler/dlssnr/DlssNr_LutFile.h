@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -18,6 +19,11 @@
 
 namespace DlssNr
 {
+inline std::filesystem::path LutPathFromUtf8(const std::string& path)
+{
+    return std::filesystem::path(std::u8string(path.begin(), path.end()));
+}
+
 // The .cube spec allows LUT_3D_SIZE 2..256. Capped lower here: every LUT anyone actually ships (17, 33,
 // 65) is far below it, and the eventual GPU texture is size^3 texels, so the cap bounds that too.
 constexpr int kMaxLutSize = 128;
@@ -56,7 +62,14 @@ inline bool TryParseFloat(const std::string& token, float* out)
 // (shown in the menu's status line, DlssNr_Menu.cpp) rather than a generic "failed to load".
 inline bool ParseCube(const std::string& path, Lut3D* out, std::string* error)
 {
-    std::ifstream file(path);
+    std::ifstream file;
+    try { file.open(LutPathFromUtf8(path)); }
+    catch (const std::filesystem::filesystem_error&) { }
+#ifdef _WIN32
+    // Earlier menu versions saved the local code page for non-ASCII paths.
+    if (!file.is_open())
+        file.open(path);
+#endif
     if (!file.is_open())
     {
         *error = "could not open " + path;

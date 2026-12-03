@@ -3,6 +3,7 @@
 #include "NrConsumerDepth.h"
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeNaturalAssociation.h>
+#include <runtime/ComIdentity.h>
 #include <runtime/SwapchainColorSpace.h>
 #include <wrl/client.h>
 #include <memory>
@@ -24,14 +25,15 @@ class BridgeScope final
     UINT index_ = 0;
     ID3D12CommandQueue* copyQueue_ = nullptr;
     ID3D12Fence* copyFence_ = nullptr;
+    ID3D12Resource* copiedColour_ = nullptr;
     uint64_t copyValue_ = 0;
     Key key_;
     BridgeScope(IDXGISwapChain* original, ID3D11Device* device,
         UINT index, IDXGISwapChain* child, ID3D12CommandQueue* producer,
         ID3D12CommandQueue* consumer, uint64_t epoch, ID3D12CommandQueue* copyQueue,
-        ID3D12Fence* copyFence, uint64_t copyValue) noexcept
+        ID3D12Fence* copyFence, uint64_t copyValue, ID3D12Resource* copiedColour) noexcept
         : original_(original), device_(device), index_(index),
-          copyQueue_(copyQueue), copyFence_(copyFence), copyValue_(copyValue),
+          copyQueue_(copyQueue), copyFence_(copyFence), copiedColour_(copiedColour), copyValue_(copyValue),
           key_{reinterpret_cast<uintptr_t>(child), reinterpret_cast<uintptr_t>(producer),
               reinterpret_cast<uintptr_t>(consumer), epoch, GetCurrentThreadId()}
     {
@@ -42,7 +44,27 @@ class BridgeScope final
     BridgeScope(const BridgeScope&) = delete;
     BridgeScope& operator=(const BridgeScope&) = delete;
 
+    static bool SameCopyOwner(IUnknown* retained, IUnknown* caller) noexcept
+    {
+        if (!retained || !caller) return false;
+        if (retained == caller) return true;
+        const auto identity = ComIdentity::Get(retained);
+        return identity && identity == ComIdentity::Get(caller);
+    }
+
 public:
+    static bool HasOrderedOriginalCopy(IDXGISwapChain* child, ID3D12Resource* color,
+        ID3D12CommandQueue* producer, ID3D12CommandQueue* consumer, uint64_t epoch) noexcept
+    {
+        const auto* active = current_;
+        const Key caller{reinterpret_cast<uintptr_t>(child), reinterpret_cast<uintptr_t>(producer),
+            reinterpret_cast<uintptr_t>(consumer), epoch, GetCurrentThreadId()};
+        return active && active->original_ && active->device_ &&
+            MatchesOrderedCopyScope(active->key_, caller) && SameCopyOwner(active->copiedColour_, color) &&
+            SameCopyOwner(active->copyQueue_, producer) && active->copyFence_ &&
+            ReadyValueValid(active->copyValue_, active->copyFence_->GetCompletedValue());
+    }
+
     static std::shared_ptr<const HoYoShade::NaturalAssociation::Source> Capture(
         IDXGISwapChain* child, ID3D12Resource* color, ID3D12CommandQueue* producer,
         ID3D12CommandQueue* consumer, uint64_t epoch, HoYoShade::ProducerReady& submitted,
@@ -54,7 +76,7 @@ public:
         const Key caller{reinterpret_cast<uintptr_t>(child), reinterpret_cast<uintptr_t>(producer),
             reinterpret_cast<uintptr_t>(consumer), epoch, GetCurrentThreadId()};
         if (!active || !Matches(active->key_, caller) || !active->original_ || !active->device_ ||
-            !active->copyQueue_ || !active->copyFence_ ||
+            !color || active->copiedColour_ != color || !active->copyQueue_ || !active->copyFence_ ||
             !ReadyValueValid(active->copyValue_, active->copyFence_->GetCompletedValue())) return {};
         Microsoft::WRL::ComPtr<IDXGISwapChain3> indexed;
         Microsoft::WRL::ComPtr<ID3D12Resource> currentColor;

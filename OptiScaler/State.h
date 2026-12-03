@@ -224,12 +224,8 @@ class State
     bool gameCalledSlInit = false;
 
     // optis dlls
-    HMODULE optiSlInterposer = nullptr;
-    HMODULE optiSlCommon = nullptr;
-    HMODULE optiSlDLSSG = nullptr;
-    HMODULE optiSlReflex = nullptr;
-    HMODULE optiSlPCL = nullptr;
-    HMODULE optiDLSSG = nullptr;
+    std::atomic<HMODULE> optiSlInterposer{nullptr}, optiSlCommon{nullptr}, optiDLSSG{nullptr};
+    std::atomic<HMODULE> optiSlDLSSG{nullptr}, optiSlReflex{nullptr}, optiSlPCL{nullptr};
 
     // NGX OTA
     std::string NGX_OTA_Dlss;

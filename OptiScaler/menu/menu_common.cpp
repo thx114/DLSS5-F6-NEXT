@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include <upscalers/BackendSelection.h>
 
 #if defined(_MSC_VER)
@@ -6,21 +6,41 @@
 #endif
 
 #include "menu_common.h"
+#include "F6Motion.h"
 #include "MenuHotpathContext.h"
+#include "ReflexMonitorSample.h"
 #include "MenuPages.h"
 #include "DlssPresetMenuPolicy.h"
 #include "NextgenUi.h"
+#include "NextgenWidgets.h"
 #include "NextgenF5Panels.h"
 #include "GuideDiagnosticsMenu.h"
+#include "NrCaptureCountdown.h"
 #include <runtime/GuideCalibrationRuntime.h>
 #include "UiLocalization.h"
+#include "HoYoShadeLocalization.h"
+#include "MiRocketCards.h"
+#include "MiModPicker.h"
+#include "NativeFilePicker.h"
 #include <mods/gimi/GimiRuntime.h>
-#include <uid/DrawUidPanel.h>
+#include <mods/gimi/GimiSelectionPlan.h>
+#include <mods/MiHostAvailability.h>
+#include <mods/gimi/MiRocketCatalog.h>
+#include <mods/MiWorkLane.h>
+#include <mods/textures/MiTextureCatalog.h>
+#include <mods/zzmi/ZzmiDx12.h>
+#include <mods/zzmi/ZzmiCapture.h>
+#include <mods/zzmi/ZzmiCpuTiming.h>
+#include <mods/gimi/GimiUserState.h>
+#include <mods/gimi/MiGame.h>
 #include <runtime/GameIdentity.h>
 #include <runtime/F6InputPolicy.h>
 #include <framegen/dlssg/DlssgTelemetry.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <framegen/dlssg/DlssgSourceSimulation.h>
+#include <framegen/FgSourceCpuLatency.h>
 #include <framegen/FgRuntimeStatus.h>
+#include <framegen/FgProviderIdentity.h>
 #include <framegen/GuideOrientation.h>
 #include <dlssnr/DlssNr_ExposureScan.h>
 
@@ -30,6 +50,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include <dlssnr/DlssNr.h>
@@ -60,6 +81,12 @@
 #include <version_check.h>
 
 #include <upscaler_time/UpscalerTime_Vk.h>
+#include <runtime/PipelineTiming.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
+#include "OverlayStageHistory.h"
+#include "OverlayTimingLayout.h"
+#include <runtime/GameIdentity.h>
+#include <integration/HoYoShadeFilterTiming.h>
 
 #include <imgui/imgui_internal.h>
 #include <imgui/ImGuiNotify.hpp>
@@ -179,88 +206,6 @@ static ImVec2 splashPosition(-1000.0f, -1000.0f);
 static ImVec2 splashSize(0.0f, 0.0f);
 static double splashStart = 0.0;
 static double splashLimit = 0.0;
-static std::vector<std::string> splashText = { "巧用超分，轻松畅玩",
-                                               "超分之力与你同在…",
-                                               "精彩从这里开始…",
-                                               "还有更多超分方案吗？",
-                                               "生成像素，生成帧…",
-                                               "生成帧准备好了…",
-                                               "为像素和帧数而来…",
-                                               "别忘了试试超采样。",
-                                               "逐帧提升分辨率！",
-                                               "你的像素即将升级。",
-                                               "低分辨率不是问题。",
-                                               "DLSS，我们更上一层！",
-                                               "再找找合适的分辨率。",
-                                               "向更高帧率出发…",
-                                               "检查一下帧调度吧。",
-                                               "带上这个超分工具再出发。",
-                                               "超分之后，焕然一新。",
-                                               "相信流程，也留意闪烁。",
-                                               "生成帧，已就绪。",
-                                               "性能的魔法",
-                                               "经典超分，值得收藏。",
-                                               "原生渲染也有替代选择。",
-                                               "超分越多，开销越少。",
-                                               "升级显卡永远不晚。",
-                                               "让生成像素助力画面。",
-                                               "Intel 已为更多显卡开放 XeFG。",
-                                               "Nukem 多倍插帧，100%% 认真推荐。",
-                                               "这里也有原生像素！",
-                                               "别只盯着一个像素看。",
-                                               "也支持软件 XeSS！",
-                                               "画面模糊？试试 RCAS。",
-                                               "感谢 nitec！",
-                                               "由 By-U 测试认可。",
-                                               "0.8 版本的小秘密。",
-                                               "期待 AMD FSR4 DP4a。",
-                                               "超分爱好者集合！",
-                                               "让画面以超分方式呈现。",
-                                               "愿今天游戏稳定运行。",
-                                               "扩展与增强",
-                                               "今天已经崩溃五次了。",
-                                               "插帧延迟与网络延迟不同。",
-                                               "更多 PC 画面设置。",
-                                               "放松眼睛，享受游戏。",
-                                               "大胆的超分比例。",
-                                               "输入延迟似乎更低了。",
-                                               "向 60 FPS 出发。",
-                                               "一起提升分辨率。",
-                                               "为超分爱好者而作。",
-                                               "精彩尽在采样中。",
-                                               "你的世界，我们来超分。",
-                                               "让像素焕发新生。",
-                                               "让更多玩家使用超分。",
-                                               "自 2023 年起探索插帧。",
-                                               "自 2023 年起支持 DLSS。",
-                                               "[已隐去] 从未如此好看。",
-                                               "免费，并始终免费。",
-                                               "正在拓展显卡支持…",
-                                               "Nukem 是谁？",
-                                               "正在编译着色器…预计 05h:49m。",
-                                               "这款游戏花了 70 欧元吗？",
-                                               "又漏了空指针检查。",
-                                               "AI 也追不上这个点子。",
-                                               "现在我们是早期演示版了。",
-                                               "新应用登场：TH。",
-                                               "再卡一下就要受不了了。",
-                                               "大体稳定，驱动另说。",
-                                               "Vulkan 是什么？——AMD",
-                                               "我的 8 位是浮点。",
-                                               "我只在 -128 到 127 之间。",
-                                               "先生成，再完善。",
-                                               "实在不行，关掉再开启。",
-                                               "几何层面的生成修正模式。",
-                                               "深度学习采样 5",
-                                               "2D AI 滤镜，搭配两张 5090。",
-                                               "DLSS5 神经采样。",
-                                               "DLSS5 的生成画面。",
-                                               "刚想退出，又被超分吸引。",
-                                               "高速路上别只用一档。",
-                                               "Nitec 的奇妙超分。",
-                                               "插帧吸引着各路玩家。",
-                                               "想关闭这些玩笑提示吗？",
-                                               "<在这里填写你的提示>" };
 
 static float lastMenuScale = 0.0f;
 static CustomOptional<uint32_t> srPresetDraft { 0 };
@@ -268,12 +213,14 @@ static CustomOptional<uint32_t> rrPresetDraft { 0 };
 static int lastKey = 0;
 static bool inputDlssNr = false;
 static bool inputCurrentOutputCapture = false;
+static auto currentCaptureKind = DlssNr::CurrentCaptureKind::Output;
 static bool capturingKey = false;
 
 // Keep an explicit open request across renderer/window recreation. Final shutdown and
 // an invalid HWND revoke it; transient menu rendering failures leave it recoverable.
 static bool menuOpenRequested = false;
 static bool menuIntentEligibleForRebuild = false;
+static NrCaptureCountdown::OneShot nrCaptureCountdown;
 
 
 
@@ -315,6 +262,7 @@ template <typename T, size_t N> struct RingBuffer
 const int plotWidth = 360;
 static RingBuffer<float, plotWidth> gFrameTimes;
 static RingBuffer<float, plotWidth> gUpscalerTimes;
+static menu::OverlayStageHistory<plotWidth> bridgeSrHistory;
 
 struct FsExistsCache
 {
@@ -424,7 +372,7 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
     static bool shortcutArmed[256] = {};
     constexpr uint64_t shortcutCooldown = 250;
 
-    auto CheckShortcut = [&](int vk, bool& inputFlag, const char* logMessage)
+    auto CheckShortcut = [&](int vk, bool& inputFlag, const char* logMessage, bool captureChord = false)
     {
         if (inputFlag)
             return;
@@ -433,7 +381,12 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
             return;
 
         if (OptiInput::IsKeyPressed(vk))
+        {
             shortcutArmed[vk] = true;
+            if (captureChord)
+                currentCaptureKind = !OptiInput::IsKeyDown(VK_SHIFT) ? DlssNr::CurrentCaptureKind::Output :
+                    OptiInput::IsKeyDown(VK_CONTROL) ? DlssNr::CurrentCaptureKind::RegionBurst : DlssNr::CurrentCaptureKind::Stages;
+        }
 
         if (!shortcutArmed[vk])
             return;
@@ -456,6 +409,9 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
 
     if (!capturingKey && canAcceptInputs)
     {
+        if (!_isVisible && inputOwner && GetForegroundWindow() == inputOwner &&
+            OptiInput::IsKeyDown(VK_CONTROL) && OptiInput::IsKeyPressed(VK_OEM_3))
+            GuideDiagnosticsMenu::ExportPreviewPair(*config);
         CheckShortcut(config->ShortcutKey.value_or_default(), inputMenu, "Menu key pressed, will be switching menu");
         CheckShortcut(config->FpsShortcutKey.value_or_default(), inputFps, "Menu key pressed, will be switching FPS");
         CheckShortcut(config->FpsCycleShortcutKey.value_or_default(), inputFpsCycle,
@@ -463,7 +419,7 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
         CheckShortcut(config->DlssNrToggleKey.value_or_default(), inputDlssNr,
                       "Neural Rendering key pressed, will be toggling the pass");
         CheckShortcut(config->CurrentOutputCaptureKey.value_or_default(), inputCurrentOutputCapture,
-                      "Current output capture key released");
+                      "Current output capture key released", true);
     }
     else if (capturingKey)
     {
@@ -1895,6 +1851,8 @@ struct MenuCommon::RenderMenuContext
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
     float averageUpscalerFT = 0.0f;
+    bool usesBridgeSrTiming = false;
+    PipelineTiming::StageSample srTiming {};
 
     bool frameTimesCalculated = false;
     bool newFrame = false;
@@ -1910,9 +1868,17 @@ struct MenuCommon::RenderMenuContext
     const GpuInformation* primaryGpu = nullptr;
 };
 
-static std::string splashMessage;
+bool MenuCommon::SamplePhysicalInput()
+{
+    if (!_isInited || !_handle) return false;
+    UpdateManualInput(_handle);
+    const bool requested = inputMenu || inputFG || inputFps || inputFpsCycle || inputDlssNr || inputCurrentOutputCapture ||
+                           nrCaptureCountdown.Armed();
+    if (!requested) OptiInput::EndFrame(_isVisible);
+    return requested;
+}
 
-void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
+void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx, bool inputSampled)
 {
     auto& state = ctx.state;
     auto config = ctx.config;
@@ -1933,7 +1899,7 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
 
         lastTime = now;
 
-        if (_handle != nullptr)
+        if (!inputSampled && _handle != nullptr)
             UpdateManualInput(_handle);
     }
     else
@@ -1945,6 +1911,7 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameRate = 1000.0 / frameTime;
     }
 
+    std::lock_guard timingLock(state.frameTimeMutex);
     state.frameTimes.pop_front();
     state.frameTimes.push_back(frameTime);
 }
@@ -1969,7 +1936,7 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         if (inputCurrentOutputCapture)
         {
             inputCurrentOutputCapture = false;
-            DlssNr::RequestCurrentOutputCapture();
+            DlssNr::RequestCurrentOutputCapture(currentCaptureKind);
         }
         // Worker publishes plain data only; ImGui notifications stay on the menu thread.
         static unsigned long long captureStatusRevision = 0;
@@ -2036,6 +2003,7 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
         {
             inputMenu = false;
             ResetFgShortcut();
+            if (_isVisible) DlssNr::CommitPendingMenuEdits();
             _isVisible = !_isVisible;
             menuOpenRequested = _isVisible;
             if (!_isVisible)
@@ -2068,7 +2036,6 @@ void MenuCommon::HandleMenuShortcuts(RenderMenuContext& ctx)
             {
                 ImGui::CloseCurrentPopup();
 
-                _showMipmapCalcWindow = false;
                 _showHudlessWindow = false;
             }
 
@@ -2117,14 +2084,11 @@ void MenuCommon::UpdateVersionAndStartupNotifications(RenderMenuContext& ctx)
         state.postDone = true;
     }
 
-    // Initialize splash timing and select the splash text once per process.
+    // Initialize splash timing once per process.
     if (splashLimit < 1.0f)
     {
         splashStart = now + 100.0;
         splashLimit = splashStart + splashTime;
-
-        std::srand(static_cast<unsigned>(std::time(nullptr)));
-        splashMessage = splashText[std::rand() % splashText.size()];
     }
 }
 
@@ -2148,6 +2112,7 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
     const bool notificationDemand = config->IsStarRailInputProfile() || ImGui::notifications.size() > 0;
     const bool otherOverlayDemand =
         (!config->DisableSplash.value_or_default() && now > splashStart && now < splashLimit) || scanIndicator ||
+        nrCaptureCountdown.CountingDown() ||
         (config->DlssNrCompare.value_or_default() != 0 && config->DlssNrCompareTags.value_or_default());
     if (auto* frame = MenuHotpaths::Current)
     {
@@ -2158,7 +2123,8 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
     }
 
     // UpdateF5LowHint's closed-menu notice still needs an initialized frame.
-    if (otherOverlayDemand || notificationDemand || config->ShowFps.value_or_default() || _isVisible)
+    if (otherOverlayDemand || notificationDemand || config->ShowFps.value_or_default() || _isVisible ||
+        MiPreviewCache::detail::Instance().NeedsMaintenance())
     {
         if (!_isUWP)
         {
@@ -2174,6 +2140,7 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
 
         MenuHdrCheck(io);
         ImGui::NewFrame();
+        MiPreviewCache::detail::Instance().BeginFrame();
 
         newFrame = true;
     }
@@ -2192,6 +2159,7 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
     {
         if (now > splashStart && now < splashLimit)
         {
+            NextgenUi::OverlayStyleScope overlayStyle;
 
             ImGui::SetNextWindowSize({ 0.0f, 0.0f });
             ImGui::SetNextWindowBgAlpha(config->FpsOverlayAlpha.value_or_default());
@@ -2232,7 +2200,6 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
 
                 MenuText::Text("F6 —— 按 %s 打开菜单",
                             Keybind::KeyNameFromVirtualKeyCode(config->ShortcutKey.value_or_default()).c_str());
-                MenuText::TextColored(toneMapColor(ImVec4(1.0f, 1.0f, 1.0f, 0.7f)), splashMessage.c_str());
 
                 splashSize = ImGui::GetWindowSize();
 
@@ -2257,6 +2224,7 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
 
 void MenuCommon::RenderNotifications(RenderMenuContext& ctx)
 {
+    NextgenUi::OverlayStyleScope overlayStyle;
     auto config = ctx.config;
     auto& io = ctx.io;
 
@@ -2322,59 +2290,87 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
         const bool ownProvider = !state.externalFrameGeneration && config->FGEnabled.value_or_default() &&
             state.activeFgInput != FGInput::NoFG && state.activeFgOutput != FGOutput::NoFG;
         if (ownProvider && framegen::RuntimeState().Read(
-            reinterpret_cast<uintptr_t>(state.currentFG), sampleNow, ctx.fgObservation))
+            framegen::ProviderIdentity(state.currentFG), sampleNow, ctx.fgObservation))
             ctx.fgStatus = ctx.fgObservation.status;
         ctx.usesSourceStatistics = state.activeFgOutput != FGOutput::NoFG || state.externalFrameGeneration ||
             (F6InputPolicy::DirectDlssInputs && ctx.currentFeature != nullptr);
         struct StatisticsCache {
             GuideDiagnostics::Statistics observed;
             uint64_t sourceEnd=0,querySequence=0,instance=0,epoch=0;
-            bool sourceKnown=false,sdkKnown=false,english=false;
+            bool sourceKnown=false,sdkKnown=false,showOutput=false,english=false;
             std::string text;
         };
         static thread_local StatisticsCache cache;
         auto& observed=cache.observed;
         if (ctx.usesSourceStatistics) GuideDiagnostics::ReadStatistics(observed);
         const bool sourceKnown = observed.source.known && std::isfinite(observed.source.hz) &&
-            observed.source.hz > 0 && sampleNow >= observed.source.lastNs &&
-            sampleNow-observed.source.lastNs <= 3000000000ull;
+            observed.source.hz > 0 && FrameTiming::RateIsFresh(observed.source.lastNs, FrameTrace::NowNs());
         if (ctx.usesSourceStatistics)
         {
             frameRate = sourceKnown ? observed.source.hz : 0.0;
             frameTime = frameRate > 0 ? 1000.0/frameRate : 0.0;
             const auto& sdkRate = ctx.fgObservation.outputRate;
-            const bool sdkKnown = ownProvider && sdkRate.known;
+            const bool sdkKnown = ownProvider && ctx.fgStatus == framegen::RuntimeStatus::OutputObserved &&
+                sdkRate.known && sdkRate.frames > 0 && std::isfinite(sdkRate.hz) && sdkRate.hz > 0.0;
+            const bool showOutput = ownProvider || state.externalFrameGeneration;
+            const bool english = NextgenUi::English();
             // Generated-output callbacks reuse text until the actual source,
             // SDK interval or freshness changes. They do not recalculate FPS.
             if (cache.text.empty() || cache.sourceEnd!=observed.source.lastNs ||
                 cache.querySequence!=sdkRate.sequence || cache.sourceKnown!=sourceKnown || cache.sdkKnown!=sdkKnown ||
                 cache.instance!=ctx.fgObservation.instance || cache.epoch!=ctx.fgObservation.epoch ||
-                cache.english!=NextgenUi::English())
+                cache.showOutput!=showOutput || cache.english!=english)
             {
                 cache.sourceEnd=observed.source.lastNs;cache.querySequence=sdkRate.sequence;
                 cache.instance=ctx.fgObservation.instance;cache.epoch=ctx.fgObservation.epoch;
-                cache.sourceKnown=sourceKnown;cache.sdkKnown=sdkKnown;cache.english=NextgenUi::English();
-                cache.text=sourceKnown ? MenuText::Format("源 API：%.1f Hz",frameRate) : MenuText::Translate("源 API：未知");
-                if (sdkKnown) cache.text+=MenuText::Format(" | SDK 输出：%.1f FPS（含 FG）",sdkRate.hz);
-                else cache.text+=MenuText::Translate(" | FG 后输出：未知");
+                cache.sourceKnown=sourceKnown;cache.sdkKnown=sdkKnown;cache.showOutput=showOutput;cache.english=english;
+                const auto source = sourceKnown ? StrFmt("%.0f", frameRate) : std::string("--");
+                if (showOutput)
+                {
+                    const auto output = sdkKnown ? StrFmt("%.0f", sdkRate.hz) : std::string("--");
+                    cache.text = output + " / " + source;
+                }
+                else
+                    cache.text = MenuText::Format("源 %s FPS", source);
             }
             ctx.frameStatistics=cache.text;
         }
         else
         {
-            float frameCnt=0;frameTime=0;
-            for (size_t i=299;i>199;--i)
-                if (state.frameTimes[i]>0) {frameTime+=state.frameTimes[i];++frameCnt;}
-            frameTime=frameCnt>0 ? frameTime/frameCnt : 0.0;
-            frameRate=frameTime>0 ? 1000.0/frameTime : 0.0;
+            constexpr double windowMs = FrameTiming::RateHorizonNs / 1e6;
+            double elapsed = 0.0;
+            unsigned samples = 0;
+            std::lock_guard timingLock(state.frameTimeMutex);
+            for (auto it = state.frameTimes.rbegin(); it != state.frameTimes.rend() && elapsed < windowMs; ++it)
+            {
+                if (*it <= 0.0 || !std::isfinite(*it)) break;
+                elapsed += *it;
+                ++samples;
+            }
+            frameTime = samples ? elapsed / samples : 0.0;
+            frameRate = frameTime > 0.0 ? 1000.0 / frameTime : 0.0;
         }
         frameTimesCalculated = true;
 
-        float lastFT = static_cast<float>(ctx.usesSourceStatistics ? frameTime :
-            (state.frameTimes.empty() ? 0.0f : state.frameTimes.back()));
-        float lastUT = static_cast<float>(state.upscaleTimes.empty() ? 0.0f : state.upscaleTimes.back());
+        static const bool genshin = GameRouting::IsGenshinExecutable(Util::ExePath().native());
+        ctx.usesBridgeSrTiming = genshin && state.api == DX11 && ctx.currentFeature &&
+            ctx.currentFeature->IsWithDx12() && ctx.currentFeature->GetUpscalerType() == Upscaler::DLSS_on12;
+        const auto* handle = ctx.usesBridgeSrTiming ? ctx.currentFeature->Handle() : nullptr;
+        ctx.srTiming = ctx.usesBridgeSrTiming
+            ? PipelineTiming::ReadBridgeSr(handle ? handle->Id : 0)
+            : PipelineTiming::ReadStage(PipelineTiming::Stage::SrGpu);
+        bridgeSrHistory.Observe(handle ? handle->Id : 0, ctx.srTiming);
+
+        float lastFT = 0.0f;
+        float lastUT = 0.0f;
+        {
+            std::lock_guard<std::mutex> ftLock(state.frameTimeMutex);
+            lastFT = static_cast<float>(ctx.usesSourceStatistics ? frameTime :
+                (state.frameTimes.empty() ? 0.0 : state.frameTimes.back()));
+            lastUT = static_cast<float>(state.upscaleTimes.empty() ? 0.0 : state.upscaleTimes.back());
+        }
         gFrameTimes.Push(lastFT);
-        gUpscalerTimes.Push(lastUT);
+        if (!ctx.usesBridgeSrTiming) gUpscalerTimes.Push(lastUT);
 
         averageFrameTime = gFrameTimes.Average();
         averageUpscalerFT = gUpscalerTimes.Average();
@@ -2425,14 +2421,18 @@ void MenuCommon::RenderNrCompareTags()
     auto drawTag = [&](const char* text, float x, ImVec2 clipMin, ImVec2 clipMax)
     {
         const ImVec2 size = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+        const float padX = fontSize * .45f;
+        const float padY = fontSize * .18f;
 
         // Never let a label run off the visible frame as it grows.
-        x = std::min(std::max(x, 0.0f), screen.x - size.x);
+        x = std::min(std::max(x, padX), screen.x - size.x - padX);
         float y = std::min(margin, screen.y - size.y - margin);
-        y = std::max(y, 0.0f);
+        y = std::max(y, padY);
 
         dl->PushClipRect(clipMin, clipMax, true);
-        dl->AddText(font, fontSize, ImVec2(x + 2.0f, y + 2.0f), IM_COL32(0, 0, 0, 210), text);
+        dl->AddRectFilled(ImVec2(x - padX, y - padY), ImVec2(x + size.x + padX, y + size.y + padY),
+                          IM_COL32(0, 0, 0, 150), (size.y + 2.0f * padY) * 0.5f);
+        dl->AddText(font, fontSize, ImVec2(x + 2.0f, y + 2.0f), IM_COL32(0, 0, 0, 140), text);
         dl->AddText(font, fontSize, ImVec2(x, y), IM_COL32(255, 255, 255, 255), text);
         dl->PopClipRect();
     };
@@ -2450,11 +2450,13 @@ void MenuCommon::RenderNrCompareTags()
 struct OverlayGpuTimings
 {
     DlssNr::GpuTimingSample nr {};
+    DlssNr::GpuTimingSample reconstruction {};
     uint64_t capturedMs = 0, fgFrame = 0, lowLatencyFrame = 0;
     bool nrEnabled = false;
     void Capture(bool nrRequested, uint64_t fg, uint64_t lowLatency)
     {
         nr = nrRequested ? DlssNr::ReadGpuTiming() : DlssNr::GpuTimingSample {};
+        reconstruction = nrRequested ? DlssNr::ReadReconstructionGpuTiming() : DlssNr::GpuTimingSample {};
         capturedMs = GetTickCount64(); fgFrame = fg; lowLatencyFrame = lowLatency;
         nrEnabled = nrRequested;
     }
@@ -2464,6 +2466,7 @@ struct OverlayGpuTimings
 struct OverlayGpuDuration
 {
     std::optional<double> milliseconds;
+    std::optional<double> reconstructionMs;
 };
 
 static OverlayGpuDuration ReadOverlayGpuDuration(const OverlayGpuTimings& sample)
@@ -2471,99 +2474,417 @@ static OverlayGpuDuration ReadOverlayGpuDuration(const OverlayGpuTimings& sample
     if (!sample.nrEnabled)
         return {};
 
-    const auto stamp = sample.nr.publishedMs;
-    const auto ms = sample.nr.milliseconds;
-    const bool fresh = stamp && sample.capturedMs >= stamp && sample.capturedMs - stamp <= 2000;
-    if (!fresh || !std::isfinite(ms) || ms < 0.0)
-        return {};
-    return { ms };
+    const auto fresh = [&](const DlssNr::GpuTimingSample& timing) -> std::optional<double> {
+        if (timing.publishedMs && sample.capturedMs >= timing.publishedMs && sample.capturedMs - timing.publishedMs <= 5000 &&
+            std::isfinite(timing.milliseconds) && timing.milliseconds >= 0.0)
+            return timing.milliseconds;
+        return std::nullopt;
+    };
+    return { fresh(sample.nr), fresh(sample.reconstruction) };
 }
 
-// All rows share one scale, including the schematic NR endpoint. Reflex positions
-// remain relative to their measured report; the GPU duration rows use UI anchors.
 struct OverlayTimingPlot
 {
-    double rangeMs = 1.0;
-    double presentEndMs = 0.0;
-    float width, labelWidth;
+    double rangeMs;
+    float width;
+    float labelWidth = 0.0f;
+    float durationWidth = 0.0f;
 
-    OverlayTimingPlot(float plotWidth, float fpsScale, double reportMs,
-                      const std::optional<TimingEntry>& present)
-        : rangeMs(std::max(1.0, reportMs)), width(plotWidth), labelWidth(155.0f * fpsScale)
+    static void FormatDuration(char (&text)[32], std::optional<double> ms)
     {
-        if (Valid(present) && reportMs > 0.0)
-            presentEndMs = (present->position + present->length) * reportMs;
+        if (ms)
+            ImFormatString(text, sizeof(text), "%.1f ms", *ms);
+        else
+            ImFormatString(text, sizeof(text), "--");
     }
 
-    static bool Valid(const std::optional<TimingEntry>& timing)
+    void Measure(const char* label, std::optional<double> ms)
     {
-        return timing && std::isfinite(timing->position) && std::isfinite(timing->length) &&
-            timing->position >= 0.0 && timing->length >= 0.0 &&
-            std::isfinite(timing->position + timing->length);
+        char text[32];
+        FormatDuration(text, ms);
+        labelWidth = std::max(labelWidth, ImGui::CalcTextSize(label).x);
+        durationWidth = std::max(durationWidth, ImGui::CalcTextSize(text).x);
     }
 
-    void Include(const std::optional<TimingEntry>& timing, double reportMs)
+    void Draw(const char* label, ImVec4 color, std::optional<double> ms,
+              const OverlayTimingLayout::IntervalRow* row = nullptr) const
     {
-        if (Valid(timing))
-            rangeMs = std::max(rangeMs, (timing->position + timing->length) * reportMs);
-    }
-
-    void IncludeGpu(const OverlayGpuDuration& nr)
-    {
-        rangeMs = std::max(rangeMs, presentEndMs + nr.milliseconds.value_or(0.0));
-        // Keep translated GPU labels and their exact values clear of every bar.
-        const auto includeLabel = [&](const OverlayGpuDuration& duration, const char* label)
-        {
-            if (!duration.milliseconds)
-                return;
-            const auto text = MenuText::Format("%-12s %4.1fms", label, *duration.milliseconds);
-            labelWidth = std::max(labelWidth,
-                ImGui::CalcTextSize(text.c_str()).x + ImGui::GetStyle().ItemInnerSpacing.x);
-        };
-        includeLabel(nr, "NR GPU");
-    }
-
-    void Draw(double startMs, double durationMs, ImVec4 color) const
-    {
+        char text[32];
+        FormatDuration(text, ms);
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float textWidth = labelWidth + gap + durationWidth;
+        const float minBarWidth = ImGui::GetFontSize() * 4.0f;
+        ImGui::Dummy(ImVec2(std::max(width, textWidth + gap + minBarWidth), ImGui::GetTextLineHeight()));
         const auto min = ImGui::GetItemRectMin();
-        const float left = min.x + labelWidth;
-        const float rowWidth = std::min(width, ImGui::GetContentRegionAvail().x);
-        const float barWidth = std::max(0.0f, rowWidth - labelWidth);
-        const float start = left + barWidth * static_cast<float>(startMs / rangeMs);
-        const float end = left + barWidth * static_cast<float>((startMs + durationMs) / rangeMs);
-        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(start, min.y),
-            ImVec2(end, ImGui::GetItemRectMax().y), ImGui::ColorConvertFloat4ToU32(color));
-    }
-
-    void DrawTiming(const std::optional<TimingEntry>& timing, const char* desc, ImVec4 color,
-                    double reportMs) const
-    {
-        if (!Valid(timing))
+        const auto max = ImGui::GetItemRectMax();
+        const float left = min.x + textWidth + gap;
+        auto* draw = ImGui::GetWindowDrawList();
+        const auto barColor = ms ? ImGui::GetColorU32(toneMapColor(color)) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        draw->AddText(min, barColor, label);
+        draw->AddText(ImVec2(min.x + textWidth - ImGui::CalcTextSize(text).x, min.y), barColor, text);
+        if (!row)
             return;
-        const auto mappedColor = toneMapColor(color);
-        const double durationMs = timing->length * reportMs;
-        MenuText::TextColored(mappedColor, "%-12s %4.1fms", desc, durationMs);
-        Draw(timing->position * reportMs, durationMs, mappedColor);
+
+        const float barWidth = max.x - left;
+        const float padY = std::max(1.0f, (max.y - min.y) * 0.16f);
+        const float top = min.y + padY;
+        const float bottom = std::max(top + 2.0f, max.y - padY);
+        draw->AddRectFilled(ImVec2(left, top), ImVec2(left + barWidth, bottom), IM_COL32(255, 255, 255, 18), 2.0f);
+        const float start = left + barWidth * static_cast<float>(row->beginMs / rangeMs);
+        const float end = left + barWidth * static_cast<float>(row->endMs / rangeMs);
+        if (end == start)
+            draw->AddLine(ImVec2(start, top), ImVec2(start, bottom), barColor);
+        else
+            draw->AddRectFilled(ImVec2(start, top), ImVec2(end, bottom), barColor);
     }
 };
 
-static void RenderOverlayGpuTiming(const OverlayGpuTimings& sample,
-                                   const OverlayGpuDuration& duration, const OverlayTimingPlot& plot)
+struct OverlayPipelineBreakdown
 {
-    if (!sample.nrEnabled)
-        return;
+    PipelineTiming::StageSample modGpu {};
+    HoYoShade::Diagnostics::FilterTimingView filterGpu {};
+    PipelineTiming::StageSample srGpu {};
+    PipelineTiming::StageSample nrGpu {};
+    double worstBlockMs = 0.0;
+    PipelineTiming::BlockSource worstBlockSource = PipelineTiming::BlockSource::BeforeSrWait;
+    uint64_t activeBlocks = 0;
 
-    if (!duration.milliseconds)
+    static OverlayPipelineBreakdown Capture(const PipelineTiming::StageSample& srTiming)
     {
-        MenuText::TextDisabled("%s：暂无数据", "NR GPU");
-        return;
+        OverlayPipelineBreakdown out;
+        out.modGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::ModGpu);
+        out.filterGpu = HoYoShade::Diagnostics::ReadFilterTiming();
+        out.srGpu = srTiming;
+        out.nrGpu = PipelineTiming::ReadStage(PipelineTiming::Stage::NrGpu);
+        for (unsigned i = 0; i < PipelineTiming::BlockSourceCount; ++i)
+        {
+            const auto src = static_cast<PipelineTiming::BlockSource>(i);
+            const auto b = PipelineTiming::ReadBlock(src);
+            if (b.fresh && b.lastMs >= 0.25)
+            {
+                ++out.activeBlocks;
+                if (b.lastMs > out.worstBlockMs)
+                {
+                    out.worstBlockMs = b.lastMs;
+                    out.worstBlockSource = src;
+                }
+            }
+        }
+        return out;
     }
+};
 
-    const auto color = toneMapColor(ImVec4(0.38f, 0.82f, 0.44f, 1.0f));
-    MenuText::TextColored(color, "%-12s %4.1fms", "NR GPU", *duration.milliseconds);
-    plot.Draw(plot.presentEndMs, *duration.milliseconds, color);
-    MenuText::ItemHelp(MenuText::ItemHelpHovered(),
-        "真实已完成 NR GPU 耗时：准备、模型或复用及合成回写，包含 GPU 等待，与 Reflex 同批刷新。\n条从当前呈现条右端向右延伸，长度为实测耗时；无呈现样本时从左端示意。横向锚点不代表真实 GPU 开始时间或同帧时序，不证明串行或异步并行；各计时不能相加。");
+struct OverlayTimingReport
+{
+    double rangeMs = 0.0;
+    bool markerOnly = false;
+    std::optional<TimingEntry> simulation, renderSubmit, present, driver, beforeGpu, osQueue, gpuRender;
+    std::optional<TimingEntry> bridgeGpu, nrGpu;
+    std::optional<double> bridgeGpuMs, nrGpuMs, gpuActiveMs;
+};
+
+static void RenderOverlaySourceCpuLatency()
+{
+    using namespace framegen::sourcecpu;
+    const bool en = NextgenUi::English();
+    const auto tr = [en](const char* cn, const char* eng) { return en ? eng : cn; };
+    const auto sample = FGHooks::ObserveSourceCpuLatency();
+    const auto now = GetTickCount64();
+    ImGui::Separator();
+    MenuText::TextUnformatted(tr("源帧 CPU 延迟 · 按实测顺序", "Source-frame CPU latency · measured order"));
+    if (sample.sequence && Fresh(now, sample.capturedMs))
+    {
+        MenuText::TextDisabled(tr("DLSSG 源 Present #%llu · 线程 %u · %llu ms 前",
+                                  "DLSSG source Present #%llu · thread %u · %llu ms ago"),
+                               sample.sequence, sample.thread, now - sample.capturedMs);
+        if (sample.result != 0)
+            MenuText::TextDisabled(tr("呈现返回 0x%08X", "Present returned 0x%08X"), sample.result);
+        if (ImGui::BeginTable("##SourceCpuLatency", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+        {
+            ImGui::TableSetupColumn(tr("CPU 阶段", "CPU stage"));
+            ImGui::TableSetupColumn(tr("经过时间", "Wall time"));
+            ImGui::TableHeadersRow();
+            const auto draw = [&](Stage stage, const char* label, bool nested = false) {
+                const auto row = sample.At(stage);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (nested) ImGui::Indent(ImGui::GetFontSize());
+                MenuText::TextUnformatted(label);
+                if (nested) ImGui::Unindent(ImGui::GetFontSize());
+                ImGui::TableSetColumnIndex(1);
+                if (row.observation == Observation::Measured)
+                    MenuText::Text("%.2f ms", PipelineTiming::QpcDeltaMs(row.interval.begin, row.interval.end));
+                else
+                    MenuText::TextDisabled("%s", row.observation == Observation::NotCalled
+                        ? tr("未调用", "Not called") : tr("未知", "Unknown"));
+            };
+            draw(Stage::Simulation, tr("睡眠结束 → 首次提交（模拟估计）", "Sleep end → first submit (simulation estimate)"));
+            draw(Stage::SdkPresent, tr("SDK Present 调用", "SDK Present call"));
+            draw(Stage::PostSdk, tr("SDK 返回 → 标记阶段结束", "SDK return → marker phase end"));
+            draw(Stage::PresentEndMarker, tr("其中：PresentEnd 标记", "Included: PresentEnd marker"), true);
+            draw(Stage::Cleanup, tr("呈现后清理", "Post-Present cleanup"));
+            draw(Stage::Unlock, tr("节奏决策与释放锁", "Pacing decision and unlock"));
+            draw(Stage::ReflexSleep, tr("释放锁后：Reflex Sleep 调用", "After unlock: Reflex Sleep call"));
+            draw(Stage::FrameLimiter, tr("释放锁后：F6 限帧调用", "After unlock: F6 limiter call"));
+            ImGui::EndTable();
+        }
+    }
+    else
+    {
+        const auto nativeSample = native::lowlatency::ReadSourceCpuTiming();
+        const auto tick = PipelineTiming::QpcNow();
+        if (nativeSample.frame && nativeSample.presentStart && nativeSample.presentStart < nativeSample.presentEnd &&
+            tick >= nativeSample.presentEnd && PipelineTiming::QpcDeltaMs(nativeSample.presentEnd, tick) <= FreshnessMs)
+        {
+            MenuText::TextDisabled(tr("原生源帧 #%llu · 独立 QPC 记录", "Native source frame #%llu · separate QPC record"), nativeSample.frame);
+            if (nativeSample.simulationStart && nativeSample.simulationStart < nativeSample.simulationEnd && nativeSample.simulationEnd <= nativeSample.presentStart)
+                MenuText::Text(tr("睡眠结束 → 首次提交（模拟估计）：%.2f ms", "Sleep end → first submit (simulation estimate): %.2f ms"),
+                               PipelineTiming::QpcDeltaMs(nativeSample.simulationStart, nativeSample.simulationEnd));
+            else
+                MenuText::TextDisabled("%s", tr("模拟阶段：未知", "Simulation: unknown"));
+            MenuText::Text(tr("原生源 Present：%.2f ms", "Native source Present: %.2f ms"),
+                           PipelineTiming::QpcDeltaMs(nativeSample.presentStart, nativeSample.presentEnd));
+        }
+        else
+            MenuText::TextDisabled("%s", tr("暂无可用的同次源 Present CPU 样本", "No fresh source Present CPU sample"));
+    }
+    const auto render = ZzzSourceCpuTimeline::Read(State::Instance().currentSwapchain, now);
+    if (render.capturedMs)
+    {
+        MenuText::TextDisabled(tr("ZZZ 源帧调用链 · 线程 %u · %llu ms 前", "ZZZ source-call timeline · thread %u · %llu ms ago"),
+                               render.thread, now - render.capturedMs);
+        if (ImGui::BeginTable("##ZzzRenderCpu", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
+        {
+            ImGui::TableSetupColumn(tr("边界", "Boundary"));
+            ImGui::TableSetupColumn(tr("经过时间", "Wall time"));
+            ImGui::TableHeadersRow();
+            const auto draw = [&](RenderStage stage, const char* label) {
+                const auto row = render.At(stage);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                MenuText::TextUnformatted(label);
+                ImGui::TableSetColumnIndex(1);
+                if (row.observation == Observation::Measured)
+                    MenuText::Text("%.2f ms", PipelineTiming::QpcDeltaMs(row.interval.begin, row.interval.end));
+                else
+                    MenuText::TextDisabled("%s", row.observation == Observation::NotCalled ? tr("未调用", "Not called") : "N/A");
+            };
+            draw(RenderStage::ReturnToEvaluate, tr("上次源 Present 返回 → SR 路由", "Previous source Present return → SR route"));
+            draw(RenderStage::EvaluateToBeforeSr, tr("SR 路由 → BeforeSR", "SR route → BeforeSR"));
+            draw(RenderStage::BeforeSr, tr("BeforeSR 调用", "BeforeSR call"));
+            draw(RenderStage::EvaluateTail, tr("BeforeSR 后续或未过滤的 Evaluate", "Evaluate after BeforeSR, or unfiltered Evaluate"));
+            draw(RenderStage::EvaluateToPresent, tr("Evaluate 返回 → 源 Present 入口", "Evaluate return → source Present entry"));
+            draw(RenderStage::SourcePresent, tr("源 Present 入口 → 返回（含录制、提交与节流）", "Source Present entry → return (incl. recording, submit and pacing)"));
+            draw(RenderStage::ReturnToReturn, tr("源帧总间隔（不另加）", "Source-frame interval (total, not additive)"));
+            ImGui::EndTable();
+        }
+        MenuText::TextDisabled("%s", tr("只关联同一线程、两次源 Present 之间唯一一次成功的 SR 求值；不等同于 Reflex。",
+                                        "Joins one successful SR evaluation on the same thread between source Presents; not Reflex."));
+    }
+    MenuText::TextDisabled("%s", tr("CPU 端经过时间；不含独立 GPU 计时。“其中”行不相加。",
+                                    "CPU wall time; no GPU timings. Do not add included rows."));
+    const auto mod = State::Instance().swapchainApi == DX12 && zzmi::requested.load(std::memory_order_relaxed)
+        ? PipelineTiming::ReadStage(PipelineTiming::Stage::ModCpu) : PipelineTiming::StageSample {};
+    const auto beforeSr = PipelineTiming::ReadStage(PipelineTiming::Stage::BeforeSrCpu);
+    const auto beforeSrWait = PipelineTiming::ReadBlock(PipelineTiming::BlockSource::BeforeSrWait);
+    if (mod.fresh || beforeSr.fresh || beforeSrWait.fresh)
+    {
+        const auto readAt = GetTickCount64();
+        MenuText::TextDisabled("%s", tr("独立近期样本（不与上表对齐）", "Separate recent samples (not joined to the table)"));
+        if (mod.fresh && readAt >= mod.updatedTickMs)
+            MenuText::Text(tr("ZZMI CPU %.2f ms（跨线程经过时间之和，%llu ms 前）",
+                              "ZZMI CPU %.2f ms (sum of elapsed times across threads, %llu ms ago)"),
+                           mod.lastMs, readAt - mod.updatedTickMs);
+        if (beforeSr.fresh && readAt >= beforeSr.updatedTickMs)
+            MenuText::Text(tr("BeforeSR CPU 整次调用 %.2f ms（%llu ms 前）",
+                              "BeforeSR CPU full call %.2f ms (%llu ms ago)"),
+                           beforeSr.lastMs, readAt - beforeSr.updatedTickMs);
+        if (beforeSrWait.fresh && readAt >= beforeSrWait.updatedTickMs)
+            MenuText::Text(tr("BeforeSR CPU 围栏等待 %.2f ms（独立，%llu ms 前）",
+                              "BeforeSR CPU fence wait %.2f ms (independent, %llu ms ago)"),
+                           beforeSrWait.lastMs, readAt - beforeSrWait.updatedTickMs);
+        if (beforeSr.fresh && beforeSrWait.fresh)
+            MenuText::TextDisabled("%s", tr("整次调用与围栏等待可能重叠，不相加。",
+                                            "Full call and fence wait may overlap; do not add."));
+    }
+}
+
+static void RenderOverlayTimingBars(float maxWidth, double sourceFrameMs, const OverlayTimingReport& report, bool nrEnabled,
+                                    const OverlayGpuDuration& nrDuration, const OverlayPipelineBreakdown& pipe)
+{
+    const bool en = NextgenUi::English();
+    const auto tr = [en](const char* cn, const char* eng) { return en ? eng : cn; };
+    using OverlayTimingLayout::ReportSpan;
+    const auto span = [](const std::optional<TimingEntry>& entry) -> std::optional<ReportSpan> {
+        return entry ? std::optional(ReportSpan{entry->position, entry->length}) : std::nullopt;
+    };
+    const auto ema = [](const PipelineTiming::StageSample& sample) -> std::optional<double> {
+        return sample.fresh ? std::optional(sample.emaMs) : std::nullopt;
+    };
+    const auto validDuration = [](const std::optional<double>& sample) -> std::optional<double> {
+        return sample && std::isfinite(*sample) && *sample >= 0.0 ? sample : std::nullopt;
+    };
+
+    const auto& filterSample = pipe.filterGpu.sample;
+    const bool driverReport = report.rangeMs > 0.0 && !report.markerOnly;
+    const auto srReportMs = driverReport ? validDuration(report.bridgeGpuMs) : std::nullopt;
+    const auto nrReportMs = driverReport ? validDuration(report.nrGpuMs) : std::nullopt;
+    const auto nrMs = nrReportMs ? nrReportMs : nrDuration.milliseconds ? nrDuration.milliseconds : ema(pipe.nrGpu);
+    const char* average = tr("平滑", "EMA");
+    const char* recent = tr("近期", "recent");
+    const char* reportLabel = tr("报告", "report");
+    enum Stage : size_t { Sim, Submit, Present, Driver, BeforeGpu, OsQueue, GpuRender, GpuActive, Mod, ReShade, Sr, Nr, Reconstruction, StageCount };
+    struct RowStyle { const char* label; ImVec4 color; const char* durationSource = nullptr; };
+    const std::array<RowStyle, StageCount> styles {{
+        { tr("模拟", "Sim"), { 0.768f, 0.169f, 0.169f, 1.0f } },
+        { tr("渲染提交", "Submit"), { 0.235f, 0.705f, 0.294f, 1.0f } },
+        { tr("呈现", "Present"), { 1.0f, 0.88f, 0.098f, 1.0f } },
+        { tr("驱动", "Driver"), { 0.263f, 0.388f, 0.847f, 1.0f } },
+        { tr("GPU 前时间", "Before GPU"), { 0.85f, 0.56f, 0.19f, 1.0f } },
+        { tr("渲染队列", "RenderQueue"), { 0.76f, 0.50f, 0.18f, 1.0f } },
+        { tr("GPU 渲染", "GPU Render"), { 0.569f, 0.117f, 0.705f, 1.0f } },
+        { tr("GPU 活跃时间", "GPU Active"), { 0.569f, 0.117f, 0.705f, 1.0f }, reportLabel },
+        { "MOD GPU", { 0.24f, 0.80f, 0.90f, 1.0f }, average },
+        { tr("ReShade 超分前", "ReShade BeforeSR"), { 0.92f, 0.45f, 0.78f, 1.0f }, recent },
+        { "SR GPU", { 0.38f, 0.62f, 1.0f, 1.0f }, srReportMs ? reportLabel : average },
+        { "NR GPU", { 0.38f, 0.82f, 0.44f, 1.0f }, nrReportMs ? reportLabel : nrDuration.milliseconds ? recent : average },
+        { tr("NR 重构 GPU", "NR reconstruction GPU"), { 0.20f, 0.88f, 0.69f, 1.0f }, recent },
+    }};
+    std::array<OverlayTimingLayout::Sample, StageCount> samples {};
+    samples[Sim].sameReport = span(report.simulation);
+    samples[Submit].sameReport = span(report.renderSubmit);
+    samples[Present].sameReport = span(report.present);
+    if (driverReport)
+    {
+        samples[Driver].sameReport = span(report.driver);
+        samples[BeforeGpu].sameReport = span(report.beforeGpu);
+        samples[OsQueue].sameReport = span(report.osQueue);
+        samples[GpuRender].sameReport = span(report.gpuRender);
+    }
+    samples[Mod].durationMs = ema(pipe.modGpu);
+    if (filterSample)
+        samples[ReShade].durationMs = filterSample->milliseconds;
+    samples[Sr] = { driverReport ? span(report.bridgeGpu) : std::nullopt, srReportMs ? srReportMs : ema(pipe.srGpu) };
+    if (nrEnabled)
+        samples[Nr] = { driverReport ? span(report.nrGpu) : std::nullopt, nrMs };
+
+    if (!samples[Sim].sameReport)
+    {
+        const auto source = FGHooks::ReadDlssgSourceSimulation();
+        if (source.frame && source.device && source.simulationStart && source.simulationStart < source.simulationEnd &&
+            source.simulationEnd <= source.presentStart && source.presentStart < source.presentEnd)
+            samples[Sim].durationMs = PipelineTiming::QpcDeltaMs(source.simulationStart, source.simulationEnd);
+    }
+    const auto* config = Config::Instance();
+    static const auto game = GameRouting::IdentifyExecutable(Util::ExePath().native());
+    const bool showReconstruction = game == GameRouting::Identity::ZenlessZoneZero && nrEnabled &&
+        State::Instance().swapchainApi == API::DX12 && config->DlssNrFinishedPicture.value_or_default() &&
+        config->DlssNrReconstruction.value_or_default();
+    if (showReconstruction)
+        samples[Reconstruction].durationMs = nrDuration.reconstructionMs;
+    const bool beforeSr = nrEnabled && !DlssNr::UsesSourceOutput() && (config->DlssNrRunBeforeSr.value_or_default() ||
+        (config->DlssNrFinishedPicture.value_or_default() && config->DlssNrDeferredDlss.value_or_default()));
+    auto layout = OverlayTimingLayout::Build(report.rangeMs, samples);
+    const auto scale = OverlayTimingLayout::PlaceEstimates(layout, report.rangeMs > 0.0 ? report.rangeMs : sourceFrameMs,
+        GpuRender, std::array<size_t, 5>{Mod, ReShade, beforeSr ? Nr : Sr, beforeSr ? Sr : Nr, Reconstruction}, Sim);
+    std::array<const OverlayTimingLayout::IntervalRow*, StageCount> byStage {};
+    for (size_t index = 0; index < layout.intervalCount; ++index)
+    {
+        const auto& row = layout.intervals[index];
+        if (row.index < StageCount)
+            byStage[row.index] = &row;
+    }
+    static bool seenCpuStages = false;
+    seenCpuStages |= byStage[Sim] || byStage[Submit] || byStage[Present];
+    const auto gpuActiveMs = driverReport ? validDuration(report.gpuActiveMs) : std::nullopt;
+    OverlayTimingPlot plot { scale > 0.0 ? scale : 1.0, maxWidth };
+    // Reserve typical two-digit duration width so row columns do not jump horizontally across 10 ms.
+    plot.Measure(styles[BeforeGpu].label, 99.9);
+    for (size_t index = 0; index < layout.intervalCount; ++index)
+    {
+        const auto& row = layout.intervals[index];
+        plot.Measure(styles[row.index].label, row.endMs - row.beginMs);
+    }
+    if (!byStage[BeforeGpu])
+        plot.Measure(styles[BeforeGpu].label, std::nullopt);
+    if (seenCpuStages)
+    {
+        for (const Stage stage : {Sim, Submit, Present})
+            if (!byStage[stage])
+                plot.Measure(styles[stage].label, std::nullopt);
+    }
+    if (!byStage[ReShade])
+        plot.Measure(styles[ReShade].label, std::nullopt);
+    if (nrEnabled && !byStage[Nr])
+        plot.Measure(styles[Nr].label, std::nullopt);
+    if (showReconstruction && !byStage[Reconstruction])
+        plot.Measure(styles[Reconstruction].label, std::nullopt);
+    if (!byStage[GpuRender])
+        plot.Measure(styles[GpuRender].label, std::nullopt);
+    if (gpuActiveMs)
+        plot.Measure(styles[GpuActive].label, gpuActiveMs);
+
+    const auto drawInterval = [&](const OverlayTimingLayout::IntervalRow& row) {
+        const auto& style = styles[row.index];
+        plot.Draw(style.label, style.color, row.endMs - row.beginMs, &row);
+        if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+        {
+            MenuText::Text(row.estimated ? tr("估算位置 %.2f–%.2f ms", "Estimated position: %.2f–%.2f ms") :
+                tr("报告内 %.2f–%.2f ms", "%.2f–%.2f ms in report"), row.beginMs, row.endMs);
+            if (row.estimated)
+                MenuText::Text("%s: %s", tr("耗时来源", "Duration source"), style.durationSource ? style.durationSource : "CPU QPC");
+            if (row.index == ReShade && filterSample)
+                MenuText::Text(tr("输入记录 %llu，%llu 毫秒前开始采样", "Input record %llu, sampled %llu ms ago"),
+                    filterSample->frame, filterSample->ageMs);
+            if (row.index == OsQueue)
+                MenuText::Text("%s", tr("驱动报告的操作系统渲染队列；可与 GPU 渲染重叠，耗时不能相加。",
+                    "OS render queue from the driver report; may overlap GPU Render. Do not add the durations."));
+            ImGui::EndTooltip();
+        }
+    };
+
+    const auto drawStageOrPlaceholder = [&](Stage stage, bool showPlaceholder, const char* emptyTip = nullptr) {
+        if (const auto* row = byStage[stage])
+        {
+            drawInterval(*row);
+            return;
+        }
+        if (!showPlaceholder)
+            return;
+        plot.Draw(styles[stage].label, styles[stage].color, std::nullopt);
+        if (emptyTip && MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+        {
+            MenuText::TextUnformatted(emptyTip);
+            ImGui::EndTooltip();
+        }
+    };
+
+    drawStageOrPlaceholder(BeforeGpu, true);
+    const std::array<Stage, 10> middleOrder {
+        Sim, Submit, Present, Driver, OsQueue, Mod, ReShade,
+        beforeSr ? Nr : Sr, beforeSr ? Sr : Nr, Reconstruction
+    };
+    const bool filterNotExecuted = pipe.filterGpu.attempt == HoYoShade::Diagnostics::FilterAttempt::NotExecuted;
+    const char* filterMissingTip = filterNotExecuted
+        ? tr("ReShade 超分前：未执行（最近一次尝试未应用超分前滤镜，不代表其他 ReShade 阶段未运行）",
+             "ReShade BeforeSR: not executed (latest attempt did not apply BeforeSR effects; other stages may still run)")
+        : tr("ReShade 超分前：暂无最新 GPU 采样", "ReShade BeforeSR: no fresh GPU sample");
+    for (const Stage stage : middleOrder)
+    {
+        if (stage == Sim || stage == Submit || stage == Present)
+            drawStageOrPlaceholder(stage, seenCpuStages);
+        else if (stage == ReShade)
+            drawStageOrPlaceholder(ReShade, true, filterMissingTip);
+        else if (stage == Nr)
+            drawStageOrPlaceholder(Nr, nrEnabled);
+        else if (stage == Reconstruction)
+            drawStageOrPlaceholder(Reconstruction, showReconstruction);
+        else
+            drawStageOrPlaceholder(stage, false);
+    }
+    if (gpuActiveMs)
+        plot.Draw(styles[GpuActive].label, styles[GpuActive].color, gpuActiveMs);
+    drawStageOrPlaceholder(GpuRender, true);
 }
 
 void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
@@ -2587,6 +2908,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
     // If Fps overlay is visible
     if (config->ShowFps.value_or_default())
     {
+        NextgenUi::OverlayStyleScope overlayStyle;
         bool stylePushed = false;
 
         const static auto defaultStyle = ImGuiStyle();
@@ -2767,6 +3089,10 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 fpsPart=ctx.frameStatistics; // same immutable reading as footer
             }
+            else if (!std::isfinite(frameRate) || frameRate <= 0.0)
+            {
+                fpsPart = "--";
+            }
             else
             {
                 switch (overlayType)
@@ -2780,15 +3106,25 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     break;
 
                 default:
-                    fpsPart = StrFmt("FPS：%6.1f，平均：%6.1f", frameRate, 1000.0f / averageFrameTime);
+                    fpsPart = std::isfinite(averageFrameTime) && averageFrameTime > 0.0f
+                        ? StrFmt("FPS：%6.1f，平均：%6.1f", frameRate, 1000.0f / averageFrameTime)
+                        : StrFmt("FPS：%6.1f", frameRate);
                     break;
                 }
             }
 
-            if (overlayType == FpsOverlay_JustFPS)
-                firstLine = StrFmt("%s", fpsPart.c_str());
+            if (overlayType <= FpsOverlay_Simple)
+                firstLine = fpsPart;
             else
                 firstLine = StrFmt("%s | %s%s%s", api.c_str(), fpsPart.c_str(), fgText.c_str(), featurePart.c_str());
+
+            double latestFrameTimeMs = 0.0;
+            double latestUpscaleTimeMs = 0.0;
+            {
+                std::lock_guard<std::mutex> ftLock(state.frameTimeMutex);
+                if (!state.frameTimes.empty()) latestFrameTimeMs = state.frameTimes.back();
+                if (!state.upscaleTimes.empty()) latestUpscaleTimeMs = state.upscaleTimes.back();
+            }
 
             // Prepare Line 2
             if (config->FpsOverlayType.value_or_default() >= FpsOverlay_Detailed)
@@ -2804,14 +3140,22 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     ImGui::Spacing();
                 }
 
-                secondLine = StrFmt("帧耗时：%7.2f ms，平均：%7.2f ms", state.frameTimes.back(), averageFrameTime);
+                secondLine = StrFmt("帧耗时：%7.2f ms，平均：%7.2f ms", latestFrameTimeMs, averageFrameTime);
             }
 
             // Prepare Line 3
             if (config->FpsOverlayType.value_or_default() >= FpsOverlay_Full)
             {
-                thirdLine =
-                    StrFmt("超分耗时：%7.2f ms，平均：%7.2f ms", state.upscaleTimes.back(), averageUpscalerFT);
+                if (ctx.usesBridgeSrTiming)
+                {
+                    if (ctx.srTiming.fresh)
+                        thirdLine = StrFmt(NextgenUi::English() ? "DLSS SR GPU: %.2f ms (EMA %.2f ms)" :
+                            "DLSS 超分 GPU：%.2f ms（平滑 %.2f ms）", ctx.srTiming.lastMs, ctx.srTiming.emaMs);
+                    else
+                        thirdLine = NextgenUi::English() ? "DLSS SR GPU: --" : "DLSS 超分 GPU：--";
+                }
+                else
+                    thirdLine = StrFmt("超分耗时：%7.2f ms，平均：%7.2f ms", latestUpscaleTimeMs, averageUpscalerFT);
             }
 
             ImVec2 plotSize;
@@ -2891,186 +3235,186 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     ImGui::SameLine(0.0f, 0.0f);
 
                 // Graph of upscaler times
-                ImGui::PlotLines(
-                    "##UpscalerFrameTimeGraph",
-                    [](void* rb, int idx) -> float { return static_cast<RingBuffer<float, plotWidth>*>(rb)->At(idx); },
-                    &gUpscalerTimes, plotWidth, 0, nullptr, 0.0f, 20.0f, plotSize);
+                if (ctx.usesBridgeSrTiming && bridgeSrHistory.Count() < 2)
+                    ImGui::Dummy(plotSize);
+                else if (ctx.usesBridgeSrTiming)
+                    ImGui::PlotLines("##BridgeSrGpuGraph", [](void*, int idx) { return bridgeSrHistory.At(idx); },
+                                     nullptr, bridgeSrHistory.Count(), 0, nullptr, 0.0f, 20.0f, plotSize);
+                else
+                    ImGui::PlotLines("##UpscalerFrameTimeGraph",
+                        [](void* rb, int idx) -> float { return static_cast<RingBuffer<float, plotWidth>*>(rb)->At(idx); },
+                        &gUpscalerTimes, plotWidth, 0, nullptr, 0.0f, 20.0f, plotSize);
             }
 
             if (config->FpsOverlayType.value_or_default() >= FpsOverlay_ReflexTimings)
             {
+                if (state.swapchainApi == DX12 && zzmi::requested.load(std::memory_order_relaxed))
+                {
+                    const auto zzmiCpu = zzmi::ObserveCpuTiming();
+                    if (zzmiCpu.frame)
+                    {
+                        using zzmi::CpuStage;
+                        MenuText::Text("ZZMI CPU  %.2f ms / 源帧", zzmiCpu.ModMilliseconds());
+                        if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+                        {
+                            MenuText::Text("源帧 %llu，各线程的 CPU 端经过时间之和", zzmiCpu.frame);
+                            MenuText::Text("录制 %.2f ms   描述符 %.2f ms", zzmiCpu.At(CpuStage::Recording), zzmiCpu.At(CpuStage::Descriptors));
+                            MenuText::Text("提交准备 %.2f ms   蒙皮锁等待 %.2f ms", zzmiCpu.At(CpuStage::PrepareSubmit), zzmiCpu.At(CpuStage::PlaybackLock));
+                            MenuText::Text("退休信号 %.2f ms   呈现与衣柜 %.2f ms", zzmiCpu.At(CpuStage::Retirement),
+                                zzmiCpu.At(CpuStage::SourcePresent) + zzmiCpu.At(CpuStage::Overlay));
+                            MenuText::Text("原生 ExecuteCommandLists 单列 %.2f ms", zzmiCpu.At(CpuStage::Execute));
+                            ImGui::EndTooltip();
+                        }
+                    }
+                    else
+                        MenuText::TextDisabled("ZZMI CPU  等待源帧采样");
+                }
                 constexpr auto delayBetweenPollsMs = 100;
                 static auto previousPoll = 0.0;
-                static bool gotData = false;
                 static OverlayGpuTimings gpuTimings {};
                 const bool pollTimings = previousPoll <= 0.001 || now < previousPoll ||
                     previousPoll + delayBetweenPollsMs < now ||
                     gpuTimings.nrEnabled != config->DlssNrEnabled.value_or_default();
-
-#ifdef LOW_LATENCY_INPUTS
-                if (config->DlssNrEnabled.value_or_default())
-                    MenuText::TextDisabled("实心条：NR 接呈现右端；横向锚点仅示意");
-                static TimingData timingData {};
-
                 if (pollTimings)
                 {
-                    gotData = InputCommon::get_timing_data(timingData);
                     gpuTimings.Capture(config->DlssNrEnabled.value_or_default(),
                         ctx.fgObservation.sourceFrame, state.reflexFrameId);
                     previousPoll = now;
                 }
 
                 const auto nrDuration = ReadOverlayGpuDuration(gpuTimings);
-                const bool hasTimeline = gotData && timingData.timeRange &&
-                    std::isfinite(timingData.timeRange->length) && timingData.timeRange->length > 0.0;
-                const double reportMs = hasTimeline ? timingData.timeRange->length / 1000.0 : 0.0;
+                auto pipeBreakdown = OverlayPipelineBreakdown::Capture(ctx.srTiming);
                 const float maxWidth = config->FpsOverlayHorizontal.value_or_default()
-                    ? ImGui::GetWindowWidth() : plotSize.x;
-                OverlayTimingPlot timingPlot(maxWidth, fpsScale, reportMs,
-                    hasTimeline ? timingData.present : std::optional<TimingEntry> {});
-                if (hasTimeline)
-                {
-                    timingPlot.Include(timingData.simulation, reportMs);
-                    timingPlot.Include(timingData.renderSubmit, reportMs);
-                    timingPlot.Include(timingData.present, reportMs);
-                    timingPlot.Include(timingData.driver, reportMs);
-                    timingPlot.Include(timingData.osRenderQueue, reportMs);
-                    timingPlot.Include(timingData.gpuRender, reportMs);
-                }
-                timingPlot.IncludeGpu(nrDuration);
-                const auto drawTiming = [&](const auto& timing, const char* desc, ImVec4 color)
-                {
-                    timingPlot.DrawTiming(timing, desc, color, reportMs);
-                };
+                    ? fpsScale * 300.0f : plotSize.x;
 
-                if (hasTimeline)
+                // Sticky anti-flicker display hold (up to 6.0s for batched Reflex reports / 3.0s for ReShade) prevents poll/batch gaps from blinking rows out.
+                static decltype(pipeBreakdown.filterGpu.sample) heldFilterSample {};
+                static double heldFilterSampleAt = 0.0;
+                if (pipeBreakdown.filterGpu.attempt == HoYoShade::Diagnostics::FilterAttempt::NotExecuted)
                 {
-                    MenuText::Text("插帧编号：%llu，低延迟编号：%llu", gpuTimings.fgFrame, gpuTimings.lowLatencyFrame);
-                    MenuText::Text("整帧低延迟计时：%.1fms", reportMs);
-                    drawTiming(timingData.simulation, "模拟", ImVec4(0.768f, 0.169f, 0.169f, 1.0f));
-                    drawTiming(timingData.renderSubmit, "渲染提交", ImVec4(0.235f, 0.705f, 0.294f, 1.0f));
-                    drawTiming(timingData.present, "呈现", ImVec4(1.0f, 0.88f, 0.098f, 1.0f));
-                    RenderOverlayGpuTiming(gpuTimings, nrDuration, timingPlot);
-                    drawTiming(timingData.driver, "驱动", ImVec4(0.263f, 0.388f, 0.847f, 1.0f));
-                    drawTiming(timingData.osRenderQueue, "OS 渲染区间（非纯排队）", ImVec4(0.76f, 0.51f, 0.188f, 1.0f));
-                    drawTiming(timingData.gpuRender, "GPU 渲染", ImVec4(0.569f, 0.117f, 0.705f, 1.0f));
+                    heldFilterSample.reset();
+                }
+                else if (pipeBreakdown.filterGpu.sample)
+                {
+                    heldFilterSample = pipeBreakdown.filterGpu.sample;
+                    heldFilterSampleAt = now;
+                }
+                else if (heldFilterSample && now >= heldFilterSampleAt && (now - heldFilterSampleAt) <= 3000.0)
+                {
+                    pipeBreakdown.filterGpu.sample = heldFilterSample;
                 }
                 else
                 {
-                    MenuText::TextDisabled("Reflex 时间线：暂无数据（不要求开启 FG）");
-                    RenderOverlayGpuTiming(gpuTimings, nrDuration, timingPlot);
+                    heldFilterSample.reset();
                 }
-#else
-                if (config->DlssNrEnabled.value_or_default())
-                    MenuText::TextDisabled("实心条：NR 接呈现右端；横向锚点仅示意");
-                static ReflexHooks::TimingReportSnapshot timingReport {};
+
+                const auto& liveReport = ReflexMonitor::Read();
+                const auto isValidDriverReport = [](const ReflexHooks::TimingReportSnapshot& r) {
+                    const auto& rng = r.timingData[TimingType::TimeRange];
+                    return r.frameId != 0 && !r.markerOnly && rng && std::isfinite(rng->length) && rng->length > 0.0;
+                };
+                static ReflexHooks::TimingReportSnapshot heldDriverReport {};
+                static double heldDriverReportAt = 0.0;
+                if (isValidDriverReport(liveReport))
+                {
+                    heldDriverReport = liveReport;
+                    heldDriverReportAt = now;
+                }
+                else if (!(heldDriverReport.frameId != 0 && now >= heldDriverReportAt && (now - heldDriverReportAt) <= 6000.0))
+                {
+                    heldDriverReport = {};
+                }
+                const auto& timingReport = isValidDriverReport(liveReport)
+                    ? liveReport
+                    : (heldDriverReport.frameId != 0 ? heldDriverReport : liveReport);
+                const auto& timingData = timingReport.timingData;
+                const auto& range = timingData[TimingType::TimeRange];
+                const bool hasTimeline = timingReport.frameId != 0 && range &&
+                    std::isfinite(range->length) && range->length > 0.0;
+                const bool en = NextgenUi::English();
+                if (const auto latency = hasTimeline ? ReflexMonitor::DriverLatencyMs(timingReport) : std::nullopt)
+                {
+                    MenuText::Text(en ? "Reflex latency: %.1f ms" : "Reflex 耗时：%.1f ms", *latency);
+                    if (timingReport.simulation != ReflexMarkerTiming::Source::Application)
+                        MenuText::ItemHelp(en ? "Simulation to GPU completion; the start point is estimated."
+                            : "从模拟开始到 GPU 完成；起点为估算值。");
+                }
+#ifdef LOW_LATENCY_INPUTS
+                static TimingData inputTiming {};
                 if (pollTimings)
                 {
-                    gotData = ReflexHooks::updateTimingData(timingReport);
-                    gpuTimings.Capture(config->DlssNrEnabled.value_or_default(),
-                        ctx.fgObservation.sourceFrame, state.reflexFrameId);
-                    previousPoll = now;
+                    inputTiming = {};
+                    if (!InputCommon::get_timing_data(inputTiming))
+                        inputTiming = {};
                 }
 
-                const auto& timingData = timingReport.timingData;
-                auto nrDuration = ReadOverlayGpuDuration(gpuTimings);
-                if (!nrDuration.milliseconds && gotData && gpuTimings.nrEnabled)
+                if ((!hasTimeline || timingReport.markerOnly) && inputTiming.timeRange &&
+                    std::isfinite(inputTiming.timeRange->length) && inputTiming.timeRange->length > 0.0)
                 {
-                    const auto& ms = timingReport.nrGpuMs;
-                    if (ms && std::isfinite(*ms) && *ms >= 0.0)
-                        nrDuration = { ms };
+                    RenderOverlayTimingBars(
+                        maxWidth, averageFrameTime, { .rangeMs = inputTiming.timeRange->length / 1000.0, .markerOnly = true,
+                            .simulation = inputTiming.simulation, .renderSubmit = inputTiming.renderSubmit,
+                            .present = inputTiming.present },
+                        gpuTimings.nrEnabled, nrDuration, pipeBreakdown);
                 }
-                const bool hasTimeline = gotData && timingData[TimingType::TimeRange] &&
-                    std::isfinite(timingData[TimingType::TimeRange]->length) &&
-                    timingData[TimingType::TimeRange]->length > 0.0;
-                const double reportMs = hasTimeline ? timingData[TimingType::TimeRange]->length / 1000.0 : 0.0;
-                const float maxWidth = config->FpsOverlayHorizontal.value_or_default()
-                    ? ImGui::GetWindowWidth() : plotSize.x;
-                OverlayTimingPlot timingPlot(maxWidth, fpsScale, reportMs,
-                    hasTimeline ? timingData[TimingType::Present] : std::optional<TimingEntry> {});
-                if (hasTimeline)
+                else
+#endif
                 {
-                    timingPlot.Include(timingData[TimingType::Simulation], reportMs);
-                    timingPlot.Include(timingData[TimingType::RenderSubmit], reportMs);
-                    timingPlot.Include(timingData[TimingType::Present], reportMs);
-                    if (!timingReport.markerOnly)
+                    const double reportMs = hasTimeline ? range->length / 1000.0 : 0.0;
+
+                    RenderOverlayTimingBars(
+                        maxWidth, averageFrameTime, { .rangeMs = reportMs, .markerOnly = timingReport.markerOnly,
+                            .simulation = timingData[TimingType::Simulation], .renderSubmit = timingData[TimingType::RenderSubmit],
+                            .present = timingData[TimingType::Present], .driver = timingData[TimingType::Driver],
+                            .beforeGpu = timingData[TimingType::BeforeGpu], .osQueue = timingData[TimingType::OsRenderQueue],
+                            .gpuRender = timingData[TimingType::GpuRender], .bridgeGpu = timingReport.bridgeGpu, .nrGpu = timingReport.nrGpu,
+                            .bridgeGpuMs = timingReport.bridgeGpuMs, .nrGpuMs = timingReport.nrGpuMs,
+                            .gpuActiveMs = timingReport.gpuActiveRenderTimeUs
+                                ? std::optional(static_cast<double>(*timingReport.gpuActiveRenderTimeUs) / 1000.0) : std::nullopt },
+                        gpuTimings.nrEnabled, nrDuration, pipeBreakdown);
+                }
+                if (pipeBreakdown.activeBlocks > 0)
+                {
+                    const auto alertColor = pipeBreakdown.worstBlockMs >= 4.0
+                        ? ImVec4(1.0f, 0.35f, 0.35f, 1.0f)
+                        : ImVec4(1.0f, 0.78f, 0.28f, 1.0f);
+                    MenuText::TextColored(alertColor, en
+                        ? "CPU Block: %s %.2fms"
+                        : "CPU 阻断: %s %.2fms",
+                        PipelineTiming::BlockSourceName(pipeBreakdown.worstBlockSource, en),
+                        pipeBreakdown.worstBlockMs);
+                    if (MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
                     {
-                        timingPlot.Include(timingData[TimingType::Driver], reportMs);
-                        timingPlot.Include(timingData[TimingType::BeforeGpu], reportMs);
-                        timingPlot.Include(timingData[TimingType::GpuRender], reportMs);
-                    }
-                }
-                timingPlot.IncludeGpu(nrDuration);
-
-                if (hasTimeline)
-                {
-                    const auto& rangeInUs = timingData[TimingType::TimeRange].value().length;
-
-                    const UINT64 localFrameCount = gpuTimings.fgFrame;
-
-                    MenuText::Text("计时报告编号：%llu", timingReport.frameId);
-                    MenuText::Text("本批 FG 编号：%llu（独立计数，非计时报告绑定）", localFrameCount);
-                    if (timingReport.markerOnly)
-                        MenuText::Text("CPU 帧标记覆盖范围：%.1fms（无 GPU 计时）", rangeInUs / 1000.0);
-                    else
-                    {
-                        MenuText::Text("Reflex 报告覆盖范围：%.1fms（非显示延迟）", rangeInUs / 1000.0);
-                        if (!timingReport.beforeGpuQueueMs) MenuText::TextDisabled("GPU 开始前区间：未知");
-                        if (const auto& os = timingData[TimingType::OsRenderQueue])
-                            MenuText::TextDisabled("OS 渲染区间：%.1fms（与 GPU 区间可重叠，不等于排队）", os->length * reportMs);
-                    }
-                    const auto sourceLabel = [](ReflexMarkerTiming::Source source) {
-                        using enum ReflexMarkerTiming::Source;
-                        switch (source)
+                        for (unsigned i = 0; i < PipelineTiming::BlockSourceCount; ++i)
                         {
-                        case Application: return "应用标记";
-                        case NativeBoundary: return "本地帧边界";
-                        case FirstSubmit: return "首提交估计";
-                        case PresentFallback: return "缺提交标记，Present 估计";
-                        case Synthetic: return "补标估计";
-                        default: return "来源未知";
+                            const auto src = static_cast<PipelineTiming::BlockSource>(i);
+                            const auto b = PipelineTiming::ReadBlock(src);
+                            if (b.count > 0)
+                                MenuText::Text("%s: last %.2fms | peak %.2fms | n=%llu",
+                                    PipelineTiming::BlockSourceName(src, en), b.lastMs, b.peakMs, b.count);
                         }
-                    };
-                    if (timingData[TimingType::Simulation] || timingData[TimingType::RenderSubmit] || timingData[TimingType::Present])
-                        MenuText::TextDisabled("标记来源：模拟 %s / 提交 %s / Present %s",
-                            sourceLabel(timingReport.simulation), sourceLabel(timingReport.renderSubmit), sourceLabel(timingReport.present));
-
-                    const auto drawTiming = [&](const auto& timing, const char* desc, ImVec4 color)
-                    {
-                        timingPlot.DrawTiming(timing, desc, color, reportMs);
-                    };
-
-                    drawTiming(timingData[TimingType::Simulation], "模拟标记", ImVec4(0.768f, 0.169f, 0.169f, 1.0f));
-                    drawTiming(timingData[TimingType::RenderSubmit], "提交标记", ImVec4(0.235f, 0.705f, 0.294f, 1.0f));
-                    drawTiming(timingData[TimingType::Present], "Present 标记", ImVec4(1.0f, 0.88f, 0.098f, 1.0f));
-                    RenderOverlayGpuTiming(gpuTimings, nrDuration, timingPlot);
-
-                    if (!timingReport.markerOnly)
-                    {
-                        drawTiming(timingData[TimingType::Driver], "驱动", ImVec4(0.263f, 0.388f, 0.847f, 1.0f));
-                        drawTiming(timingData[TimingType::BeforeGpu], "GPU 开始前区间（同份报告）", ImVec4(0.76f, 0.51f, 0.188f, 1.0f));
-                        drawTiming(timingData[TimingType::GpuRender], "GPU 起止跨度", ImVec4(0.569f, 0.117f, 0.705f, 1.0f));
+                        ImGui::EndTooltip();
                     }
-
-                    if (timingReport.gpuActiveRenderTimeUs.has_value())
-                        MenuText::Text("GPU 活跃时间：%.1fms",
-                                       static_cast<double>(*timingReport.gpuActiveRenderTimeUs) / 1000.0);
-                    else
-                        MenuText::TextDisabled("GPU 活跃时间：不可用");
-
-                    MenuText::TextDisabled("各计时窗口可重叠，不能相加；GPU 起止跨度不等于忙时");
+                }
+                const int shortcut = config->FpsShortcutKey.value_or_default();
+                if (shortcut == UnboundKey)
+                {
+                    MenuText::TextDisabled("%s", en ? "No close shortcut is bound" : "未绑定关闭快捷键");
                 }
                 else
                 {
-                    MenuText::TextDisabled("Reflex 时间线：暂无数据（不要求开启 FG）");
-                    RenderOverlayGpuTiming(gpuTimings, nrDuration, timingPlot);
-                    MenuText::TextDisabled("GPU 活跃时间：不可用");
+                    static thread_local int cachedKey = UnboundKey;
+                    static thread_local std::string keyName;
+                    if (cachedKey != shortcut)
+                    {
+                        keyName = shortcut == VK_PRIOR ? "PageUp" : Keybind::KeyNameFromVirtualKeyCode(static_cast<USHORT>(shortcut));
+                        cachedKey = shortcut;
+                    }
+                    MenuText::TextDisabled(en ? "Press %s to close this page" : "按 %s 关闭此页面", keyName.c_str());
                 }
-#endif
             }
-
-            ImGui::Spacing();
-            MenuText::TextDisabled("使用 PageUp 或在 设置>界面 中关闭此面板");
+            if (config->FpsOverlayCpuLatency.value_or_default())
+                RenderOverlaySourceCpuLatency();
         }
 
         // Restore the style
@@ -3130,7 +3474,7 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
     auto& currentVersionText = ctx.currentVersionText;
     auto& primaryGpu = *ctx.primaryGpu;
 
-    if (!_showMipmapCalcWindow && !_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
+    if (!_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
         ImGui::SetWindowFocus();
 
     if (config->MenuScale.has_value())
@@ -3210,72 +3554,592 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
     }
 }
 
+namespace
+{
+const char* MiText(const char* chinese, const char* english)
+{
+    return NextgenUi::English() ? english : chinese;
+}
+
+enum class MiModPickerMode { Ini, Folder, AppendFolder, ScanRoot };
+
+std::optional<gimi::runtime::Selection> PickMiMod(MiModPickerMode mode, gimi::runtime::Game game,
+    std::optional<gimi::HostGraphicsApi> api, gimi::runtime::Selection draft)
+{
+    const COMDLG_FILTERSPEC type { L"MOD INI", L"*.ini" };
+    const auto tick = GetTickCount64();
+    const auto selected = NativeFilePicker::Open(std::filesystem::u8path(draft.scanRoot.empty() ? draft.modsRoot : draft.scanRoot), &type,
+                                                  mode != MiModPickerMode::Ini);
+    LOG_INFO("MI mod picker: pid={} worker={} dialog_ms={} selected={}",
+             GetCurrentProcessId(), GetCurrentThreadId(), GetTickCount64() - tick, selected.has_value());
+    if (!selected) return std::nullopt;
+    const auto path = gimi::PathUtf8(*selected);
+    if (mode == MiModPickerMode::ScanRoot)
+    {
+        if (!gimi::IsExternalModRoot(selected->lexically_normal()))
+            throw std::runtime_error("Choose a Mods directory, outside the manager's Core or installation root.");
+        gimi::runtime::Selection source;
+        source.scanRoot = path;
+        return source;
+    }
+    if (mode == MiModPickerMode::AppendFolder && !gimi::Trim(draft.ini).empty()) draft.ini += '|' + path;
+    else draft.ini = path;
+    if (api && draft.bundledHost.empty()) gimi::RepairSelectionPaths(draft, game, *api);
+    return draft;
+}
+
+enum class MiRoute { Pending, Dx11, Dx11Interop, Dx12, Vulkan, VulkanInterop };
+
+MiRoute MiSourceRoute(const State& state)
+{
+    if (state.swapchainInteropApi == SwapchainInteropApi::VkwDx12 || VkPresentBridge::OutputActive()) return MiRoute::VulkanInterop;
+    if (state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12) return MiRoute::Dx11Interop;
+    switch (state.swapchainApi)
+    {
+    case DX11: return MiRoute::Dx11;
+    case DX12: return MiRoute::Dx12;
+    case Vulkan: return MiRoute::Vulkan;
+    default: return MiRoute::Pending;
+    }
+}
+
+void RenderZzmiInspector(MiRoute route, bool enabled)
+{
+    const char* source = nullptr;
+    switch (route)
+    {
+    case MiRoute::Dx12: source = MiText("原生 DX12", "Native DX12"); break;
+    case MiRoute::Dx11: source = "DX11"; break;
+    case MiRoute::Dx11Interop: source = "DX11 → DX12"; break;
+    case MiRoute::Vulkan: source = "Vulkan"; break;
+    case MiRoute::VulkanInterop: source = "Vulkan → DX12"; break;
+    default: source = MiText("待识别", "Not identified yet"); break;
+    }
+    MenuText::Text(MiText("绝区零绘制来源：%s", "ZZZ draw source: %s"), source);
+    if (!ImGui::TreeNode(MiText("查找原生部件身份###zzmi.capture", "Inspect native draw identities###zzmi.capture"))) return;
+    if (route != MiRoute::Dx12)
+    {
+        MenuText::TextWrapped("%s", route == MiRoute::Pending ? MiText("等待游戏源交换链。", "Waiting for the game swapchain.") :
+            MiText("当前不是原生 DX12 绘制，无法采样。", "Capture unavailable: the game is not drawing in native DX12."));
+        ImGui::TreePop();
+        return;
+    }
+
+    static unsigned countFilter = 0;
+    MenuText::InputScalar(MiText("索引数量（0 为全部）", "Index count (0 = all)"), ImGuiDataType_U32, &countFilter);
+    const auto report = zzmi::ObserveCapture();
+    const bool busy = report.phase == zzmi::CapturePhase::Pending || report.phase == zzmi::CapturePhase::Recording;
+    ImGui::BeginDisabled(!enabled || busy);
+    if (MenuText::Button(MiText("记录一个源帧###zzmi.arm", "Record one source interval###zzmi.arm"))) zzmi::RequestCapture(countFilter);
+    ImGui::EndDisabled();
+    if (!enabled) MenuText::TextWrapped("%s", MiText("MI 未启用；不需要先选择 MOD。", "MI is off; no MOD selection is required."));
+    else if (busy) MenuText::TextWrapped("%s", MiText("等待相邻两次真实源 Present。", "Waiting for consecutive source Presents."));
+    else if (report.phase == zzmi::CapturePhase::Unavailable)
+        MenuText::TextWrapped("%s", MiText("设备已切换或录制覆盖不足，请重新记录。", "Device changed or recording coverage unavailable; capture again."));
+    else if (report.phase == zzmi::CapturePhase::Complete)
+    {
+        MenuText::Text(MiText("已记录 %u 组；未知视图 %llu 次；超出表容量 %llu 次", "%u groups; %llu unknown views; %llu calls beyond capacity"),
+            report.size, report.unknownViews, report.overflowCalls);
+        for (unsigned index = 0; index < report.size; ++index)
+        {
+            const auto& entry = report.entries[index];
+            const auto& draw = entry.draw;
+            MenuText::Text("%08X  first=%u  count=%u  base=%d  R%u  x%llu%s", draw.hash, draw.first, draw.count,
+                draw.base, draw.format == DXGI_FORMAT_R32_UINT ? 32u : 16u, entry.calls,
+                draw.ambiguous ? MiText("（同规格歧义，不替换）", " (ambiguous, not replaceable)") :
+                draw.placed ? MiText("（堆内缓冲，不替换网格）", " (placed buffer, no mesh replacement)") : "");
+            if (ImGui::IsItemHovered() && ImGui::BeginTooltip())
+            {
+                for (unsigned slot = 0; slot < draw.strides.size(); ++slot)
+                    if (draw.known & (1u << slot)) MenuText::Text("vb%u stride=%u", slot, draw.strides[slot]);
+                ImGui::EndTooltip();
+            }
+            bool hidden = report.hiddenRow == index;
+            ImGui::PushID(static_cast<int>(index));
+            ImGui::SameLine(); ImGui::BeginDisabled(!enabled || (!entry.canHide && !hidden));
+            if (MenuText::Checkbox(MiText("临时隐藏此组###zzmi.hide", "Temporarily hide this group###zzmi.hide"), &hidden) &&
+                zzmi::SetDrawHidden(report.sequence, index, hidden))
+                LOG_INFO("ZZMI preview: pid={} sample={} row={} hash={:08X} first={} count={} hidden={} priorSkipped={}",
+                         GetCurrentProcessId(), report.sequence, index, draw.hash, draw.first, draw.count, hidden, hidden ? 0 : report.hiddenCalls);
+            ImGui::EndDisabled();
+            bool ranges = report.rangeRow == index;
+            if (ranges || zzmi::HasOriginalRanges(draw))
+            {
+                ImGui::BeginDisabled(!enabled || (!entry.canHide && !ranges));
+                if (MenuText::Checkbox(MiText("对这个缓冲应用包内饰件开关###zzmi.ranges", "Apply package part switches to this buffer###zzmi.ranges"), &ranges) &&
+                    zzmi::SetOriginalRanges(report.sequence, index, ranges))
+                    LOG_INFO("ZZMI original ranges: pid={} sample={} row={} enabled={} priorCalls={}",
+                             GetCurrentProcessId(), report.sequence, index, ranges, report.rangeCalls);
+                ImGui::EndDisabled();
+                if (ranges) MenuText::Text(MiText("原网格分段命中 %llu 次", "Original-range matches: %llu"), report.rangeCalls);
+            }
+            ImGui::PopID();
+            if (report.hiddenRow == index)
+                MenuText::TextWrapped(MiText("已跳过 %llu 次绘制录制；取消勾选即可恢复之后录制的绘制。", "%llu draw recordings skipped; uncheck to restore subsequent recordings."), report.hiddenCalls);
+        }
+        for (unsigned index = 0; index < report.missingSize; ++index)
+        {
+            const auto& entry = report.missing[index]; const auto& draw = entry.draw;
+            MenuText::Text(MiText("未知 [%s] first=%u count=%u base=%d 视图=%u 字节 x%llu",
+                                  "Unknown [%s] first=%u count=%u base=%d view=%u bytes x%llu"),
+                           zzmi::ViewIssueName(draw.issue), draw.first, draw.count, draw.base, draw.viewBytes, entry.calls);
+        }
+    }
+    ImGui::TreePop();
+}
+}
+
 void MenuCommon::RenderGimiSettings(RenderMenuContext& ctx)
 {
     auto config = ctx.config;
-    static const bool genshinProcess = [] {
-        wchar_t path[32768]{};
-        const auto length = GetModuleFileNameW(nullptr, path, 32768);
-        return length && length < 32768 && GameRouting::IsGenshinExecutable(std::wstring_view(path, length));
-    }();
-    if (!genshinProcess)
+    static const auto game = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring());
+    if (game == gimi::runtime::Game::Unknown)
     {
-        MenuText::TextWrapped("GIMI 当前仅支持原神，其他游戏不可启用此面板。");
+        MenuText::TextWrapped("MI 面板适用于原神、崩坏：星穹铁道、绝区零和蓝色星原。");
         return;
     }
-    const auto text = [](const char* chinese, const char* english) {
-        return NextgenUi::English() ? english : chinese;
+    const auto text = MiText;
+    if (game == gimi::runtime::Game::AzurPromilia)
+        MenuText::TextWrapped("%s", text("APMI：使用 F6 的 DX11 MOD 执行器；尚不支持 APMIv1 合并骨骼。",
+            "APMI uses the F6 DX11 mod executor; APMIv1 merged skeletons are not supported yet."));
+    const bool zenless = game == gimi::runtime::Game::ZenlessZoneZero;
+    const auto route = MiSourceRoute(State::Instance());
+    std::optional<gimi::HostGraphicsApi> hostApi;
+    if (route == MiRoute::Dx11 || route == MiRoute::Dx11Interop) hostApi = gimi::HostGraphicsApi::Dx11;
+    else if (route == MiRoute::Dx12 && zenless) hostApi = gimi::HostGraphicsApi::Dx12;
+    const auto renderTexturePacks = [&] {
+        if (MenuText::TreeNode(text("材质包（按需加载）###mi.texture.packs", "Texture packs (streaming)###mi.texture.packs")))
+        {
+            if (hostApi != gimi::HostGraphicsApi::Dx11)
+                MenuText::TextWrapped("%s", text("独立贴图包需要 DX11 游戏输入。", "Standalone texture packs require a DX11 game source."));
+            else
+            {
+                auto enabled = config->MiTexturesEnabled.value_or_default();
+                auto storage = config->MiDirectStorage.value_or_default();
+                auto paths = config->MiTexturePacks.value_or_default();
+                static std::array<char, 4096> add{};
+                static std::string error;
+                std::vector<std::filesystem::path> packs;
+                try { packs = mi::textures::ParsePackList(paths); }
+                catch (const std::exception& failure) { error = failure.what(); }
+                const auto apply = [&] {
+                    paths.clear();
+                    for (const auto& path : packs)
+                    {
+                        if (!paths.empty()) paths += '|';
+                        paths += gimi::PathUtf8(path);
+                    }
+                    config->MiTexturePacks = paths;
+                    config->MiTexturesEnabled = enabled;
+                    config->MiDirectStorage = storage;
+                    gimi::runtime::ConfigureTextures({paths, enabled, storage});
+                };
+                if (MenuText::Checkbox(text("启用材质包", "Enable texture packs"), &enabled)) apply();
+                if (MenuText::Checkbox(text("试用 DirectStorage（失败自动用 DDS）", "Try DirectStorage (DDS fallback)"), &storage)) apply();
+                MenuText::TextWrapped(text("拖动左侧手柄调整优先级（上方优先）；改完点底部「保存设置」。首次开启后，重进场景或重启才能识别之前已创建的纹理。",
+                                           "Drag rows to reorder priority (higher rows win ties). Save Settings to keep the order. Re-enter the area or restart for textures created before capture."));
+                std::vector<std::string> packLabels;
+                std::vector<std::string> packPaths;
+                packLabels.reserve(packs.size());
+                packPaths.reserve(packs.size());
+                for (const auto& pack : packs)
+                {
+                    const auto full = gimi::PathUtf8(pack);
+                    const auto fname = gimi::PathUtf8(pack.filename());
+                    packLabels.push_back(fname.empty() ? full : fname);
+                    packPaths.push_back(full);
+                }
+                const auto reorder = NextgenWidgets::ReorderableItemList(
+                    "##mi.texture.packs.list", "F6_MI_TEXPACK_MOVE",
+                    packLabels, packPaths,
+                    text("拖动调整优先级", "Drag to reorder priority"),
+                    text("移除此材质包", "Remove this texture pack"));
+                if (reorder.from >= 0 && reorder.to >= 0 && reorder.from != reorder.to &&
+                    reorder.from < static_cast<int>(packs.size()) && reorder.to < static_cast<int>(packs.size()))
+                {
+                    auto moved = std::move(packs[static_cast<std::size_t>(reorder.from)]);
+                    packs.erase(packs.begin() + reorder.from);
+                    packs.insert(packs.begin() + reorder.to, std::move(moved));
+                    apply();
+                }
+                else if (reorder.remove >= 0 && reorder.remove < static_cast<int>(packs.size()))
+                {
+                    packs.erase(packs.begin() + reorder.remove);
+                    apply();
+                }
+                MenuText::InputText(text("材质包 INI 绝对路径", "Absolute texture pack INI path"), add.data(), add.size());
+                if (MenuText::Button(text("添加材质包", "Add texture pack")))
+                {
+                    try
+                    {
+                        auto input = mi::textures::ParsePackList(add.data());
+                        if (input.size() != 1 || packs.size() == mi::textures::MaxPacks ||
+                            std::find(packs.begin(), packs.end(), input.front()) != packs.end()) throw std::runtime_error("Select one new texture pack INI");
+                        packs.push_back(std::move(input.front())); apply(); add[0] = 0; error.clear();
+                    }
+                    catch (const std::exception& failure) { error = failure.what(); }
+                }
+                if (!error.empty()) ImGui::TextUnformatted(error.c_str());
+                if (enabled)
+                {
+                    const auto stats = mi::textures::ReadStatistics();
+                    ImGui::Text(text("映射 %u，缺件 %u，重叠 %u", "Mappings %u, missing %u, overlaps %u"),
+                        stats.mappings, stats.missing, stats.shadowed);
+                    ImGui::Text(text("已加载 %llu，GPU 解压 %llu，显存 %.1f MiB", "Loaded %llu, GPU-decompressed %llu, resident %.1f MiB"),
+                        stats.uploaded, stats.gpuStorage, double(stats.residentBytes) / (1024.0 * 1024.0));
+                    ImGui::TextWrapped("%s", stats.message.c_str());
+                }
+            }
+            ImGui::TreePop();
+        }
     };
-    if (auto ch = ScopedCollapsingHeader(text("GIMI 多入口 MOD###GIMI 单组件 MOD",
-                                             "GIMI MOD entries###GIMI 单组件 MOD")); ch.IsHeaderOpen())
     {
         // Keep the complete applied value separate from an unsubmitted editor draft.
+        using gimi::runtime::ComponentError;
         struct Editor
         {
-            gimi::runtime::Selection baseline;
-            std::string ini, component, trigger, libraries, hostRoot, namespaceRoot;
-            bool initialized = false, dirty = false, componentEdited = false, active = false;
-            int error = 0;
+            gimi::runtime::Selection baseline, draft;
+            std::string componentLines;
+            std::filesystem::path catalogHost, catalogRoot;
+            MiModPickerMode pickerMode = MiModPickerMode::Ini;
+            std::string persistenceError;
+            std::filesystem::path historyPath;
+            std::vector<gimi::runtime::Selection> history;
+            std::shared_ptr<const gimi::RocketCatalogScan> rocketScan;
+            std::optional<gimi::runtime::Selection> catalogChoice;
+            std::shared_ptr<mi::WorkLane::Task<gimi::ModSelectionAssessment>> assessmentTask;
+            std::optional<gimi::ModSelectionAssessment> assessment;
+            std::shared_ptr<mi::WorkLane::Task<bool>> coverTask;
+            std::string coverStatus;
+            std::string catalogError;
+            MiModPicker picker;
+            std::uint64_t draftRevision = 0;
+            bool initialized = false, dirty = false, active = false;
+            ComponentError error = ComponentError::None;
         };
         static Editor editor;
-        const gimi::runtime::Selection current{config->GimiEnabled.value_or_default(),
-            config->GimiIni.value_or_default(), config->GimiComponent.value_or_default(),
-            config->GimiTrigger.value_or_default(), config->GimiLibraries.value_or_default(),
-            config->GimiImportRoot.value_or_default(), {}, config->GimiNamespaceRoot.value_or_default(),
-            config->GimiHostRoot.value_or_default()};
-        const auto load = [&] {
-            editor.baseline = current;
-            editor.ini = current.ini;
-            editor.component = current.component;
-            std::replace(editor.component.begin(), editor.component.end(), '|', '\n');
-            editor.component.reserve(8192); // runtime qualified limit, plus std::string's terminator
-            editor.trigger = current.trigger;
-            editor.libraries = current.libraries;
-            editor.hostRoot = current.hostRoot;
-            editor.namespaceRoot = current.namespaceRoot;
-            editor.initialized = true;
-            editor.dirty = editor.componentEdited = editor.active = false;
-            editor.error = 0;
+        const auto current = config->MiSelection();
+        const auto resetAssessment = [&] {
+            editor.assessmentTask.reset();
+            editor.assessment.reset();
+            editor.catalogError.clear();
         };
+        const auto setDraft = [&](const gimi::runtime::Selection& choice) {
+            ++editor.draftRevision;
+            editor.draft = choice;
+            editor.catalogChoice.reset();
+            resetAssessment();
+            editor.componentLines = choice.component;
+            std::replace(editor.componentLines.begin(), editor.componentLines.end(), '|', '\n');
+            editor.componentLines.reserve(8192);
+            editor.catalogHost = std::filesystem::u8path(choice.hostRoot);
+            editor.catalogRoot = gimi::SelectionCatalogRoot(game, choice);
+            editor.initialized = true;
+            editor.dirty = false;
+            editor.active = false;
+            editor.error = ComponentError::None;
+        };
+        const auto load = [&] { editor.baseline = current; setDraft(current); };
+        if (!editor.initialized)
+        {
+            editor.historyPath = gimi::ProductSelectionPath(game, editor.persistenceError);
+            if (!editor.historyPath.empty()) gimi::LoadSelections(editor.historyPath, editor.history, editor.persistenceError);
+        }
         if (!editor.initialized) load();
-        bool conflict = current.ini != editor.baseline.ini || current.component != editor.baseline.component ||
-            current.trigger != editor.baseline.trigger || current.libraries != editor.baseline.libraries ||
-            current.hostRoot != editor.baseline.hostRoot || current.namespaceRoot != editor.baseline.namespaceRoot ||
-            current.importRoot != editor.baseline.importRoot;
-        if (conflict && !editor.dirty && !editor.active) { load(); conflict = false; }
+        editor.baseline.enabled = current.enabled; // the enable toggle is independent of the path draft
+        bool conflict = current != editor.baseline;
+        if (conflict && !editor.dirty && !editor.active && !editor.catalogChoice) { load(); conflict = false; }
 
         bool enabled = current.enabled;
-        if (MenuText::Checkbox(text("启用所选入口###启用所选单组件", "Enable selected entries###启用所选单组件"), &enabled))
+        const auto submit = [&](gimi::runtime::Selection applied) {
+            enabled = applied.enabled;
+            applied.bundledHost = current.bundledHost;
+            applied.launchSource = current.launchSource;
+            applied.launchScanRoot = current.launchScanRoot;
+            if (!applied.bundledHost.empty())
+            {
+                applied.namespaceRoot.clear();
+                applied.hostRoot.clear();
+            }
+            config->SetMiSelection(applied);
+            gimi::SaveSelection(editor.historyPath, applied, editor.history, editor.persistenceError);
+            gimi::runtime::Configure(applied, true);
+            editor.baseline = applied;
+            setDraft(applied);
+        };
+        if (MenuText::Checkbox(text("启用 MOD###启用所选单组件", "Enable MOD###启用所选单组件"), &enabled))
         {
             config->GimiEnabled = enabled;
+            editor.baseline.enabled = enabled;
             // Toggling only uses the complete applied Config strings, never the draft.
             auto applied = current;
             applied.enabled = enabled;
+            gimi::SaveSelection(editor.historyPath, applied, editor.history, editor.persistenceError);
             gimi::runtime::Configure(std::move(applied));
         }
-        MenuText::ItemHelp(text("默认关闭；只启用明确选择的入口，不代表整包 MOD 已兼容。",
-                               "Off by default. Enables only explicitly selected entries; full MOD compatibility is not established."));
+        if (ImGui::IsItemHovered() && ImGui::BeginTooltip())
+        {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+            ImGui::TextUnformatted(text("控制所选 MOD 入口。DX11 游戏重新开启后，可能需要重进场景或重启游戏。",
+                                        "Controls selected MOD entries. After re-enabling in DX11, reload the scene or restart if needed."));
+            if (hostApi)
+            {
+                ImGui::Separator();
+                if (*hostApi == gimi::HostGraphicsApi::Dx12)
+                {
+                    const auto native = zzmi::Observe();
+                    ImGui::Text("DX12: %s", native.message.empty() ? text("未启用", "Disabled") : native.message.c_str());
+                    if (native.materialMisses)
+                        MenuText::Text(text("材质绑定无法确认，保留原绘制：%llu", "Material binding unconfirmed; original draws kept: %llu"), native.materialMisses);
+                    MenuText::Text(text("已处理绘制 %llu · 蒙皮替换 %llu · 队列 %llu / 完成 %llu",
+                                        "Draws %llu · skinned %llu · submitted %llu / completed %llu"),
+                        static_cast<unsigned long long>(native.recorded), static_cast<unsigned long long>(native.posedDraws),
+                        static_cast<unsigned long long>(native.submitted), static_cast<unsigned long long>(native.completed));
+                }
+                else
+                {
+                    const auto mod = gimi::runtime::Observe();
+                    const char* brief = !enabled ? text("已关闭", "Off")
+                        : (mod.executed > 0 || mod.matched > 0) ? text("运行中", "Active")
+                        : mod.message[0] ? text("就绪", "Ready")
+                        : text("未选择", "No entry");
+                    ImGui::Text("%s · %s %llu / %llu (%s %u, %s %u)", brief,
+                                text("执行/匹配", "Exec/Match"),
+                                static_cast<unsigned long long>(mod.executed),
+                                static_cast<unsigned long long>(mod.matched),
+                                text("退休中", "Retiring"), mod.pending,
+                                text("隔离", "Quarantined"), mod.quarantined);
+                    if (mod.apmiRasterSubmissions.has_value())
+                        MenuText::Text(text("本次 APMI 会话：所选绘制提交 %llu 次（不含仅执行脚本）",
+                                            "APMI session: selected raster submissions %llu (excludes script-only execution)"),
+                            static_cast<unsigned long long>(*mod.apmiRasterSubmissions));
+                    if (mod.message[0])
+                        ImGui::TextUnformatted(mod.message);
+                    if (mod.hostRoot[0])
+                    {
+                        ImGui::TextUnformatted(mod.hostRoot);
+                        MenuText::Text(text("宿主设置：映射 %u，原工具来源 %u，未激活 %u",
+                                            "Host settings: mapped %u, original-tool metadata %u, inactive %u"),
+                            mod.hostNativeSettings, mod.hostSourceSettings, mod.hostInactiveSettings);
+                    }
+                }
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
 
+        const auto catalogSource = current.bundledHost.empty() ? gimi::ModCatalogSource::Legacy :
+            current.launchSource == "Rocket" ? gimi::ModCatalogSource::Rocket : gimi::ModCatalogSource::Xxmi;
+        const auto refreshRocket = [&] {
+            if (hostApi)
+                editor.rocketScan = gimi::RocketCatalogScan::Start(game, *hostApi, editor.catalogHost, editor.catalogRoot, catalogSource);
+        };
+        if (hostApi && (!editor.rocketScan || !editor.rocketScan->Matches(game, *hostApi, editor.catalogHost, editor.catalogRoot, catalogSource)))
+            refreshRocket();
+        const auto* packages = (hostApi && editor.rocketScan) ? editor.rocketScan->Packages() : nullptr;
+        if (editor.coverTask && editor.coverTask->Ready())
+        {
+            try
+            {
+                if (editor.coverTask->Take())
+                {
+                    MiPreviewCache::Clear();
+                    editor.coverStatus = text("封面已更新。", "Mod cover updated.");
+                }
+            }
+            catch (const std::exception& failure) { editor.coverStatus = failure.what(); }
+            editor.coverTask.reset();
+        }
+        if (hostApi)
+        {
+            static ImGuiTextFilter rocketSearch;
+            if (!packages)
+            {
+                ImGui::Spacing();
+                ImGui::TextDisabled("%s", text("正在查找 MOD…", "Finding mods…"));
+            }
+            else
+            {
+                ImGui::Spacing();
+                const float refreshW = ImGui::CalcTextSize(text("刷新", "Refresh")).x + ImGui::GetStyle().FramePadding.x * 2.5f;
+                const float searchW = std::max(120.0f, ImGui::GetContentRegionAvail().x - refreshW - ImGui::GetStyle().ItemSpacing.x);
+                NextgenWidgets::SearchBox("##mi.rocket.search", rocketSearch,
+                                          text("搜索 MOD…", "Search MOD..."), searchW);
+                ImGui::SameLine();
+                if (MenuText::Button(text("刷新###mi.rocket.refresh", "Refresh###mi.rocket.refresh")))
+                {
+                    MiPreviewCache::Clear();
+                    resetAssessment();
+                    refreshRocket();
+                }
+                else if (editor.rocketScan->Failed())
+                {
+                    ImGui::TextDisabled("%s", text("MOD 扫描失败，请检查同目录的 F6Mod.asi。",
+                                                    "Mod scan failed. Check the adjacent F6Mod.asi."));
+                }
+                else if (packages->empty())
+                {
+                    ImGui::TextDisabled("%s", text("扫描目录中没有可用 MOD", "No mods available in the scan folder"));
+                }
+                else
+                {
+                    ImGui::Spacing();
+                    ImGui::BeginDisabled(conflict);
+                    const float cardAreaMaxH = std::max(300.0f, ImGui::GetContentRegionAvail().y * 0.72f);
+                    const gimi::RocketPackage* coverRequested = nullptr;
+                    const auto* clicked = DrawMiRocketCards(*packages,
+                        editor.catalogChoice ? *editor.catalogChoice : editor.baseline,
+                        "###mi.rocket.cards", &rocketSearch, cardAreaMaxH,
+                        editor.coverTask ? nullptr : text("设置 MOD 封面…", "Set mod cover…"), &coverRequested,
+                        text("添加封面…###mi.cover.add", "Add cover…###mi.cover.add"));
+                    ImGui::EndDisabled();
+                    if (coverRequested)
+                    {
+                        static auto* worker = new mi::WorkLane;
+                        editor.coverStatus.clear();
+                        editor.coverTask = worker->Submit([package = std::filesystem::u8path(coverRequested->selection.ini)] {
+                            const COMDLG_FILTERSPEC filter{L"Images", L"*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif"};
+                            const auto folder = MiPreviewCache::detail::CustomCoverPath(package).parent_path();
+                            const auto image = NativeFilePicker::Open(folder, &filter);
+                            if (!image) return false;
+                            MiPreviewCache::detail::SaveCustomCover(package, *image);
+                            return true;
+                        });
+                        if (!editor.coverTask)
+                            editor.coverStatus = text("无法打开封面选择器，请重试。", "Could not open the cover picker. Try again.");
+                    }
+                    if (clicked)
+                    {
+                        auto choice = editor.catalogChoice.value_or(editor.baseline);
+                        if (!editor.catalogChoice && editor.catalogRoot != gimi::SelectionCatalogRoot(game, editor.baseline))
+                        {
+                            choice.ini.clear();
+                            choice.hostRoot.clear();
+                            choice.modsRoot.clear();
+                            choice.libraries.clear();
+                            choice.importRoot.clear();
+                            choice.namespaceRoot.clear();
+                            choice.bundledHost = current.bundledHost;
+                            choice.launchSource = current.launchSource;
+                            choice.launchScanRoot = current.launchScanRoot;
+                        }
+                        if (choice.scanRoot.empty() || (!editor.catalogChoice && editor.catalogRoot != gimi::SelectionCatalogRoot(game, editor.baseline)))
+                            choice.scanRoot = clicked->selection.scanRoot;
+                        if (const char* error = gimi::ToggleCatalogPackage(choice, *clicked)) editor.catalogError = error;
+                        else
+                        {
+                            editor.catalogChoice = std::move(choice);
+                            resetAssessment();
+                        }
+                    }
+                }
+            }
+            const auto& choice = editor.catalogChoice ? *editor.catalogChoice : editor.baseline;
+            const auto selected = gimi::ParsePackagePaths(choice.ini).size();
+            if (selected || editor.catalogChoice)
+            {
+                MenuText::Text(text("已勾选 %zu 个 MOD", "%zu mods checked"), selected);
+                ImGui::BeginDisabled(conflict || !selected || !choice.PackageMode() || bool(editor.assessmentTask));
+                if (MenuText::Button(text("性能初筛###mi.catalog.assess", "Performance check###mi.catalog.assess")))
+                {
+                    static auto* worker = new mi::WorkLane;
+                    resetAssessment();
+                    editor.assessmentTask = worker->Submit([selectedGame = game, api = *hostApi, choice] {
+                        return gimi::AssessModSelection(selectedGame, api, choice);
+                    });
+                    if (!editor.assessmentTask)
+                        editor.catalogError = text("初筛暂忙，请重试。", "Performance check is busy. Try again.");
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(conflict || !selected);
+                if (MenuText::Button(text("清空勾选###mi.catalog.clear", "Clear checks###mi.catalog.clear")))
+                {
+                    auto cleared = choice;
+                    cleared.ini.clear();
+                    cleared.component.clear();
+                    cleared.entries.clear();
+                    cleared.enabled = false;
+                    editor.catalogChoice = std::move(cleared);
+                    resetAssessment();
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(conflict || !editor.catalogChoice || bool(editor.assessmentTask) ||
+                                     (editor.assessment && !editor.assessment->error.empty()));
+                if (MenuText::Button(text("应用所选 MOD###mi.catalog.apply", "Apply checked mods###mi.catalog.apply")))
+                    submit(*editor.catalogChoice);
+                ImGui::EndDisabled();
+            }
+            if (editor.assessmentTask && editor.assessmentTask->Ready())
+            {
+                try { editor.assessment = editor.assessmentTask->Take(); }
+                catch (const std::exception& failure) { editor.catalogError = failure.what(); }
+                editor.assessmentTask.reset();
+            }
+            if (editor.assessmentTask) ImGui::TextDisabled("%s", text("正在初筛…", "Checking selected mods…"));
+            if (editor.coverTask) ImGui::TextDisabled("%s", text("正在选择封面…", "Choosing a cover…"));
+            if (!editor.coverStatus.empty()) ImGui::TextWrapped("%s", editor.coverStatus.c_str());
+            if (editor.assessment)
+            {
+                const auto& result = *editor.assessment;
+                if (!result.error.empty()) ImGui::TextWrapped("%s", result.error.c_str());
+                else
+                {
+                    MenuText::Text(text("素材 %zu 个 · %.1f MiB（磁盘） · 缺失 %zu", "Assets %zu · %.1f MiB on disk · %zu missing"),
+                        result.assetFiles, double(result.assetBytes) / (1024.0 * 1024.0), result.missingAssets);
+                    MenuText::Text(text("绘制声明 %zu · 计算声明 %zu · 跨包共用哈希 %zu", "Draw commands %zu · compute commands %zu · shared hashes %zu"),
+                        result.drawCommands, result.computeCommands, result.sharedHashes);
+                    MenuText::TextWrapped("%s", text("静态统计包含核心，帧耗时和显存需在游戏里测量。",
+                        "Static counts include the core. Frame time and VRAM require in-game measurement."));
+                }
+            }
+            if (!editor.catalogError.empty()) ImGui::TextWrapped("%s", editor.catalogError.c_str());
+        }
+        else
+        {
+            ImGui::Spacing();
+            MenuText::TextWrapped("%s", route == MiRoute::Pending
+                ? text("等待游戏源交换链。", "Waiting for the game swapchain.")
+                : text("当前游戏的 MI 没有此绘制 API 的执行器。", "MI has no executor for this game and graphics API."));
+        }
+
+        const auto browse = [&](MiModPickerMode mode) {
+            auto draft = editor.draft;
+            draft.component.clear();
+            draft.entries.clear();
+            if (editor.picker.Start(editor.draftRevision, hostApi, [mode, hostApi, draft = std::move(draft)]() mutable {
+                    return PickMiMod(mode, game, hostApi, std::move(draft));
+                }))
+                editor.pickerMode = mode;
+            else
+                editor.persistenceError = text("无法启动 MOD 文件选择器，请重试。", "Could not start the MOD picker. Try again.");
+        };
+        const auto switchScanRoot = [&](const std::string& newScanRoot) {
+            MiPreviewCache::Clear();
+            resetAssessment();
+            editor.catalogRoot = std::filesystem::u8path(newScanRoot);
+            if (current.ini.empty())
+            {
+                auto persisted = current;
+                persisted.scanRoot = newScanRoot;
+                config->SetMiSelection(persisted);
+                gimi::SaveSelection(editor.historyPath, persisted, editor.history, editor.persistenceError);
+                editor.baseline.scanRoot = newScanRoot;
+                editor.draft.scanRoot = newScanRoot;
+            }
+            refreshRocket();
+        };
+        ImGui::Spacing();
+        ImGui::BeginDisabled(editor.picker.Pending() || conflict);
+        if (MenuText::Button(text("选择扫描文件夹###mi.scan.folder", "Choose scan folder###mi.scan.folder")))
+            browse(MiModPickerMode::ScanRoot);
+        ImGui::EndDisabled();
+        if (!editor.catalogRoot.empty())
+            ImGui::TextWrapped("%s", gimi::PathUtf8(editor.catalogRoot).c_str());
+        if (!current.bundledHost.empty() && gimi::PathUtf8(editor.catalogRoot) != current.launchScanRoot &&
+            MenuText::Button(text("使用启动器扫描目录###mi.scan.reset", "Use launcher scan folder###mi.scan.reset")))
+            switchScanRoot(current.launchScanRoot);
         const auto resize = [](ImGuiInputTextCallbackData* data) -> int {
             if (data->EventFlag == ImGuiInputTextFlags_CallbackResize)
             {
@@ -3300,135 +4164,141 @@ void MenuCommon::RenderGimiSettings(RenderMenuContext& ctx)
                     ImGuiInputTextFlags_CallbackResize, resize, &value));
             editor.active |= ImGui::IsItemActive();
             MenuText::ItemHelp(help);
-            if (changed) { editor.dirty = true; editor.error = 0; }
+            if (changed) { ++editor.draftRevision; editor.dirty = true; editor.error = ComponentError::None; }
             return changed;
         };
-        input(text("MOD 文件或目录", "MOD file or directory"), "INI 绝对路径##gimi", editor.ini,
-              text("填写一个 INI 或一个明确 MOD 目录的完整路径；目录会有界读取全部子 INI。填写原宿主根后，遵守其排除规则，绝不扩到其他 MOD。",
-                   "Enter one INI or one explicit MOD directory. Directory import reads its descendant INIs within fixed budgets. With an original host root, its exclusions apply; other MODs are never scanned."));
-        input(text("原宿主根 INI（可选）", "Original host root INI (optional)"), "gimi.hostRoot", editor.hostRoot,
-              text("整包 GIMI 填写原 d3dx.ini 绝对路径。读取真实根变量与 core Include，并仅导入上方所选 MOD；不会自动启用。原加载器、调试快捷键和磁盘工具仍由 F6 既有入口管理，不执行原外部程序。未知运行设置会明确拒绝。",
-                   "For a GIMI package, enter its original d3dx.ini. Imports authentic root globals, core Includes and only the selected MOD; never enables it automatically. Original launcher/debug keys/disk tools are source metadata; F6 uses its existing controls. Unsupported runtime settings are refused at their source."));
-        if (input(text("组件入口（每行一个）", "Component entries (one per line)"), "组件节名##gimi", editor.component,
-                  text("1–64 个不同的规范节名。多入口格式：vb0@canonicalName、ib@canonicalName、ps-t0@canonicalName，每行一个，也可用 | 分隔。旧式单入口仍可只填节名并使用下方绑定。不可混用两种格式；整包兼容性仍未确认。",
-                       "1–64 distinct canonical section names. Use vb0@canonicalName, ib@canonicalName or ps-t0@canonicalName, one per line (| also works). Legacy names use the binding below. Do not mix plain and qualified entries. Full MOD compatibility remains unconfirmed."), true))
-            editor.componentEdited = true;
-        input(text("旧式入口绑定", "Legacy entry binding"), "精确绑定##gimi", editor.trigger,
-              text("仅用于未带 @ 的旧式入口：ib、vb0..7、ps-t0..127、vs 或 ps。带 @ 的入口各用自己的绑定。",
-                   "For plain legacy entries only: ib, vb0..7, ps-t0..127, vs or ps. Qualified entries each use their own binding."));
-        input(text("依赖 INI 路径", "Dependency INI paths"), "依赖 INI 路径##gimi", editor.libraries,
-              text("可留空；最多 16 个明确的绝对路径，以 | 分隔。原宿主已 Include 的 core 无需重复填写。",
-                   "Optional: up to 16 explicit absolute paths separated by |. The host's real core Include does not need to be repeated here."));
-        input(text("原目录基准（可选）", "Original directory base (optional)"), "gimi.namespaceRoot", editor.namespaceRoot,
-              text("通常留空。填写原宿主根时自动使用它的父目录；这里若填写必须相同。仅用于保留原规范节名，不扩大 MOD 的文件权限。",
-                   "Usually leave empty. Host import uses the root INI's parent; an explicit base must match it. Preserves original canonical section names without expanding MOD file authority."));
 
-        if (conflict)
-            MenuText::TextWrapped("%s", text("配置已变化；草稿已保留，请重新载入后编辑。",
-                                            "Configuration changed. Draft retained; reload before editing."));
-        ImGui::BeginDisabled(conflict);
-        const bool apply = MenuText::Button(text("应用所选入口###应用所选组件##gimi", "Apply selected entries###应用所选组件##gimi"));
-        ImGui::EndDisabled();
-        MenuText::ItemHelp(text("应用到现有设置；实际加载或拒绝结果见下方运行状态。保存设置仍使用原有按钮。",
-                               "Apply to the existing settings. Actual loading or refusal is shown below. Use the existing Save Settings button to persist."));
-        if (apply)
+        ImGui::Spacing();
+        const ImGuiTreeNodeFlags manualFlags = (editor.dirty || conflict || editor.error != ComponentError::None)
+            ? ImGuiTreeNodeFlags_DefaultOpen : 0;
+        if (auto advCh = ScopedCollapsingHeader(text("高级与手动导入###gimi.manual", "Advanced & manual import###gimi.manual"), manualFlags);
+            advCh.IsHeaderOpen())
         {
-            std::string serialized = editor.baseline.component;
-            if (editor.componentEdited)
+            ImGui::BeginDisabled(editor.picker.Pending() || conflict);
+            if (MenuText::Button(text("选 MOD 文件夹##gimi.browse.folder", "Choose MOD folder##gimi.browse.folder"))) browse(MiModPickerMode::Folder);
+            ImGui::SameLine();
+            if (MenuText::Button(text("选 INI##gimi.browse.ini", "Choose INI##gimi.browse.ini"))) browse(MiModPickerMode::Ini);
+            ImGui::SameLine();
+            if (MenuText::Button(text("追加文件夹##gimi.browse.append", "Add folder##gimi.browse.append"))) browse(MiModPickerMode::AppendFolder);
+            ImGui::EndDisabled();
+
+            if (!current.bundledHost.empty() && editor.dirty && !editor.draft.ini.empty())
             {
-                const auto draft = gimi::Trim(editor.component);
-                serialized.clear();
-                for (std::size_t i = 0; i < draft.size(); ++i)
+                ImGui::TextWrapped("%s", editor.draft.ini.c_str());
+                ImGui::BeginDisabled(conflict);
+                if (MenuText::Button(text("应用 MOD###gimi.bundled.apply", "Apply mod###gimi.bundled.apply")))
                 {
-                    const char c = draft[i];
-                    if (c == '\r' && i + 1 < draft.size() && draft[i + 1] == '\n') ++i;
-                    serialized += c == '\r' || c == '\n' ? '|' : c;
+                    auto applied = editor.draft;
+                    applied.enabled = true;
+                    submit(std::move(applied));
                 }
+                ImGui::EndDisabled();
             }
-            // Mirror only M9's declaration bounds here; runtime owns all actual admission.
-            const auto validTarget = [](std::string_view source) {
-                const auto target = gimi::LowerAscii(gimi::Trim(source));
-                if (target == "ib" || target == "vs" || target == "ps") return true;
-                const auto slot = [&](std::string_view prefix, unsigned limit) {
-                    if (!target.starts_with(prefix)) return false;
-                    const auto suffix = std::string_view(target).substr(prefix.size());
-                    if (suffix.empty() || suffix.size() > 3) return false;
-                    unsigned value = 0;
-                    for (char c : suffix) { if (c < '0' || c > '9') return false; value = value * 10 + c - '0'; }
-                    return value < limit;
-                };
-                return slot("vb", 8) || slot("ps-t", 128);
-            };
-            const bool qualified = serialized.find('@') != std::string::npos;
-            editor.error = serialized.empty() ? 1 : serialized.size() > (qualified ? 8192u : 255u) ? 2 : 0;
-            std::vector<std::string> names;
-            for (std::size_t begin = 0; !editor.error;)
+            if (current.bundledHost.empty() && MenuText::TreeNode(text("手动路径与组件覆盖###gimi.manual.paths", "Manual paths & component overrides###gimi.manual.paths")))
             {
-                const auto end = serialized.find('|', begin);
-                const auto token = std::string_view(serialized).substr(begin,
-                    end == std::string::npos ? std::string::npos : end - begin);
-                const auto at = token.find('@');
-                if (qualified && (at == std::string_view::npos || token.find('@', at + 1) != std::string_view::npos))
-                { editor.error = 3; break; }
-                const auto name = gimi::LowerAscii(gimi::Trim(qualified ? token.substr(at + 1) : token));
-                if (name.empty() || name.size() > 255 || names.size() >= gimi::runtime::MaxComponentSelections) { editor.error = 1; break; }
-                if (!validTarget(qualified ? token.substr(0, at) : std::string_view(editor.trigger)))
-                { editor.error = 4; break; }
-                if (std::find(names.begin(), names.end(), name) != names.end()) { editor.error = 5; break; }
-                names.push_back(name);
-                if (end == std::string::npos) break;
-                begin = end + 1;
+                input(text("MOD 文件或目录", "MOD files or folders"), "INI 绝对路径##gimi", editor.draft.ini,
+                      text("用 | 分隔多个绝对路径。多包共用一个扫描目录或宿主，指定组件留空。",
+                           "Separate absolute paths with |. Multiple packages share a scan folder or host. Leave Components blank."));
+                input(text("原宿主根 INI（可选）", "Original host root INI (optional)"), "gimi.hostRoot", editor.draft.hostRoot,
+                      text("整包 MI 填写原 d3dx.ini 绝对路径。读取真实根变量与 Core Include，并仅导入所选 MOD；不会自动启用。",
+                           "For MI packages, enter the original d3dx.ini. Imports the root globals, Core Includes and only the selected mods; never enables them automatically."));
+                if (input(text("指定组件（可选）", "Specific components (optional)"), "组件节名##gimi", editor.componentLines,
+                          text("留空按包加载。可填 1–64 个入口，每行一个，例如 ib@canonicalName。",
+                               "Leave blank for package mode, or enter 1–64 overrides such as ib@canonicalName, one per line."), true))
+                {
+                    const auto lines = gimi::Trim(editor.componentLines);
+                    editor.draft.component.clear();
+                    for (std::size_t i = 0; i < lines.size(); ++i)
+                    {
+                        const char ch = lines[i];
+                        if (ch == '\r' && i + 1 < lines.size() && lines[i + 1] == '\n') ++i;
+                        editor.draft.component += ch == '\r' || ch == '\n' ? '|' : ch;
+                    }
+                }
+                input(text("旧式入口绑定", "Legacy entry binding"), "精确绑定##gimi", editor.draft.trigger,
+                      text("旧式入口可选 ib、vb0..7、ps-t0..127、vs-t0..127、vs 或 ps。带 @ 的入口各用自己的绑定。",
+                           "Plain entries use ib, vb0..7, ps-t0..127, vs-t0..127, vs or ps. Qualified entries use their declared binding."));
+                input(text("依赖 INI 路径", "Dependency INI paths"), "依赖 INI 路径##gimi", editor.draft.libraries,
+                      text("可留空；最多 16 个明确的绝对路径，以 | 分隔。原宿主已 Include 的 core 无需重复填写。",
+                           "Optional: up to 16 explicit absolute paths separated by |. The host's real core Include does not need to be repeated here."));
+                input(text("原目录基准（可选）", "Original directory base (optional)"), "gimi.namespaceRoot", editor.draft.namespaceRoot,
+                      text("通常留空。填写原宿主根时自动使用它的父目录；这里若填写必须相同。仅用于保留原规范节名，不扩大 MOD 的文件权限。",
+                           "Usually leave empty. Host import uses the root INI's parent; an explicit base must match it. Preserves original canonical section names without expanding MOD file authority."));
+                input(text("Mods 根目录（可选）", "Mods root (optional)"), "gimi.modsRoot", editor.draft.modsRoot,
+                      text("允许原宿主递归入口下的所选 Mod 包。", "Admit the selected mod under the original host's recursive Mods directory."));
+
+                if (conflict)
+                    MenuText::TextWrapped("%s", text("配置已变化；草稿已保留，请重新载入后编辑。",
+                                                    "Configuration changed. Draft retained; reload before editing."));
+                ImGui::BeginDisabled(conflict);
+                const bool apply = MenuText::Button(text("应用 MOD###应用所选组件##gimi", "Apply mod###应用所选组件##gimi"));
+                ImGui::EndDisabled();
+                MenuText::ItemHelp(text("应用后为当前游戏保存选择。", "Applies and remembers the selection for this game."));
+                if (apply)
+                {
+                    auto applied = editor.draft;
+                    applied.enabled = enabled;
+                    editor.error = gimi::runtime::ParseComponents(applied).error;
+                    if (editor.error == ComponentError::None) submit(std::move(applied));
+                }
+                ImGui::TreePop();
             }
-            if (!editor.error)
-            {
-                config->GimiIni = editor.ini;
-                config->GimiComponent = serialized;
-                config->GimiTrigger = editor.trigger;
-                config->GimiLibraries = editor.libraries;
-                config->GimiHostRoot = editor.hostRoot;
-                config->GimiNamespaceRoot = editor.namespaceRoot;
-                auto applied = current;
-                applied.enabled = enabled; applied.ini = editor.ini; applied.component = serialized;
-                applied.trigger = editor.trigger; applied.libraries = editor.libraries;
-                applied.hostRoot = editor.hostRoot; applied.namespaceRoot = editor.namespaceRoot;
-                gimi::runtime::Configure(applied, true);
-                editor.baseline = std::move(applied);
-                editor.dirty = editor.componentEdited = false;
-            }
+
+            if (current.bundledHost.empty()) renderTexturePacks();
+            if (zenless) RenderZzmiInspector(route, enabled);
         }
-        if (editor.error)
+        if (editor.error != ComponentError::None)
         {
-            const char* errors[] = {"",
-                text("需要 1–64 个非空入口；每个规范节名最多 255 字节。", "Use 1–64 nonempty entries; each canonical name is limited to 255 bytes."),
-                text("入口串过长：带绑定的格式最多 8192 字节，旧式格式最多 255 字节。", "Entry list too long: qualified format allows 8192 bytes; legacy format allows 255 bytes."),
-                text("请统一使用节名或 target@canonicalName；每项只能有一个 @。", "Use all plain names or all target@canonicalName; exactly one @ per qualified entry."),
-                text("绑定范围：ib、vb0..7、ps-t0..127、vs 或 ps。", "Binding range: ib, vb0..7, ps-t0..127, vs or ps."),
-                text("规范组件节名不能重复。", "Canonical component names must be distinct.")};
-            MenuText::TextWrapped("%s", errors[editor.error]);
+            const auto english = gimi::runtime::ComponentErrorMessage(editor.error);
+            const char* chinese = nullptr;
+            switch (editor.error)
+            {
+            case ComponentError::InvalidName: chinese = "需要 1–64 个非空入口，每个节名最多 255 字节。"; break;
+            case ComponentError::TooLong: chinese = "带绑定的入口串最多 8192 字节，旧式入口串最多 255 字节。"; break;
+            case ComponentError::MixedSyntax: chinese = "请统一使用节名或 target@节名，每个带绑定的入口只能有一个 @。"; break;
+            case ComponentError::InvalidTarget: chinese = "可用绑定为 ib、vb0..7、ps-t0..127、vs-t0..127、vs 或 ps。"; break;
+            case ComponentError::DuplicateName: chinese = "规范组件节名不能重复。"; break;
+            case ComponentError::MixedInput: chinese = "请选择一种组件输入方式。"; break;
+            case ComponentError::None: break;
+            }
+            MenuText::TextWrapped("%s", text(chinese, english));
         }
-        if (editor.dirty || conflict || editor.error)
+        if (editor.dirty || conflict || editor.catalogChoice || editor.error != ComponentError::None)
         {
             if (MenuText::Button(text("重新载入已应用值###gimi.reload", "Reload applied values###gimi.reload"))) load();
             MenuText::ItemHelp(text("丢弃本面板未提交的编辑，重新读取当前设置；不写配置。",
                                    "Discard this panel's unsubmitted edits and read the current settings. Does not write configuration."));
         }
-        const auto mod = gimi::runtime::Observe();
-        MenuText::TextWrapped("%s", mod.message[0] ? mod.message : text("默认关闭，尚未选择入口", "Off by default; no entry selected"));
-        if (mod.hostRoot[0] && MenuText::ItemHelpHovered() && ImGui::BeginTooltip())
+        // Poll after this frame's edits and reloads. An active ImGui input still owns its edit buffer.
+        if (!editor.active)
         {
-            MenuText::TextWrapped("%s", mod.hostRoot);
-            MenuText::Text(text("宿主设置：映射 %u，原工具来源 %u，未激活 %u",
-                                "Host settings: mapped %u, original-tool metadata %u, inactive %u"),
-                mod.hostNativeSettings, mod.hostSourceSettings, mod.hostInactiveSettings);
-            MenuText::TextWrapped("%s", text("原加载器/调试快捷键/磁盘工具不执行；沿 F6 既有入口管理。此状态不代表实际 Check、骨骼或像素已验收。",
-                "Original launcher/debug keys/disk tools are not executed; use the existing F6 controls. This status does not qualify actual Checks, skeletons or pixels."));
-            ImGui::EndTooltip();
+            try
+            {
+                if (auto selected = editor.picker.Poll(editor.draftRevision, hostApi, conflict))
+                {
+                    if (editor.pickerMode == MiModPickerMode::ScanRoot)
+                        switchScanRoot(selected->scanRoot);
+                    else
+                    {
+                        if (!editor.baseline.scanRoot.empty())
+                        {
+                            selected->hostRoot.clear();
+                            selected->libraries.clear();
+                            selected->importRoot.clear();
+                            selected->modsRoot.clear();
+                            selected->namespaceRoot = selected->scanRoot;
+                        }
+                        setDraft(*selected);
+                        editor.dirty = true;
+                    }
+                    editor.persistenceError.clear();
+                }
+            }
+            catch (const std::exception& failure) { editor.persistenceError = failure.what(); }
         }
-        MenuText::Text(text("执行 %llu / 匹配 %llu；退休中 %u，隔离 %u",
-                            "Executed %llu / matched %llu; retiring %u, quarantined %u"),
-            static_cast<unsigned long long>(mod.executed), static_cast<unsigned long long>(mod.matched), mod.pending, mod.quarantined);
-        MenuText::ItemHelp(text("仅为真实运行计数，不代表整包加载、像素正确或游戏兼容验收。",
-                               "Actual runtime counts only; they do not establish full-package loading, correct pixels or game compatibility."));
+        if (editor.picker.Pending()) ImGui::TextDisabled("%s", text("等待文件选择…", "Waiting for file selection…"));
+        if (!editor.persistenceError.empty())
+            MenuText::TextWrapped("%s", editor.persistenceError.c_str());
     }
 }
 
@@ -3536,72 +4406,44 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
 
         const bool usesDlssd = currentFeature->GetUpscalerType() == Upscaler::DLSSD;
         const bool usesDx12CompatLayer = currentFeature->IsWithDx12();
+        const char* apiLabel = state.api == DX11 ? "D3D11" : (state.api == DX12 ? "D3D12" : "Vulkan");
 
-        switch (state.api)
+        if (state.api == DX11 || state.api == DX12)
         {
-        case DX11:
-            MenuText::Text(primaryGpu.name.c_str());
-
-            MenuText::Text("D3D11 %s| %s %d.%d.%d%s", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch,
-                        usesDx12CompatLayer ? " w/Dx12" : "");
-            ImGui::SameLine(0.0f, 6.0f);
-            MenuText::Text("| 输入：%s", ApiUpscalerInputName(state.currentInputApiName).c_str());
-
-            ImGui::SameLine(0.0f, 6.0f);
-            spoofingText = config->DxgiSpoofing.value_or_default() ? "On" : "关闭";
-            MenuText::Text("| 伪装：%s", spoofingText.c_str());
-
-            if (!usesDlssd)
-                AddDx11Backends(currentBackend);
-
-            break;
-
-        case DX12:
-            MenuText::Text(primaryGpu.name.c_str());
-
-            MenuText::Text("D3D12 %s| %s %d.%d.%d", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch);
-            ImGui::SameLine(0.0f, 6.0f);
-            MenuText::Text("| 输入：%s", ApiUpscalerInputName(state.currentInputApiName).c_str());
-
-            ImGui::SameLine(0.0f, 6.0f);
-            spoofingText = config->DxgiSpoofing.value_or_default() ? "On" : "关闭";
-            MenuText::Text("| 伪装：%s", spoofingText.c_str());
-
-            if (!usesDlssd)
-                AddDx12Backends(currentBackend);
-
-            break;
-
-        default:
-            MenuText::Text(primaryGpu.name.c_str());
-
-            MenuText::Text("Vulkan %s| %s %d.%d.%d%s", primaryGpu.usesDxvk ? "(DXVK) " : "",
-                        currentFeature->ShortName().c_str(), currentFeature->Version().major,
-                        currentFeature->Version().minor, currentFeature->Version().patch,
-                        usesDx12CompatLayer ? " w/Dx12" : "");
-            ImGui::SameLine(0.0f, 6.0f);
-            MenuText::Text("| 输入：%s", ApiUpscalerInputName(state.currentInputApiName).c_str());
-
+            spoofingText = config->DxgiSpoofing.value_or_default() ? MenuText::Translate("开启") : MenuText::Translate("关闭");
+        }
+        else
+        {
             auto vlkSpoof = config->VulkanSpoofing.value_or_default();
             auto vlkExtSpoof = config->VulkanExtensionSpoofing.value_or_default();
-
             if (vlkSpoof && vlkExtSpoof)
-                spoofingText = "开启＋扩展";
+                spoofingText = MenuText::Translate("开启＋扩展");
             else if (vlkSpoof)
-                spoofingText = "On";
+                spoofingText = MenuText::Translate("开启");
             else if (vlkExtSpoof)
-                spoofingText = "仅扩展";
+                spoofingText = MenuText::Translate("仅扩展");
             else
-                spoofingText = "关闭";
+                spoofingText = MenuText::Translate("关闭");
+        }
 
-            ImGui::SameLine(0.0f, 6.0f);
-            MenuText::Text("| 伪装：%s", spoofingText.c_str());
+        const auto inputName = ApiUpscalerInputName(state.currentInputApiName);
+        ImGui::TextDisabled("%s %s· %s %d.%d.%d%s · %s %s · %s %s",
+                            apiLabel, primaryGpu.usesDxvk ? "(DXVK) " : "",
+                            currentFeature->ShortName().c_str(), currentFeature->Version().major,
+                            currentFeature->Version().minor, currentFeature->Version().patch,
+                            (state.api != DX12 && usesDx12CompatLayer) ? " w/Dx12" : "",
+                            MenuText::Translate("输入").c_str(), inputName.c_str(),
+                            MenuText::Translate("伪装").c_str(), spoofingText.c_str());
+        if (ImGui::IsItemHovered() && !primaryGpu.name.empty())
+            ImGui::SetTooltip("%s", primaryGpu.name.c_str());
 
-            if (!usesDlssd)
+        if (!usesDlssd)
+        {
+            if (state.api == DX11)
+                AddDx11Backends(currentBackend);
+            else if (state.api == DX12)
+                AddDx12Backends(currentBackend);
+            else
                 AddVulkanBackends(currentBackend);
         }
 
@@ -4110,22 +4952,7 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                     config->RenderPresetOverride = srModel != 0;
                 }
                 ShowHelpMarker("选择 J/K/L/M 后点击下方“应用更改”，对所有 SR 质量档使用该预设。K/L/M 是否被当前 NGX 版本接受由 SDK 决定，SDK 可能回退到默认预设。");
-
-                if (MenuText::TreeNode("全部 SR 预设（高级）"))
-                {
-                    bool pOverride = config->RenderPresetOverride.value_or_default();
-                    if (MenuText::Checkbox("渲染预设覆盖", &pOverride))
-                        config->RenderPresetOverride = pOverride;
-                    ImGui::BeginDisabled(!config->RenderPresetOverride.value_or_default());
-                    ImGui::PushItemWidth(135.0f * menuResScale);
-                    AddDLSSRenderPreset("覆盖预设", &comboPreset);
-                    ImGui::PopItemWidth();
-                    ImGui::EndDisabled();
-                    ImGui::TreePop();
-                }
             }
-
-            ImGui::SameLine(0.0f, 6.0f);
 
             if (MenuText::Button("应用更改"))
             {
@@ -4140,6 +4967,19 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                 // Recreate the active SR or RR feature on its original route.
                 state.newBackend = presetBackend;
                 MARK_ALL_BACKENDS_CHANGED();
+            }
+
+            if (!usesDlssd && MenuText::TreeNode("全部 SR 预设（高级）"))
+            {
+                bool pOverride = config->RenderPresetOverride.value_or_default();
+                if (MenuText::Checkbox("渲染预设覆盖", &pOverride))
+                    config->RenderPresetOverride = pOverride;
+                ImGui::BeginDisabled(!config->RenderPresetOverride.value_or_default());
+                ImGui::PushItemWidth(135.0f * menuResScale);
+                AddDLSSRenderPreset("覆盖预设", &comboPreset);
+                ImGui::PopItemWidth();
+                ImGui::EndDisabled();
+                ImGui::TreePop();
             }
 
             ImGui::Spacing();
@@ -4465,53 +5305,44 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
     if (state.activeFgInput != FGInput::ForceXeLL)
     {
-        if (MenuText::BeginTable("fgSelection", 2, ImGuiTableFlags_SizingStretchSame))
+        auto selectedInput = effectiveInput(config->FGInput.value_or_default());
+        const auto priorSelection = selectedInput;
+        PopulateCombo("插帧输入", selectedInput, inputOptions);
+        if (selectedInput != priorSelection)
+            config->FGInput = selectedInput;
+        ShowTooltip("用于插帧的数据来源，即游戏原生支持的插帧接口。");
+        if (redirectedFsrInput && inputOptions.size() > currentInputIndex)
         {
-            ImGui::TableNextColumn();
+            MenuText::TextDisabled("本次有效插帧输入：%s", inputOptions[currentInputIndex].label.c_str());
+            ShowHelpMarker("旧 FSR 插帧输入仅保留在保存配置中；本次通过 DLSS 超分提供输入。");
+        }
 
-            auto selectedInput = effectiveInput(config->FGInput.value_or_default());
-            const auto priorSelection = selectedInput;
-            PopulateCombo("插帧输入", selectedInput, inputOptions);
-            if (selectedInput != priorSelection)
-                config->FGInput = selectedInput;
-            ShowTooltip("用于插帧的数据来源，即游戏原生支持的插帧接口。");
-            if (redirectedFsrInput && inputOptions.size() > currentInputIndex)
+        if (replaceFgOutputWithNvngx)
+        {
+            // Disable None?
+            if (!TryPopulateComboGroup("NGX 插帧后端", config->FGNvngxReplacement, nvngxOptions))
+                PopulateCombo("NGX 插帧后端", config->FGNvngxReplacement, nvngxOptions);
+            ShowTooltip("替代原生 DLSS-G 的后端。");
+        }
+        else
+        {
+            // FGOutput always offers exactly four visible choices; present them as a full-width single-select group
+            // and keep each option's hardware/API availability as a disabled state on its button.
+            const char* outputNames[4];
+            bool outputEnabled[4];
+            int outputChoice = 0;
+            const auto storedOutput = config->FGOutput.value_or(outputOptions[0].value);
+            for (int i = 0; i < 4; ++i)
             {
-                MenuText::TextDisabled("本次有效插帧输入：%s", inputOptions[currentInputIndex].label.c_str());
-                MenuText::TextWrapped("旧 FSR 插帧输入仅保留在保存配置中；本次通过 DLSS 超分提供输入。");
+                outputNames[i] = outputOptions[i].label.c_str();
+                outputEnabled[i] = !outputOptions[i].disabled;
+                if (outputOptions[i].value == storedOutput)
+                    outputChoice = i;
             }
 
-            ImGui::TableNextColumn();
-
-            if (replaceFgOutputWithNvngx)
-            {
-                // Disable None?
-                if (!TryPopulateComboGroup("NGX 插帧后端", config->FGNvngxReplacement, nvngxOptions))
-                    PopulateCombo("NGX 插帧后端", config->FGNvngxReplacement, nvngxOptions);
-                ShowTooltip("替代原生 DLSS-G 的后端。");
-            }
-            else
-            {
-                // FGOutput always offers exactly four visible choices; present them as a single-select group
-                // and keep each option's hardware/API availability as a disabled state on its button.
-                const char* outputNames[4];
-                bool outputEnabled[4];
-                int outputChoice = 0;
-                const auto storedOutput = config->FGOutput.value_or(outputOptions[0].value);
-                for (int i = 0; i < 4; ++i)
-                {
-                    outputNames[i] = outputOptions[i].label.c_str();
-                    outputEnabled[i] = !outputOptions[i].disabled;
-                    if (outputOptions[i].value == storedOutput)
-                        outputChoice = i;
-                }
-
-                if (MenuText::Segmented("插帧输出", &outputChoice, outputNames, 4, outputEnabled))
-                    config->FGOutput = outputOptions[outputChoice].value;
-                ShowTooltip("实际使用的插帧方案；不可用的后端会以自己的禁用状态显示。");
-            }
-
-            ImGui::EndTable();
+            if (MenuText::Segmented("插帧输出", &outputChoice, outputNames, 4, outputEnabled))
+                config->FGOutput = outputOptions[outputChoice].value;
+            ShowTooltip("实际使用的插帧方案；不可用的后端会以自己的禁用状态显示。");
         }
 
         // Should be on a new line
@@ -4559,8 +5390,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
             static const char* modelPresets[] = { "驱动默认", "A", "B", "C" };
             if (MenuText::Segmented("DLSS FG 模型", &modelPreset, modelPresets, IM_ARRAYSIZE(modelPresets)))
                 config->FGDLSSGModelPreset = static_cast<uint32_t>(modelPreset);
-            MenuText::TextDisabled("保存设置并重启游戏后生效。");
-            ShowHelpMarker("仅覆盖本游戏进程读取到的 NVIDIA DLSS-FG 驱动设置，不写入驱动配置文件。选择后需重启游戏，由 NGX 初始化时读取。");
+            ShowHelpMarker("仅覆盖本游戏进程读取到的 NVIDIA DLSS-FG 驱动设置，不写入驱动配置文件。选择后需保存设置并重启游戏，由 NGX 初始化时读取。");
         }
 
         ImGui::BeginDisabled(state.dlssgGameDMFGSupported && config->FGDLSSGOverrideForceDMFG.value_or_default());
@@ -4607,8 +5437,6 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
         if (state.dlssgGameDMFGSupported && !dlssgInputOrOutput)
         {
-            ImGui::SameLine(0.0f, 16.0f);
-
             if (bool dynamicMFG = config->FGDLSSGOverrideForceDMFG.value_or_default();
                 MenuText::Checkbox("强制动态多倍插帧", &dynamicMFG))
             {
@@ -4666,57 +5494,41 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
                         bool disableUI = config->FGDisableUI.value_or_default();
                         ImGui::BeginDisabled(!isUsingUIAny && !disableUI);
-
-                        if (MenuText::CheckboxInline("禁用界面纹理", &disableUI))
+                        if (MenuText::Checkbox("禁用界面纹理", &disableUI))
                         {
                             config->FGDisableUI = disableUI;
                             fgOutput->UpdateTarget();
                         }
-
                         ShowHelpMarker("忽略游戏提供的界面纹理。");
-
                         ImGui::EndDisabled();
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         bool disableHudless = config->FGDisableHudless.value_or_default();
                         ImGui::BeginDisabled(!isUsingHudlessAny && !disableHudless);
-
                         if (MenuText::Checkbox("禁用去 HUD 输入", &disableHudless))
                         {
                             config->FGDisableHudless = disableHudless;
                         }
-
                         ShowHelpMarker("忽略游戏提供的去 HUD 输入。");
-
                         ImGui::EndDisabled();
 
                         bool depthValidNow = config->FGDepthValidNow.value_or_default();
-                        if (MenuText::CheckboxInline("深度使用 ValidNow", &depthValidNow))
+                        if (MenuText::Checkbox("深度使用 ValidNow", &depthValidNow))
                             config->FGDepthValidNow = depthValidNow;
-
                         ShowHelpMarker("会增加显存占用，Uniscaler 需要此设置，其他游戏也可能需要。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         bool velocityValidNow = config->FGVelocityValidNow.value_or_default();
                         if (MenuText::Checkbox("运动矢量使用 ValidNow", &velocityValidNow))
                             config->FGVelocityValidNow = velocityValidNow;
-
                         ShowHelpMarker("会增加显存占用，Uniscaler 需要此设置，其他游戏也可能需要。");
 
                         bool hudlessValidNow = config->FGHudlessValidNow.value_or_default();
-                        if (MenuText::CheckboxInline("去 HUD 输入使用 ValidNow", &hudlessValidNow))
+                        if (MenuText::Checkbox("去 HUD 输入使用 ValidNow", &hudlessValidNow))
                             config->FGHudlessValidNow = hudlessValidNow;
-
                         ShowHelpMarker("会增加显存占用，部分游戏可能需要。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         bool firstHudless = config->FGOnlyAcceptFirstHudless.value_or_default();
                         if (MenuText::Checkbox("接受首个去 HUD 输入", &firstHudless))
                             config->FGOnlyAcceptFirstHudless = firstHudless;
-
                         ShowHelpMarker("源端标记多个去 HUD 资源时，仅使用第一个。");
 
                         if (bool skipReset = config->FGSkipReset.value_or_default();
@@ -4724,24 +5536,18 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                         {
                             config->FGSkipReset = skipReset;
                         }
-
                         ShowHelpMarker("忽略插帧输入的重置信号。");
 
                         ImGui::EndDisabled();
 
                         ImGui::PushItemWidth(80.0f * menuResScale);
-
                         auto frameAhead = config->FGAllowedFrameAhead.value_or_default();
                         if (MenuText::InputInt("允许提前帧数", &frameAhead, 1, 1) && frameAhead > 0 && frameAhead < 4)
                         {
                             config->FGAllowedFrameAhead = frameAhead;
                         }
-
                         ShowHelpMarker("插帧允许领先游戏的帧数。可能减少插帧反复开关，也可能产生问题。");
-
                         ImGui::PopItemWidth();
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         const char* ftSources[] = { "输入来源", "OptiScaler", "零值" };
                         const char* ftSourceInfos[] = { "使用 DLSS-G 或 FSR 插帧提供的帧耗时。",
@@ -4799,15 +5605,13 @@ void MenuCommon::RenderFrameGenerationAdvancedSettings(RenderMenuContext& ctx)
         ImGui::BeginDisabled(!isUsingUIAny);
 
         if (bool drawUIOverFG = config->FGDrawUIOverFG.value_or_default();
-            MenuText::CheckboxInline("叠加界面纹理", &drawUIOverFG))
+            MenuText::Checkbox("叠加界面纹理", &drawUIOverFG))
         {
             config->FGDrawUIOverFG = drawUIOverFG;
         }
         ShowHelpMarker("将界面资源绘制到最终画面上；界面缺失时可启用。");
 
         ImGui::EndDisabled();
-
-        ImGui::SameLine(0.0f, 16.0f);
 
         ImGui::BeginDisabled(!isUsingUIAny || !config->FGDrawUIOverFG.value_or_default());
 
@@ -4838,10 +5642,14 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         ((state.activeFgInput == FGInput::Upscaler && state.activeFgOutput == FGOutput::DLSSG) ||
          (config->FGInput.value_or_default() == FGInput::Upscaler && config->FGOutput.value_or_default() == FGOutput::DLSSG)))
     {
+        const bool taaReplacement = config->TaaMode.value_or_default() == taa::Mode::Replace;
         bool resident = config->StarRailForceFGResident.ObservedValue();
+        ImGui::BeginDisabled(taaReplacement);
         if (MenuText::Checkbox("强制 FG 常驻（崩铁）", &resident))
             config->StarRailForceFGResident = resident;
+        ImGui::EndDisabled();
         ShowHelpMarker("资源短暂缺失时保留插帧会话。缺少当前帧深度或运动时显示原始帧，输入恢复后继续插帧；不重复旧画面。");
+        if (taaReplacement) MenuText::TextDisabled("TAA 模式下不支持强制常驻。");
     }
 
     // Keep the Genshin multiplier directly below its enable request. Readiness
@@ -4896,30 +5704,14 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         ImGui::PopItemWidth();
         ImGui::EndDisabled();
         ShowHelpMarker("设置 DLSS-G 保存请求；不代表实际插帧。生成帧数＝总倍率－1。");
-        if (state.api == Vulkan)
-            MenuText::TextDisabled("Vulkan 暂不支持此帧生成路径。");
-        else if (!hasMultiplierRange)
-            MenuText::TextDisabled("尚未确认可调倍率范围；保留已保存请求。");
-        else if (dynamicMFG)
-            MenuText::TextDisabled("动态多倍插帧已启用，手动倍率不可修改。");
-        else
-            MenuText::TextDisabled("仅修改保存请求；实际插帧仍需输出链路就绪。");
-        MenuText::TextWrapped(requested
-            ? "帧生成请求：已启用。实际插帧与生成帧数尚未确认。"
-            : "帧生成请求：已关闭。");
-        MenuText::Text("当前 DLSS-G 状态：");
-        ImGui::SameLine();
-        MenuText::Text("%s", FgRuntimeText(ctx.fgStatus));
-    }
-    if (genshinDlssgRequested && !dlssgRuntimeControlsReady)
-    {
-        MenuText::SeparatorText("帧生成（DLSS-G）");
-        MenuText::TextWrapped("当前原神 FG 输出尚未就绪，正在保留原生画面。");
-        const auto savedFrames = config->FGDLSSGInterpolationCount.value_or_default();
-        const std::string savedMultiplier = savedFrames > 0
-            ? std::to_string(static_cast<int64_t>(savedFrames) + 1) + "X"
-            : MenuText::Translate("默认");
-        MenuText::TextWrapped("已保存请求：%s；不代表实际插帧。", savedMultiplier.c_str());
+        const char* genshinStatusHint = state.api == Vulkan
+            ? "Vulkan 暂不支持此帧生成路径。"
+            : !hasMultiplierRange ? "尚未确认可调倍率范围；保留已保存请求。"
+            : dynamicMFG ? "动态多倍插帧已启用，手动倍率不可修改。"
+            : !dlssgRuntimeControlsReady ? "当前原神 FG 输出尚未就绪，正在保留原生画面。"
+            : "仅修改保存请求；实际插帧仍需输出链路就绪。";
+        MenuText::TextDisabled("当前 DLSS-G 状态：%s", FgRuntimeText(ctx.fgStatus));
+        ShowHelpMarker(genshinStatusHint);
     }
 
     // FSR FG controls
@@ -4973,8 +5765,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
                 ShowHelpMarker("FFX SDK 报告的插帧后端列表");
 
-                ImGui::SameLine(0.0f, 6.0f);
-
                 if (MenuText::Button("切换插帧") && _ffxFGIndex != config->FfxFGIndex.value_or_default())
                 {
                     config->FfxFGIndex = _ffxFGIndex;
@@ -5008,8 +5798,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             }
             ShowHelpMarker("异步可能改善插帧性能，但可能崩溃，特别是同时启用 HUD 修正时。");
 
-            ImGui::SameLine(0.0f, 16.0f);
-
             bool fgDV = config->FGDebugView.value_or_default();
             if (MenuText::Checkbox("调试视图##2", &fgDV))
             {
@@ -5022,8 +5810,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 }
             }
             ShowHelpMarker("FSR 3.1 插帧调试视图：上方为游戏运动矢量、深度、光流运动矢量；中间为生成帧；下方为遮挡解除遮罩、无界面插值源和去 HUD 资源。");
-
-            ImGui::SameLine(0.0f, 16.0f);
 
             if (state.currentFG && state.currentFG->Version().major > 3)
             {
@@ -5281,7 +6067,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             ShowHelpMarker("设置 XeFG 保存请求；不代表实际插帧。生成帧数＝总倍率－1。");
         }
 
-        ImGui::SameLine(0.0f, 16.0f);
         ImGui::BeginDisabled(!fgOutput->IsUsingHudlessAny() || XeFGProxy::SetUiCompositionState() == nullptr);
         bool fgCompositeUI = config->FGXeFGUIComposition.value_or_default();
         if (MenuText::Checkbox("界面合成", &fgCompositeUI))
@@ -5305,7 +6090,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
         ImGui::EndDisabled();
 
-        ImGui::SameLine(0.0f, 16.0f);
         bool fgBorderless = config->FGXeFGForceBorderless.value_or_default();
         if (MenuText::Checkbox("强制无边框", &fgBorderless))
             config->FGXeFGForceBorderless = fgBorderless;
@@ -5433,8 +6217,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
             if (fgOutput->GetDMFGSupport())
             {
-                ImGui::SameLine(0.0f, 16.0f);
-
                 if (bool dynamicMFG = config->FGDLSSGForceDMFG.value_or_default();
                     MenuText::Checkbox("强制动态多倍插帧", &dynamicMFG))
                 {
@@ -5464,14 +6246,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             }
         }
 
-        bool useGamesMarkers = config->FGDLSSGUseGamesReflexMarkers.value_or_default();
-        ImGui::BeginDisabled(!ReflexHooks::gameIsSendingMarkers());
-        if (MenuText::Checkbox("使用游戏 Reflex 标记", &useGamesMarkers))
-        {
-            config->FGDLSSGUseGamesReflexMarkers = useGamesMarkers;
-            LOG_DEBUG("Changed set FGDLSSGUseGamesReflexMarkers: {}", useGamesMarkers);
-        }
-        ImGui::EndDisabled();
     }
 
     // OptiFG
@@ -5501,7 +6275,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
                 ImGui::BeginDisabled(!config->FGHUDFix.value_or_default());
 
-                ImGui::SameLine(0.0f, 16.0f);
                 ImGui::PushItemWidth(95.0f * menuResScale);
                 int hudFixLimit = config->FGHUDLimit.value_or_default();
                 if (MenuText::InputInt("上限", &hudFixLimit))
@@ -5515,23 +6288,11 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     LOG_DEBUG("Enabled set FGHUDLimit: {}", hudFixLimit);
                 }
                 ShowHelpMarker("延后去 HUD 资源捕获，过高可能崩溃。");
+                ImGui::PopItemWidth();
 
                 ImGui::SameLine(0.0f, 16.0f);
                 if (MenuText::Button("分辨率##2"))
                     _showHudlessWindow = !_showHudlessWindow;
-
-                ImGui::EndDisabled();
-
-                auto hudExtended = config->FGHUDFixExtended.value_or_default();
-                if (MenuText::CheckboxInline("扩展检查", &hudExtended))
-                {
-                    LOG_DEBUG("Enabled set FGHUDFixExtended: {}", hudExtended);
-                    config->FGHUDFixExtended = hudExtended;
-                }
-                ShowHelpMarker("扩展去 HUD 资源格式检查，可能崩溃或降低性能。");
-                ImGui::SameLine(0.0f, 16.0f);
-
-                ImGui::BeginDisabled(!config->FGHUDFix.value_or_default());
 
                 auto immediate = config->FGImmediateCapture.value_or_default();
                 if (MenuText::Checkbox("立即捕获", &immediate))
@@ -5541,53 +6302,64 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 }
                 ShowHelpMarker("在着色器执行前捕获，提高找到去 HUD 资源的机会，也可能捕获无关资源。");
 
-                ImGui::PopItemWidth();
-
                 ImGui::EndDisabled();
-            }
 
-            bool depthScale = config->FGEnableDepthScale.value_or_default();
-            if (MenuText::Checkbox("缩放深度以修正 DLSS 光线重建", &depthScale))
-                config->FGEnableDepthScale = depthScale;
-            ShowHelpMarker("修正 DLSS 光线重建的错误深度输入。");
-
-            bool resourceFlip = config->FGResourceFlip.value_or_default();
-            if (MenuText::CheckboxInline("旧版统一翻转", &resourceFlip))
-            {
-                config->FGResourceFlip = resourceFlip;
-                state.fgChanged = true;
-            }
-            ShowHelpMarker("为下方选择沿用的项目同时翻转深度贴图、运动贴图并取反运动 Y。独立设置不受影响。");
-
-            ImGui::SameLine(0.0f, 16.0f);
-
-            bool resourceFlipOffset = config->FGResourceFlipOffset.value_or_default();
-            if (MenuText::Checkbox("翻转时使用偏移", &resourceFlipOffset))
-            {
-                config->FGResourceFlipOffset = resourceFlipOffset;
-                state.fgChanged = true;
-            }
-            ShowHelpMarker("上下翻转时从纹理底部读取有效区域；只取反运动分量时不使用偏移。");
-
-            const auto orientationOverride = [&](const char* label, auto& setting) {
-                int selected = setting.has_value() ? (setting.value() ? 2 : 1) : 0;
-                const char* choices[] = {"沿用旧设置", "关闭", "开启"};
-                if (MenuText::Combo(label, &selected, choices, IM_ARRAYSIZE(choices)))
+                auto hudExtended = config->FGHUDFixExtended.value_or_default();
+                if (MenuText::Checkbox("扩展检查", &hudExtended))
                 {
-                    if (selected == 0) setting = std::nullopt;
-                    else setting = selected == 2;
+                    LOG_DEBUG("Enabled set FGHUDFixExtended: {}", hudExtended);
+                    config->FGHUDFixExtended = hudExtended;
+                }
+                ShowHelpMarker("扩展去 HUD 资源格式检查，可能崩溃或降低性能。");
+            }
+
+            ImGui::Spacing();
+            if (auto orientCh = ScopedCollapsingHeader("方向与深度修正（高级）###optifg-orient"); orientCh.IsHeaderOpen())
+            {
+                ScopedIndent indent {};
+                ImGui::Spacing();
+
+                bool depthScale = config->FGEnableDepthScale.value_or_default();
+                if (MenuText::Checkbox("缩放深度以修正 DLSS 光线重建", &depthScale))
+                    config->FGEnableDepthScale = depthScale;
+                ShowHelpMarker("修正 DLSS 光线重建的错误深度输入。");
+
+                bool resourceFlip = config->FGResourceFlip.value_or_default();
+                if (MenuText::Checkbox("旧版统一翻转", &resourceFlip))
+                {
+                    config->FGResourceFlip = resourceFlip;
                     state.fgChanged = true;
                 }
-            };
-            orientationOverride("FG 深度贴图上下翻转", config->FGDepthTextureFlipY);
-            orientationOverride("FG 运动贴图上下翻转", config->FGMotionTextureFlipY);
-            orientationOverride("FG 运动 Y 分量取反", config->FGMotionYInverted);
-            ShowHelpMarker("贴图上下翻转改变采样行，Y 分量取反改变运动方向；三项仅作用于 FG，独立于 NR。修改后重建 FG 输入。");
-            const auto fgOrientation = framegen::ResolveGuideOrientation(*config, state.currentFG && state.currentFG->PreparedRasterGuides());
-            MenuText::Text("FG 当前方向：深度翻转 %s / 运动翻转 %s / Y 取反 %s",
-                fgOrientation.depthFlipY ? "开启" : "关闭",
-                fgOrientation.motionFlipY ? "开启" : "关闭",
-                fgOrientation.motionYInverted ? "开启" : "关闭");
+                ShowHelpMarker("为下方选择沿用的项目同时翻转深度贴图、运动贴图并取反运动 Y。独立设置不受影响。");
+
+                bool resourceFlipOffset = config->FGResourceFlipOffset.value_or_default();
+                if (MenuText::Checkbox("翻转时使用偏移", &resourceFlipOffset))
+                {
+                    config->FGResourceFlipOffset = resourceFlipOffset;
+                    state.fgChanged = true;
+                }
+                ShowHelpMarker("上下翻转时从纹理底部读取有效区域；只取反运动分量时不使用偏移。");
+
+                const auto orientationOverride = [&](const char* label, auto& setting) {
+                    int selected = setting.has_value() ? (setting.value() ? 2 : 1) : 0;
+                    const char* choices[] = {"沿用旧设置", "关闭", "开启"};
+                    if (MenuText::Segmented(label, &selected, choices, IM_ARRAYSIZE(choices)))
+                    {
+                        if (selected == 0) setting = std::nullopt;
+                        else setting = selected == 2;
+                        state.fgChanged = true;
+                    }
+                };
+                orientationOverride("FG 深度贴图上下翻转", config->FGDepthTextureFlipY);
+                orientationOverride("FG 运动贴图上下翻转", config->FGMotionTextureFlipY);
+                orientationOverride("FG 运动 Y 分量取反", config->FGMotionYInverted);
+                ShowHelpMarker("贴图上下翻转改变采样行，Y 分量取反改变运动方向；三项仅作用于 FG，独立于 NR。修改后重建 FG 输入。");
+                const auto fgOrientation = framegen::ResolveGuideOrientation(*config, state.currentFG && state.currentFG->PreparedRasterGuides());
+                MenuText::TextDisabled("FG 当前方向：深度翻转 %s / 运动翻转 %s / Y 取反 %s",
+                    fgOrientation.depthFlipY ? "开启" : "关闭",
+                    fgOrientation.motionFlipY ? "开启" : "关闭",
+                    fgOrientation.motionYInverted ? "开启" : "关闭");
+            }
 
             ImGui::Spacing();
 
@@ -5601,14 +6373,12 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     ImGui::Spacing();
 
                     auto rb = config->FGResourceBlocking.value_or_default();
-                    if (MenuText::CheckboxInline("资源屏蔽", &rb))
+                    if (MenuText::Checkbox("资源屏蔽", &rb))
                     {
                         config->FGResourceBlocking = rb;
                         LOG_DEBUG("Enabled set FGResourceBlocking: {}", rb);
                     }
                     ShowHelpMarker("屏蔽少用资源作为去 HUD 输入，减少闪烁等问题。切换 HUD 修正会重置屏蔽列表。");
-
-                    ImGui::SameLine(0.0f, 16.0f);
 
                     auto rrc = config->FGRelaxedResolutionCheck.value_or_default();
                     if (MenuText::Checkbox("放宽资源检查", &rrc))
@@ -5656,7 +6426,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     ImGui::EndDisabled();
 
                     ImGui::Spacing();
-                    ImGui::Spacing();
                     if (MenuText::TreeNode("跟踪设置"))
                     {
                         auto ath = config->FGAlwaysTrackHeaps.value_or_default();
@@ -5668,11 +6437,9 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                         ShowHelpMarker("始终跟踪资源，可能降低性能，也可能修正 HUD 修正相关崩溃。");
 
                         auto disableRTV = config->FGHudfixDisableRTV.value_or_default();
-                        if (MenuText::CheckboxInline("禁用 RTV 跟踪", &disableRTV))
+                        if (MenuText::Checkbox("禁用 RTV 跟踪", &disableRTV))
                             config->FGHudfixDisableRTV = disableRTV;
                         ShowHelpMarker("不跟踪 CreateRenderTargetView，可能过滤错误去 HUD 资源。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         auto disableSRV = config->FGHudfixDisableSRV.value_or_default();
                         if (MenuText::Checkbox("禁用 SRV 跟踪", &disableSRV))
@@ -5680,11 +6447,9 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                         ShowHelpMarker("不跟踪 CreateShaderResourceView，可能过滤错误去 HUD 资源。");
 
                         auto disableUAV = config->FGHudfixDisableUAV.value_or_default();
-                        if (MenuText::CheckboxInline("禁用 UAV 跟踪", &disableUAV))
+                        if (MenuText::Checkbox("禁用 UAV 跟踪", &disableUAV))
                             config->FGHudfixDisableUAV = disableUAV;
                         ShowHelpMarker("不跟踪 CreateUnorderedAccessView，可能过滤错误去 HUD 资源。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         auto disableOM = config->FGHudfixDisableOM.value_or_default();
                         if (MenuText::Checkbox("禁用 OM 跟踪", &disableOM))
@@ -5692,25 +6457,19 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                         ShowHelpMarker("不跟踪 OMSetRenderTargets，可能过滤错误去 HUD 资源。");
 
                         auto disableSCR = config->FGHudfixDisableSCR.value_or_default();
-                        if (MenuText::CheckboxInline("禁用 SCR 跟踪", &disableSCR))
+                        if (MenuText::Checkbox("禁用 SCR 跟踪", &disableSCR))
                             config->FGHudfixDisableSCR = disableSCR;
                         ShowHelpMarker("不跟踪 SetComputeRootDescriptorTable，可能过滤错误去 HUD 资源。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         auto disableSGR = config->FGHudfixDisableSGR.value_or_default();
                         if (MenuText::Checkbox("禁用 SGR 跟踪", &disableSGR))
                             config->FGHudfixDisableSGR = disableSGR;
                         ShowHelpMarker("不跟踪 SetGraphicsRootDescriptorTable，可能过滤错误去 HUD 资源。");
 
-                        ImGui::Spacing();
-
                         auto disableDI = config->FGHudfixDisableDI.value_or_default();
                         if (MenuText::Checkbox("禁用 DI 跟踪", &disableDI))
                             config->FGHudfixDisableDI = disableDI;
                         ShowHelpMarker("不跟踪 DrawInstanced，可能过滤错误去 HUD 资源。");
-
-                        ImGui::SameLine(0.0f, 16.0f);
 
                         auto disableDII = config->FGHudfixDisableDII.value_or_default();
                         if (MenuText::Checkbox("禁用 DII 跟踪", &disableDII))
@@ -6206,6 +6965,17 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
     auto config = ctx.config;
     auto& menuResScale = ctx.menuResScale;
 
+    DlssNr::RenderLowLatencySection(config);
+
+    bool useGamesMarkers = config->FGDLSSGUseGamesReflexMarkers.value_or_default();
+    ImGui::BeginDisabled(state.activeFgOutput != FGOutput::DLSSG || !ReflexHooks::gameIsSendingMarkers());
+    if (MenuText::Checkbox("使用游戏 Reflex 标记", &useGamesMarkers))
+    {
+        config->FGDLSSGUseGamesReflexMarkers = useGamesMarkers;
+        LOG_DEBUG("Changed set FGDLSSGUseGamesReflexMarkers: {}", useGamesMarkers);
+    }
+    ImGui::EndDisabled();
+
     // Framerate ---------------------
     // While Optical F5Low's low latency runs, it or OptiScaler's limiter keeps the cap (native/NativeLowLatency.h
     // OwnsFrameCap); the section stays up either way, so it does not come and go as frame generation pauses
@@ -6268,24 +7038,22 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
         if (fakenvapiInactive)
             currentMethod.append("（未运行）");
 
-        MenuText::Text("当前方案：%s", currentMethod.c_str());
+        MenuText::TextDisabled("当前方案：%s", currentMethod.c_str());
 
         // Run for XeFG alone, the low latency's switch is on a page an XeFG player may never open
         if (f5lowRunning && !state.reflexLimitsFps && native::lowlatency::GetStatus().forXefgOnly)
         {
-            MenuText::TextDisabled("游戏没有 Reflex，OptiScaler 自行向 XeFG 的 XeLL 提供标记。");
-            ShowHelpMarker("XeFG 始终使用 XeLL；需要帧休眠与标记才能降低延迟。开关位于神经渲染 > Optical F5Low > 低延迟。");
+            ShowHelpMarker("游戏没有 Reflex，OptiScaler 自行向 XeFG 的 XeLL 提供标记。XeFG 始终使用 XeLL；开关位于 SR > 光学 F5Low。");
         }
-
-        if (fakenvapiMode == LowLatencyMode::AntiLag2)
+        else if (fakenvapiMode == LowLatencyMode::AntiLag2)
+        {
             ShowHelpMarker("FSR Anti-Lag 2.0 是 Anti-Lag 2 的新名称。");
+        }
 
         if (state.reflexShowWarning)
         {
             MenuText::TextColored(toneMapColor(ImVec4(1.f, 0.f, 0.f, 1.f)),
                                "Reflex 限帧与 FSR 插帧配合会增加开销。");
-
-            ImGui::Spacing();
         }
 
         // set initial value
@@ -6299,7 +7067,7 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             config->FramerateLimit = _limitFps;
         }
 
-        ImGui::SameLine(0.0f, 16.0f);
+        ImGui::SameLine(0.0f, 8.0f);
 
         if (MenuText::Button("重置上限"))
         {
@@ -6326,9 +7094,9 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
             if (fpsLimitTech == LowLatencyMode::AntiLag2 || fpsLimitTech == LowLatencyMode::AntiLagVk)
                 frameCap = std::round(frameCap);
 
-            MenuText::Text("计算上限：%.1f", frameCap);
+            MenuText::TextDisabled("计算上限：%.1f", frameCap);
 
-            ImGui::SameLine(0.0f, 16.0f);
+            ImGui::SameLine(0.0f, 12.0f);
 
             if (MenuText::Button("设为帧率上限"))
             {
@@ -6361,9 +7129,6 @@ void MenuCommon::RenderFakenvapiSettings(RenderMenuContext& ctx)
         }
         ShowHelpMarker("默认优先使用可用的 FSR Anti-Lag 2.0／XeLL，此选项可强制改用 LatencyFlex。");
         ImGui::EndDisabled();
-
-        // Keep Force XeLL on the same line if LatencyFlex is visible
-        ImGui::SameLine(0.0f, 16.0f);
     }
 
     // Force XeLL is always visible
@@ -6632,7 +7397,6 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                            (currentBackend == Upscaler::DLSS && currentFeature->Version() >= requiredDlssVersion));
 
             ImGui::Spacing();
-            ImGui::Spacing();
 
             if (bool rcas = config->RcasEnabled.value_or(rcasEnabled); MenuText::Checkbox("启用 RCAS／深度感知锐化", &rcas))
                 config->RcasEnabled = rcas;
@@ -6641,35 +7405,18 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             ImGui::BeginDisabled(!config->RcasEnabled.value_or(rcasEnabled));
 
-            auto sharpnessShader = (int32_t) Config::Instance()->SharpnessShader.value_or_default();
-
-            if (MenuText::RadioButton("RCAS", &sharpnessShader, (int32_t) SharpenShader::RCAS))
+            auto sharpnessShader = std::clamp<int32_t>((int32_t) Config::Instance()->SharpnessShader.value_or_default(), 0, 2);
+            static const char* sharpenShaderNames[] = { "RCAS", "深度感知（RCAS）", "深度感知（DAS）" };
+            static const char* sharpenShaderTips[] = {
+                "使用 AMD RCAS，增加对比度参数和运动自适应锐化支持。",
+                "更智能的深度感知 RCAS 锐化，伪影较少但开销更高。物体越远，锐化越强。",
+                "深度感知的方向自适应亮度锐化，伪影较少但开销更高。物体越远，锐化越强。"
+            };
+            if (MenuText::Segmented("锐化算法", &sharpnessShader, sharpenShaderNames, IM_ARRAYSIZE(sharpenShaderNames),
+                                    nullptr, nullptr, sharpenShaderTips))
             {
-                Config::Instance()->SharpnessShader = SharpenShader::RCAS;
+                Config::Instance()->SharpnessShader = static_cast<SharpenShader>(sharpnessShader);
             }
-
-            ShowHelpMarker("使用 AMD RCAS，增加对比度参数和运动自适应锐化支持。");
-
-            ImGui::SameLine(0.0f, 6.0f);
-
-            if (MenuText::RadioButton("深度感知（RCAS）", &sharpnessShader, (int32_t) SharpenShader::DepthAware))
-            {
-                Config::Instance()->SharpnessShader = SharpenShader::DepthAware;
-            }
-
-            ShowHelpMarker("更智能的深度感知 RCAS 锐化，伪影较少但开销更高。物体越远，锐化越强。");
-
-            ImGui::SameLine(0.0f, 6.0f);
-
-            if (MenuText::RadioButton("深度感知（DAS）", &sharpnessShader,
-                                   (int32_t) SharpenShader::LocalContrastDepthAware))
-            {
-                Config::Instance()->SharpnessShader = SharpenShader::LocalContrastDepthAware;
-            }
-
-            ShowHelpMarker("深度感知的方向自适应亮度锐化，伪影较少但开销更高。物体越远，锐化越强。");
-
-            ImGui::Spacing();
 
             if (bool overrideMotionSharpness = config->MotionSharpnessEnabled.value_or_default();
                 MenuText::Checkbox("启用运动自适应锐化", &overrideMotionSharpness))
@@ -6678,16 +7425,16 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
             if (Config::Instance()->SharpnessShader.value_or_default() != SharpenShader::RCAS)
             {
-                if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
-                    MenuText::Checkbox("深度＋运动自适应调试", &overrideMSDebug))
-                    config->MotionSharpnessDebug = overrideMSDebug;
-
-                ShowHelpMarker("蓝色标记检测到的深度边缘。红色区域增加锐化，绿色区域减少锐化。");
-
                 if (auto ch = ScopedCollapsingHeader("高级深度感知参数"); ch.IsHeaderOpen())
                 {
                     ScopedIndent indent {};
                     ImGui::Spacing();
+
+                    if (bool overrideMSDebug = config->MotionSharpnessDebug.value_or_default();
+                        MenuText::Checkbox("深度＋运动自适应调试", &overrideMSDebug))
+                        config->MotionSharpnessDebug = overrideMSDebug;
+
+                    ShowHelpMarker("蓝色标记检测到的深度边缘。红色区域增加锐化，绿色区域减少锐化。");
 
                     if (bool clamp = config->DAClampOutput.value_or(false); MenuText::Checkbox("限制输出范围", &clamp))
                     {
@@ -6798,77 +7545,77 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
         }
 
         // UPSCALE RATIO OVERRIDE -----------------
-
-        auto minSliderLimit = config->ExtendedLimits.value_or_default() ? 0.1f : 1.0f;
-        auto maxSliderLimit = config->ExtendedLimits.value_or_default() ? 6.0f : 3.0f;
-
-        MenuText::SeparatorText("超分比例覆盖");
-
-        if (bool upOverride = config->UpscaleRatioOverrideEnabled.value_or_default();
-            MenuText::Checkbox("统一覆盖", &upOverride))
+        if (auto ch = ScopedCollapsingHeader("超分比例覆盖"); ch.IsHeaderOpen())
         {
-            config->UpscaleRatioOverrideEnabled = upOverride;
+            ScopedIndent indent {};
+            auto minSliderLimit = config->ExtendedLimits.value_or_default() ? 0.1f : 1.0f;
+            auto maxSliderLimit = config->ExtendedLimits.value_or_default() ? 6.0f : 3.0f;
 
-            if (upOverride)
-                config->QualityRatioOverrideEnabled = false;
-        }
-        ShowHelpMarker("所有质量预设使用同一比例。例如 1080p 输出使用 1.5 倍比例时，内部为 720p。");
+            if (bool upOverride = config->UpscaleRatioOverrideEnabled.value_or_default();
+                MenuText::Checkbox("统一覆盖", &upOverride))
+            {
+                config->UpscaleRatioOverrideEnabled = upOverride;
 
-        if (bool qOverride = config->QualityRatioOverrideEnabled.value_or_default();
-            MenuText::Checkbox("按质量档位覆盖", &qOverride))
-        {
-            config->QualityRatioOverrideEnabled = qOverride;
+                if (upOverride)
+                    config->QualityRatioOverrideEnabled = false;
+            }
+            ShowHelpMarker("所有质量预设使用同一比例。例如 1080p 输出使用 1.5 倍比例时，内部为 720p。");
 
-            if (qOverride)
-                config->UpscaleRatioOverrideEnabled = false;
-        }
+            if (bool qOverride = config->QualityRatioOverrideEnabled.value_or_default();
+                MenuText::Checkbox("按质量档位覆盖", &qOverride))
+            {
+                config->QualityRatioOverrideEnabled = qOverride;
 
-        ShowHelpMarker("分别覆盖各档位比例；游戏不一定支持所有档位。1080p 输出使用 1.5 倍时，内部为 720p。");
+                if (qOverride)
+                    config->UpscaleRatioOverrideEnabled = false;
+            }
 
-        if (config->UpscaleRatioOverrideEnabled.value_or_default())
-        {
-            float urOverride = config->UpscaleRatioOverrideValue.value_or_default();
-            MenuText::SliderFloat("统一比例", &urOverride, minSliderLimit, maxSliderLimit, "%.3f");
-            config->UpscaleRatioOverrideValue = urOverride;
-        }
+            ShowHelpMarker("分别覆盖各档位比例；游戏不一定支持所有档位。1080p 输出使用 1.5 倍时，内部为 720p。");
 
-        if (config->QualityRatioOverrideEnabled.value_or_default())
-        {
-            float qDlaa = config->QualityRatio_DLAA.value_or_default();
-            if (MenuText::SliderFloat("DLAA", &qDlaa, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_DLAA = qDlaa;
+            if (config->UpscaleRatioOverrideEnabled.value_or_default())
+            {
+                float urOverride = config->UpscaleRatioOverrideValue.value_or_default();
+                MenuText::SliderFloat("统一比例", &urOverride, minSliderLimit, maxSliderLimit, "%.3f");
+                config->UpscaleRatioOverrideValue = urOverride;
+            }
 
-            float qUq = config->QualityRatio_UltraQuality.value_or_default();
-            if (MenuText::SliderFloat("超高质量", &qUq, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_UltraQuality = qUq;
+            if (config->QualityRatioOverrideEnabled.value_or_default())
+            {
+                float qDlaa = config->QualityRatio_DLAA.value_or_default();
+                if (MenuText::SliderFloat("DLAA", &qDlaa, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_DLAA = qDlaa;
 
-            float qQ = config->QualityRatio_Quality.value_or_default();
-            if (MenuText::SliderFloat("质量", &qQ, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_Quality = qQ;
+                float qUq = config->QualityRatio_UltraQuality.value_or_default();
+                if (MenuText::SliderFloat("超高质量", &qUq, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_UltraQuality = qUq;
 
-            float qB = config->QualityRatio_Balanced.value_or_default();
-            if (MenuText::SliderFloat("均衡", &qB, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_Balanced = qB;
+                float qQ = config->QualityRatio_Quality.value_or_default();
+                if (MenuText::SliderFloat("质量", &qQ, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_Quality = qQ;
 
-            float qP = config->QualityRatio_Performance.value_or_default();
-            if (MenuText::SliderFloat("性能", &qP, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_Performance = qP;
+                float qB = config->QualityRatio_Balanced.value_or_default();
+                if (MenuText::SliderFloat("均衡", &qB, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_Balanced = qB;
 
-            float qUp = config->QualityRatio_UltraPerformance.value_or_default();
-            if (MenuText::SliderFloat("极致性能", &qUp, minSliderLimit, maxSliderLimit, "%.3f"))
-                config->QualityRatio_UltraPerformance = qUp;
+                float qP = config->QualityRatio_Performance.value_or_default();
+                if (MenuText::SliderFloat("性能", &qP, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_Performance = qP;
+
+                float qUp = config->QualityRatio_UltraPerformance.value_or_default();
+                if (MenuText::SliderFloat("极致性能", &qUp, minSliderLimit, maxSliderLimit, "%.3f"))
+                    config->QualityRatio_UltraPerformance = qUp;
+            }
         }
 
         if (currentFeature != nullptr && !currentFeature->IsFrozen())
         {
             // OUTPUT SCALING -----------------------------
-            // if (state.api == DX12 || state.api == DX11)
+            if (auto ch = ScopedCollapsingHeader("输出缩放"); ch.IsHeaderOpen())
             {
+                ScopedIndent indent {};
                 // if motion vectors are not display size
                 ImGui::BeginDisabled(!currentFeature->LowResMV() &&
                                      currentFeature->RenderWidth() != currentFeature->DisplayWidth());
-
-                MenuText::SeparatorText("输出缩放");
 
                 float defaultRatio = 1.5f;
 
@@ -6881,17 +7628,17 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
 
                 ImGui::BeginDisabled((currentBackend == Upscaler::XeSS || currentBackend == Upscaler::DLSS) &&
                                      currentFeature->RenderWidth() > currentFeature->DisplayWidth());
-                MenuText::CheckboxInline("启用", &_ssEnabled);
+                MenuText::Checkbox("启用输出缩放###启用", &_ssEnabled);
                 ImGui::EndDisabled();
 
                 ShowHelpMarker("先输出到更高内部尺寸，再缩小到显示器尺寸。小于 1 降低开销，大于 1 提高锐度并增加开销。灰色不可选时请查 Wiki 的虚幻引擎说明；下方显示目标分辨率与总比例，总比例最大 3。");
 
-                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::BeginDisabled(!_ssEnabled || currentFeature->RenderWidth() > currentFeature->DisplayWidth());
+                MenuText::SliderFloat("比例", &_ssRatio, 0.5f, 3.0f, "%.2f");
+                ImGui::EndDisabled();
 
                 ImGui::BeginDisabled(!_ssEnabled);
                 {
-                    ImGui::PushItemWidth(95.0f * menuResScale);
-
                     // clang-format off
                     std::vector<MenuOption<Scaler>> ds_options = {
                         { Scaler::FSR1, "FSR1",
@@ -6926,8 +7673,6 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                         _ssDownsampler = Scaler::FSR1;
 
                     PopulateCombo("缩小滤镜", _ssDownsampler, ds_options);
-
-                    ImGui::PopItemWidth();
                 }
                 ImGui::EndDisabled();
 
@@ -6956,13 +7701,9 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 }
                 ImGui::EndDisabled();
 
-                ImGui::BeginDisabled(!_ssEnabled || currentFeature->RenderWidth() > currentFeature->DisplayWidth());
-                MenuText::SliderFloat("比例", &_ssRatio, 0.5f, 3.0f, "%.2f");
-                ImGui::EndDisabled();
-
                 if (currentFeature != nullptr && !currentFeature->IsFrozen())
                 {
-                    MenuText::Text("输出缩放：%s，目标分辨率：%dx%d（%.2f）\n抖动采样数：%d",
+                    MenuText::TextDisabled("输出缩放：%s · %dx%d（%.2fx）· 抖动 %d",
                                 config->OutputScalingEnabled.value_or_default() ? "已启用" : "已关闭",
                                 (uint32_t) (currentFeature->DisplayWidth() * _ssRatio),
                                 (uint32_t) (currentFeature->DisplayHeight() * _ssRatio),
@@ -7025,58 +7766,46 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                 else
                     ShowHelpMarker("游戏未提供反应遮罩，此选项不可用。");
 
-
-                if (MenuText::BeginTable("init2", 2, ImGuiTableFlags_SizingStretchProp))
+                if (bool depth = currentFeature->DepthInverted(); MenuText::Checkbox("反向深度", &depth))
                 {
-                    ImGui::TableNextColumn();
-                    if (bool depth = currentFeature->DepthInverted(); MenuText::Checkbox("反向深度", &depth))
-                    {
-                        config->DepthInverted = depth;
-                        ReInitUpscaler();
-                    }
-                    ShowResetButton(&config->DepthInverted, "R##2");
-                    ShowHelpMarker("通常无需更改。");
-
-                    ImGui::TableNextColumn();
-                    if (bool hdr = currentFeature->IsHdr(); MenuText::Checkbox("HDR", &hdr))
-                    {
-                        config->HDR = hdr;
-                        ReInitUpscaler();
-                    }
-                    ShowResetButton(&config->HDR, "R##1");
-                    ShowHelpMarker("可能改善部分游戏的紫色偏色。");
-
-                    ImGui::TableNextColumn();
-                    if (bool mv = !currentFeature->LowResMV(); MenuText::Checkbox("显示分辨率运动矢量", &mv))
-                    {
-                        config->DisplayResolution = mv;
-
-                        // Disable output scaling when
-                        // Display res MV is active
-                        if (mv)
-                        {
-                            config->OutputScalingEnabled = false;
-                            _ssEnabled = false;
-                        }
-
-                        ReInitUpscaler();
-                    }
-                    ShowResetButton(&config->DisplayResolution, "R##4");
-                    ShowHelpMarker("主要用于修正虚幻引擎游戏左上画面模糊。");
-
-                    ImGui::TableNextColumn();
-
-                    if (bool jitter = currentFeature->JitteredMV(); MenuText::Checkbox("消除抖动偏移", &jitter))
-                    {
-                        config->JitterCancellation = jitter;
-                        ReInitUpscaler();
-                    }
-                    ShowResetButton(&config->JitterCancellation, "R##3");
-                    ShowHelpMarker("修正运动数据中已包含抖动的游戏。");
-
-                    ImGui::TableNextColumn();
-                    ImGui::EndTable();
+                    config->DepthInverted = depth;
+                    ReInitUpscaler();
                 }
+                ShowResetButton(&config->DepthInverted, "R##2");
+                ShowHelpMarker("通常无需更改。");
+
+                if (bool hdr = currentFeature->IsHdr(); MenuText::Checkbox("HDR", &hdr))
+                {
+                    config->HDR = hdr;
+                    ReInitUpscaler();
+                }
+                ShowResetButton(&config->HDR, "R##1");
+                ShowHelpMarker("可能改善部分游戏的紫色偏色。");
+
+                if (bool mv = !currentFeature->LowResMV(); MenuText::Checkbox("显示分辨率运动矢量", &mv))
+                {
+                    config->DisplayResolution = mv;
+
+                    // Disable output scaling when
+                    // Display res MV is active
+                    if (mv)
+                    {
+                        config->OutputScalingEnabled = false;
+                        _ssEnabled = false;
+                    }
+
+                    ReInitUpscaler();
+                }
+                ShowResetButton(&config->DisplayResolution, "R##4");
+                ShowHelpMarker("主要用于修正虚幻引擎游戏左上画面模糊。");
+
+                if (bool jitter = currentFeature->JitteredMV(); MenuText::Checkbox("消除抖动偏移", &jitter))
+                {
+                    config->JitterCancellation = jitter;
+                    ReInitUpscaler();
+                }
+                ShowResetButton(&config->JitterCancellation, "R##3");
+                ShowHelpMarker("修正运动数据中已包含抖动的游戏。");
 
                 if (currentFeature->AccessToReactiveMask() && currentBackend != Upscaler::DLSS)
                 {
@@ -7142,37 +7871,44 @@ void MenuCommon::RenderMagnifierSettings(RenderMenuContext& ctx)
         if (MenuText::SliderFloat("边框宽度", &borderSize, 0.0f, 2.0f, "画面的 %.2f%%"))
             config->MagnifierBorderSize = borderSize;
 
-        ImGui::Separator();
-        MenuText::Text("位置");
-
         bool staticMode = config->MagnifierStaticPosX.has_value() && config->MagnifierStaticPosY.has_value();
-        if (staticMode)
+        int posMode = staticMode ? 1 : 0;
+        static const char* posModeNames[] = { "跟随光标", "固定位置" };
+        if (MenuText::Segmented("定位模式", &posMode, posModeNames, IM_ARRAYSIZE(posModeNames)))
         {
-            float staticX = config->MagnifierStaticPosX.value();
-            if (MenuText::SliderFloat("固定位置 X", &staticX, 0.0f, 100.0f, "%.1f%%"))
-                config->MagnifierStaticPosX = staticX;
-
-            float staticY = config->MagnifierStaticPosY.value();
-            if (MenuText::SliderFloat("固定位置 Y", &staticY, 0.0f, 100.0f, "%.1f%%"))
-                config->MagnifierStaticPosY = staticY;
-
-            if (MenuText::Button("重置固定位置（跟随光标）"))
-            {
-                config->MagnifierStaticPosX.reset();
-                config->MagnifierStaticPosY.reset();
-            }
-        }
-        else
-        {
-            // Button to initialize static position mode
-            if (MenuText::Button("设置固定位置"))
+            if (posMode == 1)
             {
                 config->MagnifierStaticPosX = 50.0f;
                 config->MagnifierStaticPosY = 50.0f;
+                staticMode = true;
             }
-            ImGui::SameLine();
-            MenuText::TextDisabled("（当前跟随光标）");
+            else
+            {
+                config->MagnifierStaticPosX.reset();
+                config->MagnifierStaticPosY.reset();
+                staticMode = false;
+            }
+        }
+        if (staticMode)
+        {
+            float staticX = config->MagnifierStaticPosX.value();
+            float staticY = config->MagnifierStaticPosY.value();
+            if (NextgenWidgets::ScreenPositionPad(
+                    "##magnifier-pos-pad", staticX, staticY, magnifierSize,
+                    NextgenUi::English() ? "Drag on the screen pad to place the magnifier"
+                                         : "在迷你屏幕上直接拖动以定位放大镜"))
+            {
+                config->MagnifierStaticPosX = staticX;
+                config->MagnifierStaticPosY = staticY;
+            }
+            if (MenuText::SliderFloat("固定位置 X", &staticX, 0.0f, 100.0f, "%.1f%%"))
+                config->MagnifierStaticPosX = staticX;
 
+            if (MenuText::SliderFloat("固定位置 Y", &staticY, 0.0f, 100.0f, "%.1f%%"))
+                config->MagnifierStaticPosY = staticY;
+        }
+        else
+        {
             float offsetX = config->MagnifierCursorOffsetX.value_or_default();
             if (MenuText::SliderFloat("光标偏移 X", &offsetX, -300.0f, 300.0f, "%.0f px"))
                 config->MagnifierCursorOffsetX = offsetX;
@@ -7239,50 +7975,37 @@ void MenuCommon::RenderAdvancedSettings(RenderMenuContext& ctx)
 
         // DRS
         MenuText::SeparatorText("动态分辨率缩放（DRS）");
-        if (MenuText::BeginTable("drs", 2, ImGuiTableFlags_SizingStretchProp))
-        {
-            ImGui::TableNextColumn();
-            if (bool drsMin = config->DrsMinOverrideEnabled.value_or_default();
-                MenuText::Checkbox("覆盖最低值", &drsMin))
-                config->DrsMinOverrideEnabled = drsMin;
-            ShowHelpMarker("修正忽略官方 DRS 范围的游戏。");
+        if (bool drsMin = config->DrsMinOverrideEnabled.value_or_default();
+            MenuText::Checkbox("覆盖最低值", &drsMin))
+            config->DrsMinOverrideEnabled = drsMin;
+        ShowHelpMarker("修正忽略官方 DRS 范围的游戏。");
 
-            ImGui::TableNextColumn();
-            if (bool drsMax = config->DrsMaxOverrideEnabled.value_or_default();
-                MenuText::Checkbox("覆盖最高值", &drsMax))
-                config->DrsMaxOverrideEnabled = drsMax;
-            ShowHelpMarker("修正忽略官方 DRS 范围的游戏。");
-
-            ImGui::EndTable();
-        }
+        if (bool drsMax = config->DrsMaxOverrideEnabled.value_or_default();
+            MenuText::Checkbox("覆盖最高值", &drsMax))
+            config->DrsMaxOverrideEnabled = drsMax;
+        ShowHelpMarker("修正忽略官方 DRS 范围的游戏。");
 
         // Non-DLSS hotfixes -----------------------------
         if (currentFeature != nullptr && !currentFeature->IsFrozen() && currentBackend != Upscaler::DLSS)
         {
             // BARRIERS -----------------------------
             ImGui::Spacing();
-            if (auto ch = ScopedCollapsingHeader("资源状态屏障"); ch.IsHeaderOpen())
+            if (MenuText::TreeNode("资源状态屏障"))
             {
-                ScopedIndent indent {};
-                ImGui::Spacing();
-
                 AddResourceBarrier("颜色", &config->ColorResourceBarrier);
                 AddResourceBarrier("深度", &config->DepthResourceBarrier);
                 AddResourceBarrier("运动", &config->MVResourceBarrier);
                 AddResourceBarrier("曝光", &config->ExposureResourceBarrier);
                 AddResourceBarrier("遮罩", &config->MaskResourceBarrier);
                 AddResourceBarrier("输出", &config->OutputResourceBarrier);
+                ImGui::TreePop();
             }
 
             // HOTFIXES -----------------------------
             if (state.api == DX12)
             {
-                ImGui::Spacing();
-                if (auto ch = ScopedCollapsingHeader("根签名"); ch.IsHeaderOpen())
+                if (MenuText::TreeNode("根签名"))
                 {
-                    ScopedIndent indent {};
-                    ImGui::Spacing();
-
                     if (bool crs = config->RestoreComputeSignature.value_or_default();
                         MenuText::Checkbox("恢复计算根签名", &crs))
                         config->RestoreComputeSignature = crs;
@@ -7290,6 +8013,7 @@ void MenuCommon::RenderAdvancedSettings(RenderMenuContext& ctx)
                     if (bool grs = config->RestoreGraphicSignature.value_or_default();
                         MenuText::Checkbox("恢复图形根签名", &grs))
                         config->RestoreGraphicSignature = grs;
+                    ImGui::TreePop();
                 }
             }
         }
@@ -7313,13 +8037,12 @@ void MenuCommon::RenderLoggingSettings(RenderMenuContext& ctx)
         else
             spdlog::default_logger()->set_level(spdlog::level::off);
 
-        if (bool toFile = config->LogToFile.value_or_default(); MenuText::CheckboxInline("写入文件", &toFile))
+        if (bool toFile = config->LogToFile.value_or_default(); MenuText::Checkbox("写入文件", &toFile))
         {
             config->LogToFile = toFile;
             PrepareLogger();
         }
 
-        ImGui::SameLine(0.0f, 6.0f);
         if (bool toConsole = config->LogToConsole.value_or_default(); MenuText::Checkbox("输出到控制台", &toConsole))
         {
             config->LogToConsole = toConsole;
@@ -7348,429 +8071,11 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
         ImGui::Spacing();
 
         bool lightTheme = config->LightTheme.value_or_default();
-
-        const ImVec4 bgDark = lightTheme ? ImVec4(0.80f, 0.82f, 0.86f, 1.00f) : ImVec4(0.09f, 0.09f, 0.10f, 1.00f);
-        const ImVec4 bgMid = lightTheme ? ImVec4(0.89f, 0.91f, 0.95f, 1.00f) : ImVec4(0.11f, 0.11f, 0.12f, 1.00f);
-        const ImVec4 bgLight = lightTheme ? ImVec4(0.96f, 0.97f, 0.99f, 1.00f) : ImVec4(0.14f, 0.14f, 0.15f, 1.00f);
-
-        auto Mix = [](const ImVec4& a, const ImVec4& b, float t, float alpha = 1.0f)
-        { return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, alpha); };
-
-        auto AccentSoft = [&](ImVec4 accent, float alpha = 1.0f)
-        { return toneMapColor(lightTheme ? Mix(bgLight, accent, 0.24f, alpha) : Mix(bgDark, accent, 0.32f, alpha)); };
-
-        auto AccentMed = [&](ImVec4 accent, float alpha = 1.0f)
-        { return toneMapColor(lightTheme ? Mix(bgLight, accent, 0.42f, alpha) : Mix(bgDark, accent, 0.55f, alpha)); };
-
-        auto AccentStrong = [&](ImVec4 accent, float alpha = 1.0f)
-        { return toneMapColor(ImVec4(accent.x, accent.y, accent.z, alpha)); };
-
         if (MenuText::Checkbox("浅色主题", &lightTheme))
         {
             config->LightTheme = lightTheme;
             RebuildStyle(ctx.menuResScale);
         }
-
-        bool modernTheme = config->ModernTheme.value_or_default();
-        if (MenuText::CheckboxInline("现代样式", &modernTheme))
-        {
-            config->ModernTheme = modernTheme;
-            RebuildStyle(ctx.menuResScale);
-            ApplyThemeFont();
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-        ShowHelpMarker("圆角分区卡片与 Inter 字体；性能叠加层保留等宽字体。");
-
-        MenuText::SeparatorText("强调色");
-
-        MenuText::Text("预设：");
-        ImGui::SameLine(0.0f, 6.0f);
-
-        ImVec4 colorBlue = { 0.00f, 0.40f, 0.77f, 1.0f };
-        ImVec4 colorTeal = { 0.00f, 1.00f, 0.91f, 1.0f };
-        ImVec4 colorGray = { 0.54f, 0.54f, 0.54f, 1.0f };
-        ImVec4 colorYellow = { 1.00f, 0.89f, 0.00f, 1.0f };
-        ImVec4 colorGreen = { 0.25f, 1.00f, 0.00f, 1.0f };
-        ImVec4 colorRed = { 1.00f, 0.00f, 0.00f, 1.0f };
-        ImVec4 colorOrange = { 1.00f, 0.52f, 0.00f, 1.0f };
-        ImVec4 colorPurple = { 0.576f, 0.00f, 1.00f, 1.0f };
-
-        ImVec4 color = {};
-
-        color = colorBlue;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("蓝色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorTeal;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("青色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorGray;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("灰色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorYellow;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("黄色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorGreen;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("绿色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorRed;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("红色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorOrange;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("橙色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorPurple;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("紫色"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuAccentColorR = color.x;
-            config->MenuAccentColorG = color.y;
-            config->MenuAccentColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        float accentColor[3] = { config->MenuAccentColorR.value_or_default(),
-                                 config->MenuAccentColorG.value_or_default(),
-                                 config->MenuAccentColorB.value_or_default() };
-
-        if (MenuText::ColorEdit3("自定义强调色", accentColor))
-        {
-            config->MenuAccentColorR = accentColor[0];
-            config->MenuAccentColorG = accentColor[1];
-            config->MenuAccentColorB = accentColor[2];
-            RebuildStyle(ctx.menuResScale);
-        }
-
-        ImGui::Spacing();
-
-        if (MenuText::Button("重置强调色"))
-        {
-            config->MenuAccentColorR.reset();
-            config->MenuAccentColorG.reset();
-            config->MenuAccentColorB.reset();
-            RebuildStyle(ctx.menuResScale);
-        }
-
-        ImGui::Spacing();
-
-        MenuText::SeparatorText("背景色");
-
-        MenuText::Text("预设：");
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorBlue;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("蓝色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorTeal;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("青色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorGray;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("灰色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorYellow;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("黄色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorGreen;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("绿色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorRed;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("红色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorOrange;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("橙色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        ImGui::SameLine(0.0f, 6.0f);
-
-        color = colorPurple;
-        ImGui::PushStyleColor(ImGuiCol_Button, AccentSoft(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentMed(color));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, AccentStrong(color));
-
-        if (MenuText::Button("紫色##2"))
-        {
-            ImGui::PopStyleColor(3);
-
-            config->MenuBGColorR = color.x;
-            config->MenuBGColorG = color.y;
-            config->MenuBGColorB = color.z;
-            RebuildStyle(ctx.menuResScale);
-        }
-        else
-        {
-            ImGui::PopStyleColor(3);
-        }
-
-        float bgColor[3] = { config->MenuBGColorR.value_or_default(), config->MenuBGColorG.value_or_default(),
-                             config->MenuBGColorB.value_or_default() };
-
-        if (MenuText::ColorEdit3("自定义背景色", bgColor))
-        {
-            config->MenuBGColorR = bgColor[0];
-            config->MenuBGColorG = bgColor[1];
-            config->MenuBGColorB = bgColor[2];
-            RebuildStyle(ctx.menuResScale);
-        }
-
-        ImGui::Spacing();
 
         auto alpha = config->MenuBGColorA.value_or_default();
         if (MenuText::SliderFloat("背景透明度", &alpha, 0.0f, 1.0f))
@@ -7778,8 +8083,6 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
             config->MenuBGColorA = alpha;
             RebuildStyle(ctx.menuResScale);
         }
-
-        ImGui::Spacing();
 
         if (MenuText::Button("重置背景色"))
         {
@@ -7810,22 +8113,23 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
             config->ShowFps = fpsEnabled;
         ShowHelpMarker("可独立常开，不需要启用 FG 或 NR。Reflex 计时类型可显示 NR 的真实 GPU 耗时条；NR 从当前呈现条右端向右画，长度为真实已完成耗时，横向锚点仅为示意，不代表同帧 GPU 时序。没有有效样本时显示暂无数据。");
 
-        ImGui::SameLine(0.0f, 6.0f);
-
         bool fpsHorizontal = config->FpsOverlayHorizontal.value_or_default();
         if (MenuText::Checkbox("横向布局", &fpsHorizontal))
             config->FpsOverlayHorizontal = fpsHorizontal;
 
-        const char* fpsPosition[] = { "左上", "右上", "左下", "右下" };
-        int overlayPosChoice = std::clamp<int>((int) config->FpsOverlayPosition.value_or_default(), 0,
-                                               (int) std::size(fpsPosition) - 1);
-
-        if (MenuText::Segmented("叠加层位置", &overlayPosChoice, fpsPosition, (int) std::size(fpsPosition)))
+        const bool en = NextgenUi::English();
+        const char* cornerLabels[4] = {
+            en ? "Top-L" : "左上", en ? "Top-R" : "右上",
+            en ? "Bot-L" : "左下", en ? "Bot-R" : "右下"
+        };
+        int overlayPosChoice = std::clamp<int>((int) config->FpsOverlayPosition.value_or_default(), 0, 3);
+        MenuText::TextDisabled("叠加层位置");
+        if (NextgenWidgets::ScreenCornerPicker("##fps-corner-picker", overlayPosChoice, fpsHorizontal, cornerLabels))
             config->FpsOverlayPosition = (FpsOverlayPos) overlayPosChoice;
 
         const char* fpsType[] = { "仅帧率", "简洁",       "详细",      "详细＋图表",
                                   "完整",     "完整＋图表", "Reflex 计时" };
-        const char* selectedType = fpsType[config->FpsOverlayType.value_or_default()];
+        const char* selectedType = fpsType[std::clamp(static_cast<int>(config->FpsOverlayType.value_or_default()), 0, static_cast<int>(std::size(fpsType)) - 1)];
 
         if (MenuText::BeginCombo("叠加层类型", selectedType))
         {
@@ -7838,28 +8142,39 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
             ImGui::EndCombo();
         }
 
-        float fpsAlpha = config->FpsOverlayAlpha.value_or_default();
-        if (MenuText::SliderFloat("背景透明度", &fpsAlpha, 0.0f, 1.0f, "%.2f"))
-            config->FpsOverlayAlpha = fpsAlpha;
+        bool showCpuLatency = config->FpsOverlayCpuLatency.value_or_default();
+        if (MenuText::Checkbox("显示源帧 CPU 延迟表", &showCpuLatency))
+            config->FpsOverlayCpuLatency = showCpuLatency;
+        ShowHelpMarker("独立于 Reflex 图表。只显示同次源 Present 的实测 CPU 顺序，无法对齐的阶段保留为未知。不需要改动插帧、限帧或低延迟设置。");
 
-        const char* options[] = { "跟随菜单", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2",
-                                  "1.3",          "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0" };
-        int currentIndex = std::max(((int) (config->FpsScale.value_or(0.0f) * 10.0f)) - 4, 0);
-        float values[] = { 0.0f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f,
-                           1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 2.0f };
-
-        if (MenuText::SliderInt("缩放", &currentIndex, 0, IM_ARRAYSIZE(options) - 1, options[currentIndex],
-                             ImGuiSliderFlags_ClampOnInput))
+        if (MenuText::TreeNode("外观与缩放"))
         {
-            if (currentIndex == 0)
-                config->FpsScale.reset();
-            else
-                config->FpsScale = values[currentIndex];
-        }
+            float fpsAlpha = config->FpsOverlayAlpha.value_or_default();
+            if (MenuText::SliderFloat("背景透明度", &fpsAlpha, 0.0f, 1.0f, "%.2f"))
+                config->FpsOverlayAlpha = fpsAlpha;
 
-        bool useTheme = config->OverlaysUseTheme.value_or_default();
-        if (MenuText::Checkbox("使用主题颜色", &useTheme))
-            config->OverlaysUseTheme = useTheme;
+            const char* options[] = { "跟随菜单", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2",
+                                      "1.3",          "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0" };
+            const float scale = config->FpsScale.value_or(0.0f);
+            int currentIndex = std::isfinite(scale) ? std::max(int(std::clamp(scale, 0.0f, 2.0f) * 10.0f) - 4, 0) : 0;
+            float values[] = { 0.0f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f,
+                               1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 2.0f };
+
+            if (MenuText::SliderInt("缩放", &currentIndex, 0, IM_ARRAYSIZE(options) - 1, options[currentIndex],
+                                 ImGuiSliderFlags_ClampOnInput))
+            {
+                if (currentIndex == 0)
+                    config->FpsScale.reset();
+                else
+                    config->FpsScale = values[currentIndex];
+            }
+
+            bool useTheme = config->OverlaysUseTheme.value_or_default();
+            if (MenuText::Checkbox("使用主题颜色", &useTheme))
+                config->OverlaysUseTheme = useTheme;
+
+            ImGui::TreePop();
+        }
     }
 }
 
@@ -7880,62 +8195,33 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
             ScopedIndent indent {};
             ImGui::Spacing();
 
-            auto forceVsyncOn = config->ForceVsync.has_value() && config->ForceVsync.value();
-            auto forceVsyncOff = config->ForceVsync.has_value() && !config->ForceVsync.value();
+            // One tri-state choice replaces the former on/off checkbox pair and Reset button;
+            // the stored ForceVsync/VsyncInterval semantics are unchanged.
+            int vsyncMode = !config->ForceVsync.has_value() ? 0 : (config->ForceVsync.value() ? 1 : 2);
             bool vsyncChanged = false;
-
-            if (MenuText::CheckboxInline("开启垂直同步", &forceVsyncOn))
+            const char* vsyncModes[] = { "游戏默认", "强制开启", "强制关闭" };
+            if (MenuText::Segmented("垂直同步", &vsyncMode, vsyncModes, IM_ARRAYSIZE(vsyncModes)))
             {
-                if (forceVsyncOn)
-                {
-                    config->ForceVsync = true;
-                    vsyncChanged = true;
-                }
-                else
-                {
+                if (vsyncMode == 0)
                     config->ForceVsync.reset();
-                    vsyncChanged = true;
-                }
-            }
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (MenuText::Checkbox("关闭垂直同步", &forceVsyncOff))
-            {
-                if (forceVsyncOff)
-                {
-                    config->ForceVsync = false;
-                    vsyncChanged = true;
-                }
                 else
-                {
-                    config->ForceVsync.reset();
-                    vsyncChanged = true;
-                }
-            }
-            ImGui::SameLine(0.0f, 16.0f);
-
-            ImGui::BeginDisabled(!forceVsyncOn);
-
-            const char* vsyncIntervals[] = { "0", "1", "2", "3" };
-            int vsyncInterval = std::clamp<int>((int) config->VsyncInterval.value_or_default(), 0, 3);
-            if (MenuText::Segmented("同步间隔", &vsyncInterval, vsyncIntervals, IM_ARRAYSIZE(vsyncIntervals)))
-            {
-                config->VsyncInterval = vsyncInterval;
+                    config->ForceVsync = (vsyncMode == 1);
                 vsyncChanged = true;
             }
-
-            ShowHelpMarker("控制 DXGI 呈现等待的刷新周期。0 为立即呈现，不等垂直同步；1 为每次刷新呈现；2 以上为每隔若干次刷新呈现，会降低有效帧率。高值可能减少撕裂，但增加延迟并限制帧率。通常低延迟用 0，普通垂直同步用 1。");
-
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (MenuText::Button("重置##10"))
-            {
-                config->ForceVsync.reset();
-                vsyncChanged = true;
-            }
-
             ShowHelpMarker("强制垂直同步开关与同步间隔");
+
+            if (vsyncMode == 1)
+            {
+                const char* vsyncIntervals[] = { "0", "1", "2", "3" };
+                int vsyncInterval = std::clamp<int>((int) config->VsyncInterval.value_or_default(), 0, 3);
+                if (MenuText::Segmented("同步间隔", &vsyncInterval, vsyncIntervals, IM_ARRAYSIZE(vsyncIntervals)))
+                {
+                    config->VsyncInterval = vsyncInterval;
+                    vsyncChanged = true;
+                }
+
+                ShowHelpMarker("控制 DXGI 呈现等待的刷新周期。0 为立即呈现，不等垂直同步；1 为每次刷新呈现；2 以上为每隔若干次刷新呈现，会降低有效帧率。高值可能减少撕裂，但增加延迟并限制帧率。通常低延迟用 0，普通垂直同步用 1。");
+            }
 
             // FGHooks::FGPresent sends 1 instead (Intel: XeLL, which XeFG runs with, needs sync interval 1)
             if (config->ForceVsync.value_or(false) && config->VsyncInterval.value_or_default() > 1 &&
@@ -7955,10 +8241,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
 
         // MIPMAP BIAS & Anisotropy -----------------------------
         ImGui::Spacing();
-        if (auto ch = ScopedCollapsingHeader("纹理 Mipmap 偏移", (currentFeature == nullptr || currentFeature->IsFrozen())
-                                                                ? ImGuiTreeNodeFlags_DefaultOpen
-                                                                : 0);
-            ch.IsHeaderOpen())
+        if (auto ch = ScopedCollapsingHeader("纹理 Mipmap 偏移"); ch.IsHeaderOpen())
         {
             ScopedIndent indent {};
             ImGui::Spacing();
@@ -7974,7 +8257,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
                                      config->MipmapBiasScaleOverride.value());
                 {
                     bool mbFixed = config->MipmapBiasFixedOverride.value_or_default();
-                    if (MenuText::CheckboxInline("固定偏移覆盖", &mbFixed))
+                    if (MenuText::Checkbox("固定偏移覆盖", &mbFixed))
                     {
                         config->MipmapBiasScaleOverride.reset();
                         config->MipmapBiasFixedOverride = mbFixed;
@@ -7983,8 +8266,6 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
                     ShowHelpMarker("所有纹理使用相同覆盖值。");
                 }
                 ImGui::EndDisabled();
-
-                ImGui::SameLine(0.0f, 6.0f);
 
                 ImGui::BeginDisabled(config->MipmapBiasFixedOverride.has_value() &&
                                      config->MipmapBiasFixedOverride.value());
@@ -8034,14 +8315,6 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
             }
             ImGui::EndDisabled();
 
-            if (currentFeature != nullptr && !currentFeature->IsFrozen())
-            {
-                ImGui::SameLine(0.0f, 6.0f);
-
-                if (MenuText::Button("计算 Mipmap 偏移"))
-                    _showMipmapCalcWindow = true;
-            }
-
             if (config->MipmapBiasOverride.has_value())
             {
                 if (config->MipmapBiasFixedOverride.value_or_default())
@@ -8065,7 +8338,7 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
                 MenuText::Text("当前：%.3f／%.3f", state.lastMipBias, state.lastMipBiasMax);
             }
 
-            MenuText::Text("更改分辨率或预设后生效。");
+            MenuText::TextDisabled("更改分辨率或预设后生效。");
         }
     }
 }
@@ -8080,8 +8353,7 @@ void MenuCommon::RenderKeybindSettings(RenderMenuContext& ctx)
         ScopedIndent indent {};
         ImGui::Spacing();
 
-        MenuText::Text("目前不支持组合键。");
-        MenuText::Text("按 Escape 取消，Backspace 清除绑定。");
+        MenuText::TextDisabled("不支持组合键；按 Esc 取消，Backspace 清除。");
         ImGui::Spacing();
 
         static auto menu = Keybind("菜单", 10);
@@ -8101,49 +8373,138 @@ void MenuCommon::RenderKeybindSettings(RenderMenuContext& ctx)
             ResetFgShortcut();
             LogFgShortcutPolicy(config, "menu-opt-in");
         }
-        MenuText::TextWrapped("仅明确启用后生效；输入文本、操作菜单或捕获按键时暂停。恢复后须先松键，再重新按下并松开。");
+        ShowHelpMarker("仅明确启用后生效；输入文本、操作菜单或捕获按键时暂停。恢复后须先松键，再重新按下并松开。");
         if (!fgShortcutEnabled)
-        {
             fgEnable.CancelCapture();
-            MenuText::TextWrapped("帧生成快捷键已关闭；保留原键位，启用后才可修改和触发。");
-        }
         ImGui::BeginDisabled(!fgShortcutEnabled);
         fgEnable.Render(config->FGShortcutKey);
         ImGui::EndDisabled();
         dlssNrToggle.Render(config->DlssNrToggleKey);
-        currentOutput.Render(config->CurrentOutputCaptureKey);
-        const auto capture = DlssNr::CurrentOutputCaptureStatus();
-        MenuText::TextWrapped("%s", capture.message.c_str());
-        if (!capture.directory.empty()) MenuText::TextWrapped("%s", capture.directory.c_str());
-        MenuText::TextWrapped("Saves selected output, including debug previews, before Opt UI. Vulkan disabled.");
+
+        if (MenuText::TreeNode("调试截屏快捷键"))
+        {
+            currentOutput.Render(config->CurrentOutputCaptureKey);
+            ShowHelpMarker("保存当前输出。Shift + 截屏键：单帧呈现重构阶段。Ctrl + Shift + 截屏键：短序列中央区域，用于比较帧间明暗。仅支持已认证的呈现重构路径。");
+            const auto capture = DlssNr::CurrentOutputCaptureStatus();
+            MenuText::TextWrapped("%s", capture.message.c_str());
+            if (!capture.directory.empty()) MenuText::TextWrapped("%s", capture.directory.c_str());
+            ImGui::TreePop();
+        }
     }
 }
 
 // Height of the graphs and bottom bar, measured last frame so the page view can leave room for them.
 static float mainMenuFooterHeight = 0.0f;
 
+namespace {
+struct GrantInput
+{
+    std::array<char, 48> token{};
+    ImGuiID id = 0;
+    bool presented = false;
+    void Clear()
+    {
+        if (!id) return;
+        SecureZeroMemory(token.data(), token.size());
+        if (auto* context = ImGui::GetCurrentContext())
+        {
+            if (context->ActiveId == id) ImGui::ClearActiveID();
+            if (auto* edit = ImGui::GetInputTextState(id))
+            {
+                if (edit->TextA.Size) SecureZeroMemory(edit->TextA.Data, edit->TextA.Size);
+                if (edit->TextToRevertTo.Size) SecureZeroMemory(edit->TextToRevertTo.Data, edit->TextToRevertTo.Size);
+                edit->ID = 0;
+            }
+            auto& deactivated = context->InputTextDeactivatedState;
+            if (deactivated.ID == id && deactivated.TextA.Size)
+                SecureZeroMemory(deactivated.TextA.Data, deactivated.TextA.Size);
+        }
+        id = 0;
+    }
+} grantInput;
+}
+
+static void RenderMiAuthorization()
+{
+    using mi::auth::Status;
+    static const auto game = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring());
+    const auto status = gimi::MiAuthorizationStatus();
+    if (game == gimi::runtime::Game::Unknown || status == Status::Unavailable)
+    {
+        ImGui::TextWrapped("%s", game == gimi::runtime::Game::Unknown
+            ? MiText("当前游戏不支持 MOD 授权。", "MOD authorization is unavailable for this game.")
+            : MiText("MOD 授权模块不可用。", "The MOD authorization module is unavailable."));
+        return;
+    }
+
+    const char* message = nullptr;
+    switch (status)
+    {
+    case Status::Pending: message = MiText("正在联网授权…", "Authorizing…"); break;
+    case Status::Active: message = MiText("已授权", "Authorized"); break;
+    case Status::Expired: message = MiText("授权已过期", "Authorization expired"); break;
+    case Status::InvalidInput: message = MiText("请检查 F6 Key 格式。", "Check the F6 Key format."); break;
+    case Status::Denied: message = MiText("F6 Key 无效或已撤销。", "The F6 Key is invalid or has been revoked."); break;
+    case Status::NetworkError: message = MiText("无法完成联网授权，请重试。", "Online authorization failed. Try again."); break;
+    case Status::InvalidResponse: message = MiText("无法验证服务器签发的授权。", "The server grant could not be verified."); break;
+    case Status::DeviceUnavailable: message = MiText("无法使用 Windows TPM 设备密钥。", "The Windows TPM device key is unavailable."); break;
+    case Status::DeviceMismatch: message = MiText("这把 F6 Key 已绑定其他设备，请联系管理员换绑。", "This F6 Key is bound to another device. Contact the administrator to transfer it."); break;
+    case Status::StorageError: message = MiText("无法访问 Windows 凭据管理器。", "Windows Credential Manager is unavailable."); break;
+    case Status::Retrying: message = MiText("暂时无法联网授权，正在后台重试…", "Authorization is temporarily unavailable. Retrying in the background…"); break;
+    default: break;
+    }
+    if (status == Status::Active || status == Status::Pending)
+    {
+        ImGui::TextWrapped("%s", message);
+        return;
+    }
+
+    auto& token = grantInput.token;
+    const char* tokenLabel = "F6 Key###f6.grant";
+    grantInput.presented = true;
+    grantInput.id = ImGui::GetID(tokenLabel);
+    ImGui::InputText(tokenLabel, token.data(), token.size(), ImGuiInputTextFlags_Password | ImGuiInputTextFlags_NoUndoRedo);
+    ImGui::BeginDisabled(token[0] == '\0');
+    if (ImGui::Button(MiText("联网授权", "Authorize online")))
+    {
+        gimi::RequestMiAuthorization(token.data());
+        grantInput.Clear();
+    }
+    ImGui::EndDisabled();
+    if (message) ImGui::TextWrapped("%s", message);
+}
+
 void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
 {
     using MenuPages::Page;
 
     auto config = ctx.config;
+    static const bool modGame = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring()) !=
+        gimi::runtime::Game::Unknown;
+    const bool modStartupComplete = modGame && gimi::IsMiAsiStartupComplete();
+    const bool modAvailable = modGame && gimi::IsMiAsiAvailable();
+    const MenuPages::ModAccess modAccess {modAvailable, modAvailable && gimi::IsMiAuthorized()};
 
     static Page page = Page::Upscaler;
     static bool pageLoaded = false;
-    static Page lastDrawnPage = Page::Upscaler;
 
     if (!pageLoaded)
     {
-        pageLoaded = true;
-        page = MenuPages::NavigationPage(MenuPages::PageFromName(config->MenuPage.value_or("")));
-        lastDrawnPage = page;
+        const auto savedPage = MenuPages::PageFromName(config->MenuPage.value_or(""));
+        if (!modGame || MenuPages::GroupOf(savedPage) != MenuPages::Group::Mod || modStartupComplete)
+        {
+            pageLoaded = true;
+            page = modAccess.Resolve(savedPage);
+        }
     }
 
     const auto select = [&](Page next)
     {
-        next = MenuPages::NavigationPage(next);
+        next = modAccess.Resolve(next);
         if (next != page)
         {
+            DlssNr::CommitPendingMenuEdits();
+            pageLoaded = true;
             page = next;
             config->MenuPage = std::string(MenuPages::Name(next));
         }
@@ -8152,13 +8513,14 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
     // A page another part of the menu asked for (a top-nav button): take it on this draw.
     if (const auto requested = MenuPages::ConsumeRequest())
         select(*requested);
+    if (!modAccess.Enables(page)) select(page);
 
     MenuPages::MenuVisibility() = { config->MenuShowUnfinished.value_or_default(),
                                     config->MenuShowNonessential.value_or_default() };
     // A hidden diagnostics page changes navigation only, never the selected game route.
     if (!MenuPages::IsVisiblePage(page)) select(Page::Debug);
     // Keep the accepted NEXT navigation implementation as the page owner.
-    NextgenUi::RenderHeader(page);
+    NextgenUi::RenderHeader(page, modAccess);
 
     // Clicks use the same page authority as NR cross-links and saved MenuPage names.
     if (const auto requested = MenuPages::ConsumeRequest())
@@ -8173,17 +8535,15 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
     // The attached secondary tabs and detail sheet share the NEXT background.
     const ImGuiChildFlags paneFlags = ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding;
 
-    // Page pane, scrolls on its own.
+    // Page pane, scrolls on its own. Each page owns its child window so its scroll position and measured content size
+    // survive tab switches: the first frame of a revisited page lays out with its own scrollbar state instead of the
+    // previous page's, and nothing has to be reset (SetScrollY inside the child would only apply a frame late).
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.f);
-    if (ImGui::BeginChild("page", ImVec2(0.0f, bodyHeight), paneFlags))
+    char pagePaneId[48];
+    std::snprintf(pagePaneId, sizeof(pagePaneId), "page##%s", MenuPages::Name(page));
+    if (ImGui::BeginChild(pagePaneId, ImVec2(0.0f, bodyHeight), paneFlags))
     {
-        if (lastDrawnPage != page)
-        {
-            lastDrawnPage = page;
-            ImGui::SetScrollY(0.0f);
-        }
-
         // Each section function is called whole; openFirstHeader makes the header it starts with open by default.
         const auto section = [&](void (*render)(RenderMenuContext&), bool openFirstHeader = false)
         {
@@ -8196,61 +8556,67 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
         {
         case Page::Upscaler:
         {
+            const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+            const bool hasActiveFeature = ctx.currentFeature != nullptr && ctx.currentFeature->IsInited() && !ctx.currentFeature->IsFrozen();
+            if (hasActiveFeature)
+            {
+                const float ratio = ctx.currentFeature->TargetWidth() > 0
+                    ? (100.0f * static_cast<float>(ctx.currentFeature->RenderWidth()) / static_cast<float>(ctx.currentFeature->TargetWidth()))
+                    : 100.0f;
+                ScopedMonoFont monoFont {};
+                ImGui::TextDisabled("%s: %ux%u -> %ux%u (%.0f%%)",
+                    tr("当前识别分辨率（跟随游戏设置）", "Detected resolution (from game)"),
+                    ctx.currentFeature->RenderWidth(), ctx.currentFeature->RenderHeight(),
+                    ctx.currentFeature->TargetWidth(), ctx.currentFeature->TargetHeight(), ratio);
+                ImGui::Spacing();
+            }
+            else
+            {
+                RenderMainMenuHeaderMessages(ctx);
+                ImGui::Spacing();
+            }
+
             const MenuText::ScopedSeparatorOmission heading("超分辨率");
-            section(RenderTaaSourceSettings);
-            section(RenderActiveUpscalerSettings);
+            section(RenderActiveUpscalerSettings, true);
             break;
         }
+        case Page::Image:
+            section(RenderActiveImageSettings, true);
+            section(RenderAnisotropySettings, false);
+            break;
+        case Page::NrF5Low:
+            DlssNr::RenderF5LowInUpscaler(config, true);
+            ImGui::Spacing();
+            section(RenderTaaSourceSettings, false);
+            break;
         case Page::FrameGeneration:
             section(RenderFrameGenerationSelection);
             section(RenderFrameGenerationRuntimeSettings);
-            section(RenderFsrCommonSettings);
-            break;
-        case Page::Image:
-            section(RenderActiveImageSettings);
-            section(RenderAnisotropySettings);
             break;
         case Page::FrameGenerationAdvanced:
-            section(RenderFrameGenerationAdvancedSettings);
-            break;
-        case Page::Framerate:
             section(RenderFramerateSettings);
 #ifdef LOW_LATENCY_INPUTS
             section(RenderLowLatencySettings);
 #else
             section(RenderFakenvapiSettings);
 #endif
+            section(RenderFrameGenerationAdvancedSettings);
+            section(RenderFsrCommonSettings);
             break;
         case Page::OverlayLook:
             section(RenderFpsOverlaySettings, true);
-            section(RenderMagnifierSettings, true);
-            section(RenderThemeSettings, true);
-            break;
-        case Page::Input: // Stable input INI identity; now the Settings / Keybindings page.
             section(RenderKeybindSettings, true);
-            break;
-        case Page::Misc:
-            section(RenderQuirksSettings, true);
-            section(RenderAdvancedSettings, true);
-            section(RenderLoggingSettings, true);
-            section(RenderApiAndTextureSettings, true);
-            break;
-        case Page::Developer:
-            section(RenderDeveloperSettings, true);
+            section(RenderThemeSettings, false);
+            section(RenderApiAndTextureSettings, false);
             break;
         case Page::ProGimi:
             section(RenderGimiSettings, true);
             break;
         case Page::ProUidAuthorization:
-            DrawUid::RenderPanel();
+            RenderMiAuthorization();
             break;
-        case Page::NrF5Low:
         case Page::NrStatus:
-        case Page::NrOptions:
-        case Page::NrInput:
-        case Page::NrOutput:
-        case Page::NrPasses:
-        case Page::NrDebug:
+        case Page::NrLook:
         case Page::NrLayer1:
         case Page::NrLayer2:
         case Page::NrLayer3:
@@ -8261,12 +8627,35 @@ void MenuCommon::RenderMainMenuPages(RenderMenuContext& ctx)
             DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
             break;
         case Page::Debug:
-            GuideDiagnosticsMenu::Render(ctx.config);
-            DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
+        {
+            const auto tr = [](const char* cn, const char* en) { return NextgenUi::English() ? en : cn; };
+            if (NextgenSection::Header(tr("NR 对比与输入诊断###diag-nr-compare", "NR compare & input preview###diag-nr-compare"),
+                                        ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                if (nrCaptureCountdown.Armed())
+                {
+                    MenuText::TextWrapped("%s", tr("已预约采样：关闭菜单后开始 3 秒倒计时。",
+                                                   "Capture armed: the 3-second countdown starts when the menu closes."));
+                    if (ImGui::Button(tr("取消预约采样###nr-capture-cancel", "Cancel scheduled capture###nr-capture-cancel")))
+                        nrCaptureCountdown.Cancel();
+                }
+                else if (ImGui::Button(tr("关闭菜单后，延时约 3 秒采样 4 帧###nr-capture-arm",
+                                          "After closing the menu, wait 3 s and sample 4 frames###nr-capture-arm")))
+                    nrCaptureCountdown.Arm();
+                GuideDiagnosticsMenu::Render(ctx.config);
+                DlssNr::RenderMenu(ctx.config, ctx.menuResScale, page);
+            }
+            if (NextgenSection::Header(tr("NR 运行状态与 GPU 计时###diag-nr-status", "NR runtime status & GPU timing###diag-nr-status")))
+            {
+                NextgenF5Panels::RenderDiagnostics(ctx.config);
+            }
+            section(RenderMagnifierSettings, false);
+            section(RenderLoggingSettings, false);
+            section(RenderQuirksSettings, false);
+            section(RenderAdvancedSettings, false);
+            section(RenderDeveloperSettings, false);
             break;
-        case Page::Diagnostics:
-            NextgenF5Panels::RenderDiagnostics(ctx.config);
-            break;
+        }
         default:
             IM_ASSERT(false && "page without a case in RenderMainMenuPages");
             break;
@@ -8281,16 +8670,22 @@ void MenuCommon::RenderDeveloperSettings(RenderMenuContext& ctx)
 {
     auto config = ctx.config;
 
-    bool showUnfinished = config->MenuShowUnfinished.value_or_default();
-    if (MenuText::Checkbox("显示未完成项目", &showUnfinished))
-        config->MenuShowUnfinished = showUnfinished;
+    ImGui::Spacing();
+    if (auto ch = ScopedCollapsingHeader("开发者与页面可见性###dev-visibility"); ch.IsHeaderOpen())
+    {
+        ScopedIndent indent {};
+        ImGui::Spacing();
 
-    bool showNonessential = config->MenuShowNonessential.value_or_default();
-    if (MenuText::Checkbox("显示非必要项目", &showNonessential))
-        config->MenuShowNonessential = showNonessential;
+        bool showUnfinished = config->MenuShowUnfinished.value_or_default();
+        if (MenuText::Checkbox("显示未完成项目", &showUnfinished))
+            config->MenuShowUnfinished = showUnfinished;
+        ShowHelpMarker("未完成：原神 BeforeSR / Auto-afterSR 选项、逐层尚未实现项。显示不会开放资源门禁。");
 
-    MenuText::TextWrapped("未完成：原神 BeforeSR / Auto-afterSR 选项、逐层尚未实现项。显示不会开放资源门禁。");
-    MenuText::TextWrapped("非必要：诊断与性能页、NR 内核计时与亮度统计、复用调试调参。核心 NR、对比及输入预览保留。");
+        bool showNonessential = config->MenuShowNonessential.value_or_default();
+        if (MenuText::Checkbox("显示非必要项目", &showNonessential))
+            config->MenuShowNonessential = showNonessential;
+        ShowHelpMarker("非必要：诊断与性能页、NR 内核计时与亮度统计、复用调试调参。核心 NR、对比及输入预览保留。");
+    }
 }
 
 void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
@@ -8304,7 +8699,7 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
     // First footer row: live readings and scale; the second row owns language and actions.
     ImGui::Separator();
     const auto ft = ctx.usesSourceStatistics ? ctx.frameStatistics :
-        StrFmt("%7.2f ms / %6.1f fps", frameTime, frameRate);
+        (std::isfinite(frameRate) && frameRate > 0.0 ? StrFmt("%4.0f FPS", frameRate) : std::string("-- FPS"));
     const auto resolution = currentFeature != nullptr && !currentFeature->IsFrozen()
         ? StrFmt("%dx%d -> %dx%d", currentFeature->RenderWidth(), currentFeature->RenderHeight(),
                  currentFeature->TargetWidth(), currentFeature->TargetHeight()) : std::string();
@@ -8347,8 +8742,17 @@ void MenuCommon::RenderMainMenuGraphs(RenderMenuContext& ctx)
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(ft.c_str());
-        if (!showResolution && !resolution.empty() && ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", resolution.c_str());
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::BeginTooltip();
+            if (ctx.usesSourceStatistics)
+                MenuText::Text("源：超分调用频率。FG 后：SDK 报告的总输出帧率。");
+            if (frameTime > 0.0)
+                ImGui::Text("%.2f ms", frameTime);
+            if (!showResolution && !resolution.empty())
+                ImGui::TextUnformatted(resolution.c_str());
+            ImGui::EndTooltip();
+        }
         if (showResolution)
         {
             ImGui::SameLine();
@@ -8399,39 +8803,68 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
         nextgenThemePending = true; // Apply on the next frame, outside the live style stack.
     const bool unsaved = config->HasUnsavedSettings(GetTickCount64());
     const auto saveLabel = MenuText::StableLabel("保存设置");
-    const auto saveText = saveLabel.substr(0, saveLabel.find("##"));
-    const ImVec2 saveSize(ImGui::CalcTextSize(saveText.c_str()).x + 2.0f * ImGui::GetStyle().FramePadding.x,
-                          ImGui::GetFrameHeight());
-    const float closeWidth = MenuText::CalcTextSize("关闭").x + 2.0f * ImGui::GetStyle().FramePadding.x;
-    const float actionGap = ImGui::GetStyle().ItemSpacing.x;
-    const float actionsWidth = saveSize.x + actionGap + closeWidth;
-    const float rowRight = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    const float nextX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + actionGap;
-    if (nextX + actionsWidth <= rowRight)
-        ImGui::SameLine(rowRight - actionsWidth);
-    else
-        NextgenUi::FooterSameLineIfFits(saveSize.x);
+    const auto closeLabel = MenuText::StableLabel("关闭");
+    const auto& style = ImGui::GetStyle();
+    const float padding = 2.0f * style.FramePadding.x;
+    const float saveWidth = std::ceil(ImGui::CalcTextSize(saveLabel.c_str(), nullptr, true).x + padding);
+    const float closeWidth = std::ceil(ImGui::CalcTextSize(closeLabel.c_str(), nullptr, true).x + padding);
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    const float actionGap = std::min(style.ItemSpacing.x, std::max(0.0f, rowWidth - 2.0f));
+    const float scale = std::clamp((rowWidth - actionGap) / (saveWidth + closeWidth), 0.0f, 1.0f);
+    const ImVec2 saveSize(std::max(1.0f, std::floor(saveWidth * scale)), ImGui::GetFrameHeight());
+    const ImVec2 closeSize(std::max(1.0f, std::floor(closeWidth * scale)), saveSize.y);
+    const float actionsWidth = saveSize.x + actionGap + closeSize.x;
+    const auto rowStart = ImGui::GetCursorScreenPos();
+    const float rightAlignedX = rowStart.x + rowWidth - actionsWidth;
+    const float gapAfterOptions = rightAlignedX - ImGui::GetItemRectMax().x;
+    if (gapAfterOptions >= style.ItemSpacing.x)
+        ImGui::SameLine(0.0f, gapAfterOptions);
+    else if (rightAlignedX > rowStart.x)
+        ImGui::SetCursorScreenPos(ImVec2(rightAlignedX, rowStart.y));
+    const bool saveShortcut = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                              ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal);
     if (unsaved)
     {
-        // A steady selected surface marks unsaved edits without a separate status line.
-        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        // Unsaved edits promote Save to the filled accent call-to-action.
+        NextgenUi::PushPrimaryButton();
     }
-    if (ImGui::Button(saveLabel.c_str(), saveSize))
-        config->SaveIni(); // Only Config's successful persistence advances the saved snapshot.
-    if (unsaved) ImGui::PopStyleColor();
-    if (config->LastSaveFailed() && ImGui::IsItemHovered())
-        MenuText::SetTooltip("保存失败；未保存的更改仍保留，请检查文件路径及写入权限。");
-
-    NextgenUi::FooterSameLineIfFits(closeWidth, actionGap);
-
-    if (MenuText::Button("关闭"))
+    const bool savePressed = ImGui::Button(saveLabel.c_str(), saveSize);
+    if (unsaved)
     {
+        const ImVec2 bMin = ImGui::GetItemRectMin();
+        const ImVec2 bMax = ImGui::GetItemRectMax();
+        const float r = ImGui::GetFontSize() * .16f;
+        ImVec4 dotCol = NextgenUi::OnAccentText();
+        dotCol.w = 0.85f;
+        ImGui::GetWindowDrawList()->AddCircleFilled(
+            ImVec2(bMax.x - r * 2.2f, bMin.y + r * 2.2f), r, ImGui::GetColorU32(dotCol), 12);
+        NextgenUi::PopPrimaryButton();
+    }
+    if (savePressed || saveShortcut)
+    {
+        DlssNr::CommitPendingMenuEdits();
+        config->SaveIni(); // Only Config's successful persistence advances the saved snapshot.
+        HoYoShade::Editor::SavePreset();
+    }
+    if (ImGui::IsItemHovered())
+    {
+        if (config->LastSaveFailed()) MenuText::SetTooltip("保存失败；未保存的更改仍保留，请检查文件路径及写入权限。");
+        else if (const char* text = HoYoShade::Localization::PresetSaveMessage(HoYoShade::Editor::ReadPresetSave(), NextgenUi::English()))
+            ImGui::SetTooltip("%s", text);
+        else
+            ImGui::SetTooltip("%s", NextgenUi::English() ? "Save settings (Ctrl+S)" : "保存设置（Ctrl+S）");
+    }
+
+    ImGui::SameLine(0.0f, actionGap);
+
+    if (ImGui::Button(closeLabel.c_str(), closeSize))
+    {
+        DlssNr::CommitPendingMenuEdits();
         _isVisible = false;
         menuOpenRequested = false;
         menuIntentEligibleForRebuild = false;
         MenuInputPolicy::SetVisible(io, false);
 
-        _showMipmapCalcWindow = false;
         _showHudlessWindow = false;
         io.MouseDrawCursor = false;
         io.WantCaptureKeyboard = false;
@@ -8471,173 +8904,6 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
     }
 }
 
-void MenuCommon::RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags)
-{
-    auto config = ctx.config;
-    auto& io = ctx.io;
-    auto& currentFeature = ctx.currentFeature;
-
-    // Metrics window (for debug)
-    // ImGui::ShowMetricsWindow();
-
-    // Mipmap calculation window
-    if (_showMipmapCalcWindow && currentFeature != nullptr && !currentFeature->IsFrozen() && currentFeature->IsInited())
-    {
-        auto posX = (io.DisplaySize.x - 450.0f) / 2.0f;
-        auto posY = (io.DisplaySize.y - 200.0f) / 2.0f;
-
-        ImGui::SetNextWindowPos(ImVec2 { posX, posY }, ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2 { 450.0f, 200.0f }, ImGuiCond_FirstUseEver);
-
-        if (_displayWidth == 0)
-        {
-            if (config->OutputScalingEnabled.value_or_default())
-            {
-                _displayWidth = static_cast<uint32_t>(currentFeature->DisplayWidth() *
-                                                      config->OutputScalingMultiplier.value_or_default());
-            }
-            else
-            {
-                _displayWidth = currentFeature->DisplayWidth();
-            }
-
-            _renderWidth = static_cast<uint32_t>(_displayWidth / 3.0f);
-            _mipmapUpscalerQuality = 0;
-            _mipmapUpscalerRatio = 3.0f;
-            _mipBiasCalculated = log2((float) _renderWidth / (float) _displayWidth);
-        }
-
-        if (MenuText::Begin("纹理 Mipmap 偏移", nullptr, flags))
-        {
-            if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
-                ImGui::SetWindowFocus();
-
-            if (MenuText::InputScalar("显示宽度", ImGuiDataType_U32, &_displayWidth, NULL, NULL, "%u"))
-            {
-                if (_displayWidth <= 0)
-                {
-                    if (config->OutputScalingEnabled.value_or_default())
-                    {
-                        _displayWidth = static_cast<uint32_t>(currentFeature->DisplayWidth() *
-                                                              config->OutputScalingMultiplier.value_or_default());
-                    }
-                    else
-                    {
-                        _displayWidth = currentFeature->DisplayWidth();
-                    }
-                }
-
-                _renderWidth = static_cast<uint32_t>(_displayWidth / _mipmapUpscalerRatio);
-                _mipBiasCalculated = log2((float) _renderWidth / (float) _displayWidth);
-            }
-
-            const char* q[] = { "极致性能", "性能", "均衡", "质量", "超高质量", "DLAA" };
-            float fr[] = { 3.0f, 2.0f, 1.7f, 1.5f, 1.3f, 1.0f };
-            auto configQ = _mipmapUpscalerQuality;
-
-            const char* selectedQ = q[configQ];
-
-            ImGui::BeginDisabled(config->UpscaleRatioOverrideEnabled.value_or_default());
-
-            if (MenuText::BeginCombo("超分质量", selectedQ))
-            {
-                for (int n = 0; n < 6; n++)
-                {
-                    if (MenuText::Selectable(q[n], (_mipmapUpscalerQuality == n)))
-                    {
-                        _mipmapUpscalerQuality = n;
-
-                        float ov = -1.0f;
-
-                        if (config->QualityRatioOverrideEnabled.value_or_default())
-                        {
-                            switch (n)
-                            {
-                            case 0:
-                                ov = config->QualityRatio_UltraPerformance.value_or(-1.0f);
-                                break;
-
-                            case 1:
-                                ov = config->QualityRatio_Performance.value_or(-1.0f);
-                                break;
-
-                            case 2:
-                                ov = config->QualityRatio_Balanced.value_or(-1.0f);
-                                break;
-
-                            case 3:
-                                ov = config->QualityRatio_Quality.value_or(-1.0f);
-                                break;
-
-                            case 4:
-                                ov = config->QualityRatio_UltraQuality.value_or(-1.0f);
-                                break;
-                            }
-                        }
-
-                        if (ov > 0.0f)
-                            _mipmapUpscalerRatio = ov;
-                        else
-                            _mipmapUpscalerRatio = fr[n];
-
-                        _renderWidth = static_cast<uint32_t>(_displayWidth / _mipmapUpscalerRatio);
-                        _mipBiasCalculated = log2((float) _renderWidth / (float) _displayWidth);
-                    }
-                }
-
-                ImGui::EndCombo();
-            }
-
-            ImGui::EndDisabled();
-
-            auto minLimit = config->ExtendedLimits.value_or_default() ? 0.1f : 1.0f;
-            auto maxLimit = config->ExtendedLimits.value_or_default() ? 6.0f : 3.0f;
-            if (MenuText::SliderFloat("超分比例", &_mipmapUpscalerRatio, minLimit, maxLimit, "%.2f"))
-            {
-                _renderWidth = static_cast<uint32_t>(_displayWidth / _mipmapUpscalerRatio);
-                _mipBiasCalculated = log2((float) _renderWidth / (float) _displayWidth);
-            }
-
-            if (MenuText::InputScalar("渲染宽度", ImGuiDataType_U32, &_renderWidth, NULL, NULL, "%u"))
-                _mipBiasCalculated = log2((float) _renderWidth / (float) _displayWidth);
-
-            MenuText::SliderFloat("纹理 Mipmap 偏移", &_mipBiasCalculated, -15.0f, 0.0f, "%.6f");
-
-            // BOTTOM LINE
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            ImGui::SameLine();
-            ImGui::Spacing();
-
-            constexpr float spacing = 6.0f;
-            auto textSize = MenuText::CalcTextSize("使用数值");
-            textSize += MenuText::CalcTextSize("关闭");
-            textSize.x += ImGui::GetStyle().FramePadding.x * 5.0f + spacing; // 2 sides * 2 buttons + 1
-
-            float avail = ImGui::GetContentRegionAvail().x;
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - textSize.x);
-
-            if (MenuText::Button("使用数值"))
-            {
-                _mipBias = _mipBiasCalculated;
-                _showMipmapCalcWindow = false;
-            }
-
-            ImGui::SameLine(0.0f, spacing);
-
-            if (MenuText::Button("关闭"))
-                _showMipmapCalcWindow = false;
-
-            ImGui::Spacing();
-            ImGui::Separator();
-
-            ImGui::End();
-        }
-    }
-}
-
 void MenuCommon::RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags)
 {
     auto& state = ctx.state;
@@ -8655,6 +8921,7 @@ void MenuCommon::RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindo
 
         if (MenuText::Begin("去 HUD 资源", nullptr, flags))
         {
+            NextgenUi::DrawWindowShadow();
             if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
                 ImGui::SetWindowFocus();
 
@@ -8749,6 +9016,7 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     {
         float frameCnt = 0;
         frameTime = 0;
+        std::lock_guard timingLock(state.frameTimeMutex);
         for (size_t i = 299; i > 199; i--)
         {
             if (state.frameTimes[i] > 0.0)
@@ -8774,12 +9042,12 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     // Last size of the main window in pixels; zero until it has been drawn once.
     static ImVec2 lastWindowSize {};
 
-    ImVec2 wantedSize { config->MenuWidth.value_or(960.0f) * menuResScale,
-                        config->MenuHeight.value_or(680.0f) * menuResScale };
+    ImVec2 wantedSize { config->MenuWidth.value_or(1080.0f) * menuResScale,
+                        config->MenuHeight.value_or(840.0f) * menuResScale };
     // The window can't scroll, so every size it takes (first use, rescale, drag, minimum) stays on screen.
     const ImVec2 maxSize { ctx.io.DisplaySize.x > 0.0f ? ctx.io.DisplaySize.x * 0.95f : FLT_MAX,
                            ctx.io.DisplaySize.y > 0.0f ? ctx.io.DisplaySize.y * 0.95f : FLT_MAX };
-    const ImVec2 minSize { std::min(640.0f * menuResScale, maxSize.x), std::min(420.0f * menuResScale, maxSize.y) };
+    const ImVec2 minSize { std::min(640.0f * menuResScale, maxSize.x), std::min(440.0f * menuResScale, maxSize.y) };
     wantedSize.x = std::clamp(wantedSize.x, minSize.x, maxSize.x);
     wantedSize.y = std::clamp(wantedSize.y, minSize.y, maxSize.y);
     ImGui::SetNextWindowSizeConstraints(minSize, maxSize);
@@ -8823,6 +9091,12 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
 
     if (MenuText::Begin(windowTitle.c_str(), NULL, mainFlags))
     {
+        if (!_showHudlessWindow && !ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
+            ImGui::SetWindowFocus();
+        NextgenUi::DrawWindowShadow();
+
+        _selectedScale = config->MenuScale.has_value() ? ((int) (menuResScale * 10.0f)) - 4 : 0;
+
         // Remember the size (relative to Menu Scale) for Save Settings.
         const ImVec2 windowSize = ImGui::GetWindowSize();
         if (std::fabs(windowSize.x - lastWindowSize.x) > 0.5f || std::fabs(windowSize.y - lastWindowSize.y) > 0.5f)
@@ -8832,14 +9106,12 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
             config->MenuHeight = windowSize.y / menuResScale;
         }
 
-        // Header/status messages shown above the navigation and page panes.
-        RenderMainMenuHeaderMessages(ctx);
-
-        // Navigation pane and the selected page.
+        // Primary 6-tab navigation sits directly at the top of the window.
         RenderMainMenuPages(ctx);
 
-        // Diagnostics and footer actions below the page, full width.
+        // Live FPS bar and footer actions below the page, full width.
         const float footerTop = ImGui::GetCursorPosY();
+        ImGui::Separator();
         RenderMainMenuGraphs(ctx);
         RenderMainMenuBottomBar(ctx);
         mainMenuFooterHeight = ImGui::GetCursorPosY() - footerTop;
@@ -8848,7 +9120,6 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     }
 
     // Detached utility windows owned by the main menu.
-    RenderMipmapBiasWindow(ctx, flags);
     RenderHudlessResourcesWindow(ctx, flags);
 
     if (config->UseHQFont.value_or_default())
@@ -8924,6 +9195,7 @@ void RenderExposureScanIndicator(float alpha)
         lamp = ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
     }
 
+    NextgenUi::OverlayStyleScope overlayStyle;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 12.0f, vp->WorkPos.y + 12.0f),
                             ImGuiCond_Always, ImVec2(1.0f, 0.0f));
@@ -8956,7 +9228,33 @@ void RenderExposureScanIndicator(float alpha)
     ImGui::End();
 }
 
-bool MenuCommon::RenderMenu()
+void MenuCommon::RecordPhysicalFrameTiming()
+{
+    if (!_isInited)
+        return;
+
+    auto& state = State::Instance();
+    const double now = Util::MillisecondsNow();
+    double frameTime = 0.0;
+    if (Config::Instance()->OverlayMenu.value_or_default())
+    {
+        _frameCount++;
+        if (lastTime > 0.0)
+            frameTime = now - lastTime;
+        lastTime = now;
+    }
+    else
+    {
+        frameTime = lastFrameTime;
+    }
+
+    std::lock_guard timingLock(state.frameTimeMutex);
+    if (!state.frameTimes.empty())
+        state.frameTimes.pop_front();
+    state.frameTimes.push_back(frameTime);
+}
+
+bool MenuCommon::RenderMenu(bool inputSampled)
 {
     if (!_isInited)
         return false;
@@ -8966,8 +9264,10 @@ bool MenuCommon::RenderMenu()
     ctx.currentFeature = ctx.state.currentFeature;
 
     // 1) Collect timing and input state before any ImGui drawing.
-    UpdateRenderTiming(ctx);
+    UpdateRenderTiming(ctx, inputSampled);
     HandleMenuShortcuts(ctx);
+    if (nrCaptureCountdown.Tick(ctx.now, _isVisible || menuOpenRequested))
+        DlssNr::RequestCurrentOutputCapture(DlssNr::CurrentCaptureKind::RegionBurst);
     UpdateMenuInputMode(ctx);
     GuideDiagnosticsMenu::Visibility(_isVisible);
     GuideCalibrationRuntime::Tick();
@@ -8991,13 +9291,38 @@ bool MenuCommon::RenderMenu()
     ctx.menuResScale = MenuResolutionScale(ctx.io);
     RenderSplashWindow(ctx);
     RenderNotifications(ctx);
+    if (ctx.newFrame && nrCaptureCountdown.CountingDown())
+    {
+        NextgenUi::OverlayStyleScope overlayStyle;
+        const auto* viewport = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, viewport->WorkPos.y + 16.0f),
+                                ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.85f);
+        if (ImGui::Begin("###nr-capture-countdown", nullptr, ImGuiWindowFlags_NoDecoration |
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing))
+            ImGui::Text(NextgenUi::English() ? "NR capture in %d s (reopen menu to cancel)" :
+                        "NR 采样倒计时：%d 秒（打开菜单可取消）", nrCaptureCountdown.SecondsLeft(ctx.now));
+        ImGui::End();
+    }
     UpdateFrameTimeAverages(ctx);
     RenderPerformanceOverlay(ctx);
     RenderExposureScanIndicator(ctx.config->FpsOverlayAlpha.value_or_default());
 
     // 4) Draw the full settings menu last so popups and child windows keep their existing behavior.
+    grantInput.presented = false;
     RenderMainMenuWindow(ctx);
-    if(_isVisible)GuideDiagnosticsMenu::RenderHistoryWindow(ctx.config);
+    if (!grantInput.presented) grantInput.Clear();
+    if (_isVisible)
+    {
+        struct NextgenStyleActivity
+        {
+            NextgenStyleActivity() { nextgenStyleActive = true; }
+            ~NextgenStyleActivity() { nextgenStyleActive = false; }
+        } nextgenStyleActivity;
+        NextgenUi::StyleScope nextgenStyle(ctx.config->LightTheme.value_or_default());
+        GuideDiagnosticsMenu::RenderHistoryWindow(ctx.config);
+    }
 
     if (ctx.newFrame)
         ImGui::EndFrame();
@@ -9204,6 +9529,7 @@ void MenuCommon::Init(HWND InHwnd, bool isUWP)
 
                 ImFontGlyphRangesBuilder cjkBuilder;
                 cjkBuilder.AddText(cjkText.c_str());
+                HoYoShade::Localization::ForEachChineseText([&](const char* text) { cjkBuilder.AddText(text); });
                 // ImGui retains GlyphRanges by pointer; keep immutable storage alive across
                 // delayed atlas builds, renderer setup, and context recreation.
                 static const ImVector<ImWchar> cjkRanges = [&cjkBuilder]()
@@ -9277,6 +9603,8 @@ void MenuCommon::Init(HWND InHwnd, bool isUWP)
 
 void MenuCommon::Shutdown()
 {
+    nrCaptureCountdown.Cancel();
+    grantInput.Clear();
     ResetFgShortcut();
     if (!MenuCommon::_isInited)
     {
@@ -9309,6 +9637,7 @@ void MenuCommon::Shutdown()
         ImGui_ImplUwp_Shutdown();
 
     ImGui::DestroyContext();
+    MiPreviewCache::detail::Instance().ContextDestroyed();
 
     _handle = nullptr;
     _isInited = false;
@@ -9322,6 +9651,7 @@ void MenuCommon::Shutdown()
 
 void MenuCommon::HideMenu()
 {
+    DlssNr::CommitPendingMenuEdits();
     ResetFgShortcut();
     const bool revokeRequest = State::Instance().isShuttingDown || _handle == nullptr || !IsWindow(_handle);
     if (!_isVisible)
@@ -9341,7 +9671,6 @@ void MenuCommon::HideMenu()
     ImGuiIO& io = ImGui::GetIO();
     (void) io;
 
-    _showMipmapCalcWindow = false;
     _showHudlessWindow = false;
 
     io.MouseDrawCursor = _isVisible;

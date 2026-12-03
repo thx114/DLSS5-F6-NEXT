@@ -56,7 +56,7 @@ struct DescriptorHeapAllocator
     }
     void Alloc(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_desc_handle, D3D12_GPU_DESCRIPTOR_HANDLE* out_gpu_desc_handle)
     {
-        IM_ASSERT(FreeIndices.Size > 0);
+        if (FreeIndices.empty()) { *out_cpu_desc_handle = {}; *out_gpu_desc_handle = {}; return; }
         int idx = FreeIndices.back();
         FreeIndices.pop_back();
         out_cpu_desc_handle->ptr = HeapStartCpu.ptr + (idx * HeapHandleIncrement);
@@ -102,7 +102,7 @@ IMGUI_IMPL_API void     ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3
 // Explicit-slot variant: caller must prove this slot's previous GPU use complete
 // and service shared texture updates/destruction only after all slots retire.
 // The function does not rotate slots or mutate texture resources.
-IMGUI_IMPL_API bool     ImGui_ImplDX12_RenderDrawDataForSlot(ImDrawData* draw_data, ID3D12GraphicsCommandList* graphics_command_list, unsigned int frame_slot);
+IMGUI_IMPL_API bool     ImGui_ImplDX12_RenderDrawDataForSlot(ImDrawData* draw_data, ID3D12GraphicsCommandList* graphics_command_list, unsigned int frame_slot, bool* recorded_draw = nullptr);
 
 #ifndef IMGUI_DISABLE_OBSOLETE_FUNCTIONS
 // Legacy initialization API Obsoleted in 1.91.5

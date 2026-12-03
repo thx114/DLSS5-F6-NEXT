@@ -19,11 +19,13 @@ public:
     }
     void Quarantine() noexcept override { if (input) input->Quarantine(); }
 };
-inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width, uint32_t height,
-                        bool reversed) noexcept
+inline Input FromBridge(const interop::SharedInputReadRef& input, ID3D11Resource* ngxDepth, ID3D12Resource* srDepth,
+                        uint32_t width, uint32_t height,
+                        bool reversed, bool yFlipped = false) noexcept
 {
     try {
-        if (!input || !input->Current() || !input->depth) return {};
+        if (!input || !ngxDepth || !srDepth || !input->Current() ||
+            input->sourceDepth11.Get() != ngxDepth || input->depth.Get() != srDepth) return {};
         const auto desc = input->depth->GetDesc();
         // Shared simultaneous-access input decays to COMMON after the completed
         // DX11 upload batch. No state inference for an arbitrary game texture.
@@ -38,9 +40,8 @@ inline Input FromBridge(const interop::SharedInputReadRef& input, uint32_t width
         default: a.typedFormat = desc.Format; break;
         }
         a.stateKnown = a.directionKnown = true; a.reversed = reversed;
-        // NGX DX11 color/depth inputs share texture coordinates. Their common
-        // top-left origin is preserved; no camera/FOV/linearization is invented.
-        a.yFlipped = false;
+        a.sharedShaderRead = true; // Same shared resource and reader used for the copy path.
+        a.yFlipped = yFlipped;
         a.queue = input->queue.Get(); a.readyFence = input->ready.Get(); a.readyValue = input->readyValue;
         a.owner = input->stream; a.generation = input->generation; a.frame = input->frame; a.epoch = input->cacheFrame;
         a.reader = std::make_shared<BridgeReader>(input);

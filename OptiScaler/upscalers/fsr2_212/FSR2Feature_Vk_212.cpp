@@ -138,12 +138,12 @@ bool FSR2FeatureVk212::InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Paramet
     return InitFSR2(InParameters);
 }
 
-bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
 
     if (!IsInited())
-        return false;
+        return FeatureEvaluation::Failed;
 
     auto& cfg = *Config::Instance();
     const auto& ngxParams = *InParameters;
@@ -179,7 +179,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
     else
     {
         LOG_ERROR("Color not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramVelocity;
@@ -198,7 +198,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
     else
     {
         LOG_ERROR("MotionVectors not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramOutput;
@@ -217,7 +217,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
     else
     {
         LOG_ERROR("Output not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramDepth;
@@ -236,7 +236,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
     else
     {
         LOG_ERROR("Depth not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramExp = nullptr;
@@ -263,7 +263,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
             LOG_DEBUG("AutoExposure disabled but ExposureTexture is not exist, it may cause problems!!");
             State::Instance().autoExposure = true;
             State::Instance().changeBackend[Handle()->Id] = true;
-            return true;
+            return FeatureEvaluation::NoOutput;
         }
     }
 
@@ -329,7 +329,7 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
             {
                 LOG_DEBUG("Bias mask not exist and its enabled in config, it may cause problems!!");
                 Config::Instance()->DisableReactiveMask.set_volatile_value(true);
-                return true;
+                return FeatureEvaluation::NoOutput;
             }
         }
     }
@@ -389,8 +389,8 @@ bool FSR2FeatureVk212::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_P
     if (result != Fsr212::FFX_OK)
     {
         LOG_ERROR("ffxFsr2ContextDispatch error: {0}", ResultToString212(result));
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
-    return true;
+    return FeatureEvaluation::OutputRecorded;
 }

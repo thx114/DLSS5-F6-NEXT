@@ -33,8 +33,10 @@ struct Owner {
         return epoch && device && context.Get()==c && thread==GetCurrentThreadId();
     }
 };
+// OriginalReturned means the authentic physical API returned. It applies to
+// MI scene operations too; a consumed request without a draw never opens Scope.
 enum class Completion : unsigned { Abandoned, OriginalReturned, ReplacementReturned, Consumed };
-enum class Slot : unsigned { UiMask, Uid, TaaEvidence, TaaJitter, Count };
+enum class Slot : unsigned { UiMask, Uid, TaaEvidence, TaaJitter, StarRailMenuEvidence, Count };
 inline constexpr auto SlotCount=static_cast<unsigned>(Slot::Count);
 struct ShaderIdentity { uint64_t hash=0,bytes=0; };
 inline constexpr GUID ShaderIdentityKey={0xf566d101,0x4c11,0x46b3,{0xb9,0x18,0x56,0x60,0x11,0x00,0x00,0x01}};
@@ -131,6 +133,7 @@ class Scope final {
     std::array<uint64_t,SlotCount> cookies_{};
     Completion completion_=Completion::Abandoned;
 public:
+    bool Active() const noexcept {return context_!=nullptr;}
     // Lazy external predicate preserves the inactive R459 path: exactly one
     // active-mask load, with no extra legacy/internal lookup when it is zero.
     template<class External>

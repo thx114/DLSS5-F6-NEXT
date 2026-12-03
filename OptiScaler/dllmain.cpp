@@ -1,7 +1,11 @@
 #include "pch.h"
 #include <runtime/F6InputPolicy.h>
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
 #include <runtime/ModuleLifetime.h>
 #include <runtime/AsiPluginStartup.h>
+#include <mods/MiHostAvailability.h>
 #include "integration/HoYoShade.h"
 #include "dllmain.h"
 
@@ -214,6 +218,22 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
     }
 }
 
+static const wchar_t* GetAsiPluginSkipReason(std::wstring_view name)
+{
+    if (name != L"mfgunlocker.asi" && name != L"mfgunlocker-loadlate.asi")
+        return nullptr;
+
+    // The loader runs before the game has selected a device. Use the first
+    // NVIDIA hardware adapter in F6's GPU preference order for this NVIDIA-only plugin.
+    for (const auto& gpu : IdentifyGpu::getAllGpus())
+    {
+        if (gpu.vendorId == VendorId::Nvidia && !gpu.softwareAdapter)
+            return gpu.nvidiaArchInfo.architecture_id == NV_GPU_ARCHITECTURE_GB200 ?
+                       L"Blackwell NVIDIA adapter uses native DLSS frame generation" : nullptr;
+    }
+    return nullptr;
+}
+
 // Only configuration is captured in the loader callout. Scanning, LoadLibrary
 // and optional plugin exports all run on the post-attach worker.
 void LoadAsiPlugins()
@@ -230,7 +250,7 @@ void LoadAsiPlugins()
             Config::Instance()->VulkanSpoofing.set_volatile_value(false);
         if (!Config::Instance()->VulkanExtensionSpoofing.has_value())
             Config::Instance()->VulkanExtensionSpoofing.set_volatile_value(false);
-    });
+    }, GetAsiPluginSkipReason);
 }
 
 // nvapi64.dll is loaded only because the startup check below (isNvidiaViaNvapi) keeps it loaded after NvAPI_Initialize.
@@ -733,6 +753,10 @@ static void CheckWorkingMode()
     // remains installation only; signed-image preparation stays on the worker.
     const auto installD3D11Factories=[](){
         d3d11Module = GetDllNameWModule(&dx11NamesW);
+#ifdef F6_HOSTED_NEO
+        if (d3d11Module && F6Neo::Requested())
+            D3D11Hooks::Hook(d3d11Module);
+#endif
         if (Config::Instance()->OverlayMenu.value_or_default() && d3d11Module != nullptr)
         {
             LOG_DEBUG("d3d11.dll already in memory");
@@ -1681,6 +1705,8 @@ DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
     startupav::SetPhase(startupav::Phase::WorkerEntry);
     startupav::Prepare(dllModule);
     AsiPluginStartup::Initialize();
+    if (gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring()) != gimi::runtime::Game::Unknown)
+        gimi::RestoreMiAuthorization();
     const unsigned hoYoStage = static_cast<unsigned>(Config::Instance()->HoYoShadeStage.value_or_default());
     const bool hoYoEnabled = HoYoShade::ResolveEnabled(Config::Instance()->HoYoShadeEnabled.ReadObserved(), hoYoStage);
     // This existing post-attach worker is outside the loader callout. Prepare

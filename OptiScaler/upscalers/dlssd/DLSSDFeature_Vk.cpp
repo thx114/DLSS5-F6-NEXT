@@ -74,12 +74,12 @@ bool DLSSDFeatureVk::InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter
     return initResult;
 }
 
-bool DLSSDFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation DLSSDFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     if (!_moduleLoaded)
     {
         LOG_ERROR("nvngx.dll or _nvngx.dll is not loaded!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     if (NVNGXProxy::VULKAN_EvaluateFeature() != nullptr)
@@ -92,16 +92,16 @@ bool DLSSDFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
         if (nvResult != NVSDK_NGX_Result_Success)
         {
             LOG_ERROR("_EvaluateFeature result: {0:X}", (unsigned int) nvResult);
-            return false;
+            return FeatureEvaluation::Failed;
         }
     }
     else
     {
         LOG_ERROR("_EvaluateFeature is nullptr");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
-    return true;
+    return FeatureEvaluation::OutputRecorded;
 }
 
 DLSSDFeatureVk::DLSSDFeatureVk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)

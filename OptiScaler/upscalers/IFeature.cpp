@@ -102,7 +102,7 @@ void IFeature::SetInitParameters(NVSDK_NGX_Parameter* InParameters)
             LOG_DEBUG("XeFG DepthInverted: {}", Config::Instance()->FGXeFGDepthInverted.value_or_default());
             LOG_DEBUG("XeFG JitteredMV: {}", Config::Instance()->FGXeFGJitteredMV.value_or_default());
             LOG_DEBUG("XeFG HighResMV: {}", Config::Instance()->FGXeFGHighResMV.value_or_default());
-            Config::Instance()->SaveXeFG();
+            Config::Instance()->SaveXeFG(true);
         }
     }
 

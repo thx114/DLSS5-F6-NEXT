@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "NextgenUi.h"
+#include "NextgenSection.h"
 
 #include <Config.h>
 #include <State.h>
@@ -86,7 +87,7 @@ inline void RenderDiagnostics(Config* config)
     }
     const char* noData = Label("无数据", "No data");
 
-    if (ImGui::CollapsingHeader(Label("模型与运行状态###model-status-section", "Model / status###model-status-section"), ImGuiTreeNodeFlags_DefaultOpen))
+    if (NextgenSection::Header(Label("模型与运行状态###model-status-section", "Model / status###model-status-section"), ImGuiTreeNodeFlags_DefaultOpen))
     {
         if (BeginReadings("model-status"))
         {
@@ -139,7 +140,7 @@ inline void RenderDiagnostics(Config* config)
         }
     }
 
-    if (ImGui::CollapsingHeader(Label("细节复用###detail-reuse-section", "Detail reuse###detail-reuse-section"), ImGuiTreeNodeFlags_DefaultOpen))
+    if (NextgenSection::Header(Label("细节复用###detail-reuse-section", "Detail reuse###detail-reuse-section"), ImGuiTreeNodeFlags_DefaultOpen))
     {
         const bool countsAvailable = ready && reuseEnabled &&
                                      (reuse.full != 0 || reuse.reused != 0 || reuse.fallback != 0);
@@ -164,7 +165,7 @@ inline void RenderDiagnostics(Config* config)
                                       "Counts are F6's published cumulative recording-side values. Fallback means a planned reuse became a full run; these are not GPU completion or FG presentation counts."));
     }
 
-    if (ImGui::CollapsingHeader(Label("GPU 时间与范围###gpu-timing-section", "GPU timing / scope###gpu-timing-section"), ImGuiTreeNodeFlags_DefaultOpen))
+    if (NextgenSection::Header(Label("GPU 时间与范围###gpu-timing-section", "GPU timing / scope###gpu-timing-section"), ImGuiTreeNodeFlags_DefaultOpen))
     {
         if (BeginReadings("gpu-timing"))
         {

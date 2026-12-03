@@ -5,12 +5,14 @@
 #include <inputs/BeforeSrInput.h>
 #include "TaaAutoDx11.h"
 #include "TaaDeliveryPolicy.h"
+#include "TaaFrameTiming.h"
 #include "TaaTemporalEvidenceDx11.h"
 #include <inputs/F6EvalReceiptV1.h>
 #include <inputs/NVNGX_DLSS.h>
 #include <NVNGX_Parameter.h>
 #include <native/DepthFinderCore.h>
 #include <resource_tracking/DrawObservation_Dx11.h>
+#include <with_dx12/with_dx12.h>
 #include <Util.h>
 #include <fstream>
 #include <mutex>
@@ -160,10 +162,16 @@ void ProjectionBefore(ID3D11DeviceContext* context,const DrawObservationDx11::Dr
             const auto& d=projectionJitter.PackedDiagnostics();
             LOG_INFO("TAA packed projection rejected: owner_frame={} owner_epoch={} revision={} calls={} reason={} "
                      "examined={} render={}x{} cb_write={} cb_epoch={} dot={} norms={},{},{} "
-                     "depth_ab={},{} near_far={},{} product_error={} raster_error={} offset={},{}",
+                     "depth_ab={},{} near_far={},{} product_error={} raster_error={} offset={},{} "
+                     "product_relative={} raster_relative={} raster_examined={}",
                      owner.frame,owner.epoch,wanted->revision,projectionJitter.Calls(),projectionJitter.Error(),
                      d.examined,d.width,d.height,d.writeSerial,d.constantEpoch,d.offAxisDot,d.normX,d.normY,d.normW,
-                     d.depthA,d.depthB,d.nearPlane,d.farPlane,d.productError,d.rasterError,d.offsetX,d.offsetY);
+                     d.depthA,d.depthB,d.nearPlane,d.farPlane,d.productError,d.rasterError,d.offsetX,d.offsetY,
+                     d.productRelativeError,d.rasterRelativeError,d.rasterExamined);
+            if(d.examined)for(unsigned row=0;row<4;++row)
+                LOG_INFO("TAA packed projection matrices: owner_frame={} cb_write={} row={} current={},{},{},{} inverse={},{},{},{}",
+                         owner.frame,d.writeSerial,row,d.current[row][0],d.current[row][1],d.current[row][2],d.current[row][3],
+                         d.inverse[row][0],d.inverse[row][1],d.inverse[row][2],d.inverse[row][3]);
         }
     }catch(...){projectionJitter.Reset();cookie=0;}
 }
@@ -207,7 +215,8 @@ struct Session {
     NVSDK_NGX_Handle* handle=nullptr;
     std::vector<std::tuple<uint64_t,uint64_t,std::string>> consumerEvidence;
     unsigned consumerEvidenceAttempts=0;
-    uint64_t revision=0,lastAttempt=0,lastEvaluatedSource=0,lastDeliveredSource=0;
+    uint64_t revision=0,lastAttempt=0;
+    FrameTiming frameTiming;
     unsigned featureFlags=0;
     static unsigned CreateFlags(const Profile& profile) {
         return NVSDK_NGX_DLSS_Feature_Flags_AutoExposure|NVSDK_NGX_DLSS_Feature_Flags_MVLowRes|
@@ -243,7 +252,6 @@ struct Session {
         // Releasing here would race the just-recorded input copies.
         if(!PrepareLayout(frame.renderWidth,frame.renderHeight,frame.outputWidth,frame.outputHeight,desc.Format))return false;
         if(handle&&featureFlags!=CreateFlags(profile)){rebuild=true;return false;}
-        const bool reset=frame.reset||!handle;
         native::SyntheticUpscalerCallScope synthetic;
         if (!handle) {
             if (!NgxInput::AttachTaaDx11Input(device.Get())) return false;
@@ -261,8 +269,15 @@ struct Session {
             if (NVSDK_NGX_D3D11_CreateFeature(context.Get(),NVSDK_NGX_Feature_SuperSampling,parameters.get(),&created)!=NVSDK_NGX_Result_Success || !created) return false;
             stableHandle=*created;handle=&stableHandle;featureFlags=flags;
             width=frame.renderWidth;height=frame.renderHeight;outWidth=frame.outputWidth;outHeight=frame.outputHeight;format=desc.Format;
+            frameTiming={};
         }
+        // Provider creation can take longer than the pause threshold on its own.
+        const auto timing=frameTiming.Measure(sourceFrame,profile);
+        const bool reset=timing.reset;
         auto& p=*parameters;
+        input_camera::Write(p,frame.camera,profile.depthInverted,
+            {OptiKeys::FSR_NearPlane,OptiKeys::FSR_FarPlane,OptiKeys::FSR_CameraFovVertical,
+             OptiKeys::FSR_ViewSpaceToMetersFactor});
         p.Set(NVSDK_NGX_Parameter_Color,static_cast<ID3D11Resource*>(frame.color));
         p.Set(NVSDK_NGX_Parameter_Depth,static_cast<ID3D11Resource*>(frame.depth));
         p.Set(NVSDK_NGX_Parameter_MotionVectors,static_cast<ID3D11Resource*>(frame.motion));
@@ -270,6 +285,7 @@ struct Session {
         p.Set(NVSDK_NGX_Parameter_Jitter_Offset_X,frame.jitterX);p.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y,frame.jitterY);
         p.Set(NVSDK_NGX_Parameter_MV_Scale_X,1.0f);p.Set(NVSDK_NGX_Parameter_MV_Scale_Y,1.0f);
         p.Set(NVSDK_NGX_Parameter_Reset,reset?1u:0u);
+        p.Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec,timing.deltaMs);
         p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,frame.renderWidth);
         p.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,frame.renderHeight);
         p.Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure,1.0f);p.Set(NVSDK_NGX_Parameter_Sharpness,0.0f);
@@ -278,7 +294,7 @@ struct Session {
         neo::ngx::F6EvalReceiptV1 receipt;
         source_output::Scope sourceCall({reinterpret_cast<uintptr_t>(context.Get()),reinterpret_cast<uintptr_t>(&p),
             reinterpret_cast<uintptr_t>(frame.color),reinterpret_cast<uintptr_t>(frame.depth),
-            reinterpret_cast<uintptr_t>(frame.motion),reinterpret_cast<uintptr_t>(frame.output),handle->Id,id});
+            reinterpret_cast<uintptr_t>(frame.motion),reinterpret_cast<uintptr_t>(frame.output),handle->Id,id}, frame.sharedInputs);
         State::Instance().setInputApiName=ApiUpscalerInput::TAA_DX11;
         interop::BeforeSrInput input;
         input.query=interop::BeforeSrQuery::Matched;input.origin=interop::SrInputOrigin::Taa;
@@ -300,10 +316,12 @@ struct Session {
         const bool current=result==NVSDK_NGX_Result_Success &&
             neo::ngx::f6_output_status(receipt,id,handle,context.Get(),frame.output)==neo::ngx::F6OutputStatus::current_output_ordered;
         if(current) {
-            lastEvaluatedSource=sourceFrame;
+            frameTiming.Accept(timing);
             if(reset||sourceFrame<=4||sourceFrame%300==0)
-                LOG_INFO("TAA continuity: source_frame={} feature={} reset={} render={}x{} output={}x{} current=true",
-                    sourceFrame,stableHandle.Id,reset,frame.renderWidth,frame.renderHeight,frame.outputWidth,frame.outputHeight);
+                LOG_INFO("TAA continuity: source_frame={} feature={} reset={} render={}x{} output={}x{} current=true "
+                         "sr_hdr_requested={} sr_hdr_declared={} color_view={} input_delta_ms={}",
+                    sourceFrame,stableHandle.Id,reset,frame.renderWidth,frame.renderHeight,frame.outputWidth,frame.outputHeight,
+                    profile.hdr,profile.hdrDeclared,unsigned(frame.colorView),timing.deltaMs);
         }
         return current;
     }
@@ -700,7 +718,9 @@ Scope::Scope(ID3D11DeviceContext* context,const Invocation& call,bool eligible) 
             auto& slot=session.passes[index];
             if (!slot) slot=std::make_unique<PassDx11>(session.device.Get(),context);
             if (!slot->Idle() || (session.chains[index]&&!session.chains[index]->Idle())) continue;
-            if (!slot->Begin(*r.activeProfile,call,!session.lastEvaluatedSource || session.lastEvaluatedSource+1!=r.present,{projectionJitter.Current(),wanted->revision})) {
+            auto* sharingDevice = source_output::Selected(true) ? WithDx12::GetD3D12Device() : nullptr;
+            if (!slot->Begin(*r.activeProfile,call,{projectionJitter.Current(),wanted->revision},sharingDevice,
+                sharingDevice && Config::Instance()->DontUseNTShared.value_or_default())) {
                 Detail(r,slot->Error());return;
             }
             tx->pass=slot.get();tx->session=r.session;tx->wanted=wanted;tx->profile=*r.activeProfile;transaction_=std::move(tx);return;
@@ -745,7 +765,7 @@ void Scope::Returned() noexcept {
         }
         ++r.status.evaluations;
         const bool ran=tx.pass->Finish([&](const Frame& frame){return tx.session->Evaluate(frame,tx.profile,r.present);});
-        if (ran) {++r.status.outputs;tx.session->lastDeliveredSource=r.present;Detail(r,"Current TAA inputs evaluated and copied back");if(observe)trackConsumer(true);}
+        if (ran) {++r.status.outputs;Detail(r,"Current TAA inputs evaluated and copied back");if(observe)trackConsumer(true);}
         else Detail(r,tx.pass->Error());
         if (tx.session->rebuild && r.session==tx.session) {++r.generation;r.retiring.push_back(std::move(r.session));}
         if (r.status.evaluations<=4 || r.status.evaluations%300==0)
@@ -846,7 +866,7 @@ void ConsumerScope::Returned() noexcept {
             tx.session->CancelPending("consumer route observed",true);
         }
         if(delivered) {
-            ++r.status.outputs;tx.session->lastDeliveredSource=r.present;
+            ++r.status.outputs;
             const auto& frame=tx.session->passes[pending.slot]->FrozenFrame();
             if(r.status.outputs<=4||r.status.outputs%300==0)
                 LOG_INFO("TAA consumer delivered: render={}x{} output={}x{} replay_nodes={} attempts={} current_outputs={} owner_frame={} physical_returned=true",

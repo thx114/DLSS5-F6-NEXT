@@ -153,6 +153,72 @@ bool MouseStage(const std::string& filename, bool pixel, ComPtr<ID3DBlob>& bytes
     return SUCCEEDED(D3DCompile(text.data(), text.size(), filename.c_str(), macros, nullptr, "main",
         pixel ? "ps_5_0" : "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytes, &errors)) && bytes && MouseReflection(*bytes.Get(), pixel);
 }
+
+bool BackbufferStage(const std::filesystem::path& path, bool pixel, std::size_t& total, ComPtr<ID3DBlob>& bytes)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size > 1024 * 1024 || total + size > 8 * 1024 * 1024) return false;
+    std::string source(static_cast<std::size_t>(size), '\0'); file.seekg(0);
+    if (!file.read(source.data(), size) || file.peek() != std::char_traits<char>::eof()) return false;
+    total += source.size();
+    const D3D_SHADER_MACRO macros[] = {{pixel ? "PIXEL_SHADER" : "VERTEX_SHADER", "1"}, {nullptr, nullptr}};
+    ComPtr<ID3DBlob> errors;
+    if (FAILED(D3DCompile(source.data(), source.size(), PathUtf8(path).c_str(), macros, nullptr, "main",
+        pixel ? "ps_5_0" : "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytes, &errors))) return false;
+    ComPtr<ID3D11ShaderReflection> reflection;
+    D3D11_SHADER_DESC desc{};
+    if (FAILED(D3DReflect(bytes->GetBufferPointer(), bytes->GetBufferSize(), IID_PPV_ARGS(&reflection))) ||
+        FAILED(reflection->GetDesc(&desc)) || reflection->GetNumInterfaceSlots() || desc.ConstantBuffers) return false;
+    for (UINT index = 0; index < desc.BoundResources; ++index)
+    {
+        D3D11_SHADER_INPUT_BIND_DESC input{};
+        if (FAILED(reflection->GetResourceBindingDesc(index, &input)) || input.Type != D3D_SIT_TEXTURE ||
+            input.ReturnType != D3D_RETURN_TYPE_FLOAT || input.BindCount != 1 ||
+            !((input.BindPoint == IniParameterRegister && input.Dimension == D3D_SRV_DIMENSION_TEXTURE1D) ||
+              (pixel && input.BindPoint == 100 && input.Dimension == D3D_SRV_DIMENSION_TEXTURE2D))) return false;
+    }
+    D3D11_SIGNATURE_PARAMETER_DESC signature{};
+    if (pixel) return desc.OutputParameters == 1 && SUCCEEDED(reflection->GetOutputParameterDesc(0, &signature)) &&
+        signature.SystemValueType == D3D_NAME_TARGET && signature.SemanticIndex == 0 && signature.ComponentType == D3D_REGISTER_COMPONENT_FLOAT32;
+    return desc.InputParameters == 1 && SUCCEEDED(reflection->GetInputParameterDesc(0, &signature)) &&
+        signature.SystemValueType == D3D_NAME_VERTEX_ID && signature.ComponentType == D3D_REGISTER_COMPONENT_UINT32;
+}
+
+bool BackbufferLink(ID3DBlob& vertex, ID3DBlob& pixel)
+{
+    ComPtr<ID3D11ShaderReflection> producer, consumer;
+    D3D11_SHADER_DESC vertexDesc{}, pixelDesc{};
+    if (FAILED(D3DReflect(vertex.GetBufferPointer(),vertex.GetBufferSize(),IID_PPV_ARGS(&producer))) ||
+        FAILED(D3DReflect(pixel.GetBufferPointer(),pixel.GetBufferSize(),IID_PPV_ARGS(&consumer))) ||
+        FAILED(producer->GetDesc(&vertexDesc)) || FAILED(consumer->GetDesc(&pixelDesc))) return false;
+    bool hasPosition = false;
+    for (UINT output = 0; output < vertexDesc.OutputParameters; ++output)
+    {
+        D3D11_SIGNATURE_PARAMETER_DESC signature{};
+        if (FAILED(producer->GetOutputParameterDesc(output, &signature))) return false;
+        hasPosition |= signature.SystemValueType == D3D_NAME_POSITION && signature.Mask == 15 &&
+            signature.ComponentType == D3D_REGISTER_COMPONENT_FLOAT32;
+    }
+    for (UINT input = 0; input < pixelDesc.InputParameters; ++input)
+    {
+        D3D11_SIGNATURE_PARAMETER_DESC read{};
+        if (FAILED(consumer->GetInputParameterDesc(input, &read))) return false;
+        if (!read.ReadWriteMask || read.SystemValueType == D3D_NAME_IS_FRONT_FACE || read.SystemValueType == D3D_NAME_PRIMITIVE_ID ||
+            read.SystemValueType == D3D_NAME_SAMPLE_INDEX || read.SystemValueType == D3D_NAME_COVERAGE) continue;
+        bool linked = false;
+        for (UINT output = 0; output < vertexDesc.OutputParameters && !linked; ++output)
+        {
+            D3D11_SIGNATURE_PARAMETER_DESC written{};
+            if (FAILED(producer->GetOutputParameterDesc(output, &written))) return false;
+            linked = written.Register == read.Register && written.SemanticIndex == read.SemanticIndex &&
+                written.SystemValueType == read.SystemValueType && written.ComponentType == read.ComponentType &&
+                !(read.ReadWriteMask & ~written.Mask) && !_stricmp(written.SemanticName, read.SemanticName);
+        }
+        if (!linked) return false;
+    }
+    return hasPosition;
+}
 } // namespace
 
 std::shared_ptr<const DebugOverlayLibrary> CreateDebugOverlayLibrary(
@@ -193,11 +259,20 @@ std::shared_ptr<const DebugOverlayLibrary> CreateDebugOverlayLibrary(
                 FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &stages.ps)))
                 throw std::runtime_error("Mouse real shader creation failed");
         }
-        if (!library->mouseStages.empty())
+        for (const auto& spec : library->plan->BackbufferShaders())
+        {
+            ComPtr<ID3DBlob> vertex, pixel;
+            auto& stages = library->backbufferStages.emplace_back();
+            if (!BackbufferStage(spec.vertex, false, total, vertex) || !BackbufferStage(spec.pixel, true, total, pixel) || !BackbufferLink(*vertex.Get(), *pixel.Get()) ||
+                FAILED(device->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &stages.vs)) ||
+                FAILED(device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &stages.ps)))
+            { diagnostics.push_back({DiagnosticCode::Unsupported, spec.source, "Backbuffer VS/PS compile, reflected bindings, or device creation failed"}); return {}; }
+        }
+        if (!library->mouseStages.empty() || !library->backbufferStages.empty())
         {
             D3D11_RASTERIZER_DESC raster{}; raster.FillMode = D3D11_FILL_SOLID;
             raster.CullMode = D3D11_CULL_NONE; raster.DepthClipEnable = TRUE;
-            if (FAILED(device->CreateRasterizerState(&raster, &library->mouseRaster)))
+            if (FAILED(device->CreateRasterizerState(&raster, &library->stripRaster)))
                 throw std::runtime_error("Mouse raster creation failed");
             for (unsigned n = 0; n < 2; ++n)
             {
@@ -208,7 +283,7 @@ std::shared_ptr<const DebugOverlayLibrary> CreateDebugOverlayLibrary(
                 rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlendAlpha = D3D11_BLEND_ZERO;
                 rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
                 for (unsigned i = 1; i < 8; ++i) blend.RenderTarget[i] = rt;
-                if (FAILED(device->CreateBlendState(&blend, &library->mouseBlend[n])))
+                if (FAILED(device->CreateBlendState(&blend, &library->stripBlend[n])))
                     throw std::runtime_error("Mouse blend creation failed");
             }
         }

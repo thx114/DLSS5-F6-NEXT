@@ -41,6 +41,10 @@ struct Frame : DlssNrDetailReuse::HostFrame
     std::array<uint64_t, 8> exposureContract {};
     std::array<unsigned char, kEncodedContractBytes> encodedTransform {};
     bool exposureContractKnown = false;
+    bool sceneDomain = false; // independent history after exposure-restoring resolve
+    bool cameraFitDepth = false;
+    bool legacyGenshinScene = false;
+    ID3D12Resource* sceneOutput = nullptr; // current resolved output, UAV at entry/exit
     // Model-only scene-depth layout belongs to the model answer contract.
     // The separate versioned sceneGuideContract can admit a conditional geometry
     // veto; neither contract promotes scene depth to general picture-depth.
@@ -1339,6 +1343,7 @@ Plan BeforeModel(const Frame& f)
 void CaptureContribution(const Frame& f, ID3D12Resource* fresh, ID3D12Resource* fused,
                          uint64_t source = publishedOrdinal, bool available = decision.historyUsable)
 {
+    if(zzzFinishedHistoryPreview)return;
     GuideCapture::SampleToken previewToken;
     const bool preview=GuideCapture::HistoryDebugView()==0&&GuideCapture::TryBeginSample(GuideCapture::Stream::History,previewToken);
     const bool offline=GuideCapture::OfflineSampleDue(GuideCapture::Stream::History);

@@ -4,6 +4,7 @@
 #include "TaaConstantBuffer.h"
 #include "TaaProjectionJitterDx11.h"
 #include "TaaDepthStencilDx11.h"
+#include "TaaSharedInputsDx11.h"
 #include <d3d11_1.h>
 #include <runtime/Dx11ContextState.h>
 #include <d3dcompiler.h>
@@ -22,10 +23,12 @@ struct Frame {
     ID3D11Texture2D *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
     unsigned renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0;
     float jitterX = 0, jitterY = 0;
-    bool reset = true;
+    std::optional<input_camera::Perspective> camera;
+    uint64_t cameraFrame=0,cameraEpoch=0,cameraWriteSerial=0;
     ID3D11Texture2D* sourceColor = nullptr;
     DXGI_FORMAT colorStorage = DXGI_FORMAT_UNKNOWN, colorView = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT sourceStorage = DXGI_FORMAT_UNKNOWN, sourceView = DXGI_FORMAT_UNKNOWN;
+    SharedInputsDx11* sharedInputs = nullptr;
 };
 using dx11::ContextStateGuard;
 inline constexpr char GuideShader[] = R"(
@@ -58,7 +61,7 @@ cbuffer Settings : register(b0) { uint width, height, encoding, sampling; float2
 // existing SR pipeline, and only a proven current output authorizes copyback.
 class PassDx11 final {
     struct Input {
-        ComPtr<ID3D11Texture2D> source, snapshot;
+        ComPtr<ID3D11Texture2D> source;
         ComPtr<ID3D11ShaderResourceView> view;
         D3D11_TEXTURE2D_DESC desc{};
         D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -70,8 +73,11 @@ class PassDx11 final {
     ComPtr<ID3D11Query> done_;
     ComPtr<ID3D11ComputeShader> convert_;
     ComPtr<ID3D11Buffer> settings_;
-    ComPtr<ID3D11Texture2D> depth_, motion_, output_, target_;
+    ComPtr<ID3D11Texture2D> color_, depth_, motion_, output_, target_;
     ComPtr<ID3D11UnorderedAccessView> depthUav_, motionUav_;
+    SharedInputsDx11 sharedInputs_;
+    ComPtr<ID3D12Device> sharingDevice_;
+    bool shareInputs_ = false, legacyOnly_ = false;
     std::array<Input,3> input_;
     D3D11_TEXTURE2D_DESC targetDesc_{};
     DXGI_FORMAT targetFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -100,6 +106,7 @@ class PassDx11 final {
         ComPtr<ID3D11Resource> resource; view->GetResource(&resource);
         if (FAILED(resource.As(&out.source))) return Fail("input is not a 2D texture");
         out.source->GetDesc(&out.desc);
+        out.view = std::move(view); // retain the exact typed source view for Begin
         if (out.srv.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D || out.srv.Texture2D.MostDetailedMip ||
             out.desc.MipLevels!=1 || out.desc.ArraySize!=1 || out.desc.SampleDesc.Count!=1)
             return Fail("only full, single-sample, mip-0 2D inputs are supported");
@@ -181,7 +188,12 @@ class PassDx11 final {
         if(profile_.jitterSource==JitterSource::MotionProjection) {
             if(!jitter.sample||!jitter.sample->Matches(context_.Get(),jitter.revision,input_[2].source.Get(),input_[1].source.Get(),frame_.renderWidth,frame_.renderHeight,input_[2].srv.Format))
                 return Fail("waiting for same-frame raster projection jitter");
-            frame_.jitterX=jitter.sample->offset.x;frame_.jitterY=jitter.sample->offset.y;return true;
+            frame_.jitterX=jitter.sample->offset.x;frame_.jitterY=jitter.sample->offset.y;
+            if(jitter.sample->camera&&jitter.sample->camera->depthInverted==profile_.depthInverted) {
+                frame_.camera=jitter.sample->camera;frame_.cameraFrame=jitter.sample->frame;
+                frame_.cameraEpoch=jitter.sample->epoch;frame_.cameraWriteSerial=jitter.sample->writeSerial;
+            }
+            return true;
         }
         ComPtr<ID3D11Buffer> buffer; UINT first=0,count=0;
         if (profile_.stage==Stage::Pixel) context1_->PSGetConstantBuffers1(profile_.jitterSlot,1,&buffer,&first,&count);
@@ -197,15 +209,29 @@ class PassDx11 final {
         frame_.jitterX=x; frame_.jitterY=y; return true;
     }
     bool Allocate() {
-        for (auto& input : input_) {
-            auto d=input.desc; d.BindFlags=D3D11_BIND_SHADER_RESOURCE; d.Usage=D3D11_USAGE_DEFAULT; d.CPUAccessFlags=d.MiscFlags=0;
-            if (&input==&input_[0]) d.Format=input.srv.Format; // NGX receives a typed color resource
-            if (FAILED(device_->CreateTexture2D(&d,nullptr,&input.snapshot)) ||
-                FAILED(device_->CreateShaderResourceView(input.snapshot.Get(),&input.srv,&input.view))) return Fail("input snapshot allocation failed");
+        auto colorDesc=input_[0].desc;
+        colorDesc.BindFlags=D3D11_BIND_SHADER_RESOURCE; colorDesc.Usage=D3D11_USAGE_DEFAULT;
+        colorDesc.CPUAccessFlags=colorDesc.MiscFlags=0;
+        colorDesc.Format=input_[0].srv.Format; // NGX receives typed color storage
+        shareInputs_ = sharedInputs_.Create(device_.Get(),sharingDevice_.Get(),colorDesc,legacyOnly_);
+        const auto makeGuideViews = [&] {
+            return SUCCEEDED(device_->CreateUnorderedAccessView(depth_.Get(),nullptr,&depthUav_)) &&
+                SUCCEEDED(device_->CreateUnorderedAccessView(motion_.Get(),nullptr,&motionUav_));
+        };
+        if (shareInputs_) {
+            color_ = sharedInputs_[SharedInputsDx11::Color].producer;
+            depth_ = sharedInputs_[SharedInputsDx11::Depth].producer;
+            motion_ = sharedInputs_[SharedInputsDx11::Motion].producer;
+            shareInputs_ = makeGuideViews();
         }
-        if (!Texture(depth_,frame_.renderWidth,frame_.renderHeight,DXGI_FORMAT_R32_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS) ||
-            !Texture(motion_,frame_.renderWidth,frame_.renderHeight,DXGI_FORMAT_R32G32_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS) ||
-            FAILED(device_->CreateUnorderedAccessView(depth_.Get(),nullptr,&depthUav_)) || FAILED(device_->CreateUnorderedAccessView(motion_.Get(),nullptr,&motionUav_))) return Fail("guide allocation failed");
+        if (!shareInputs_) {
+            sharedInputs_ = {};
+            color_.Reset(); depth_.Reset(); motion_.Reset(); depthUav_.Reset(); motionUav_.Reset();
+            if (FAILED(device_->CreateTexture2D(&colorDesc,nullptr,&color_))) return Fail("color snapshot allocation failed");
+            if (!Texture(depth_,frame_.renderWidth,frame_.renderHeight,DXGI_FORMAT_R32_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS) ||
+                !Texture(motion_,frame_.renderWidth,frame_.renderHeight,DXGI_FORMAT_R32G32_FLOAT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS) ||
+                !makeGuideViews()) return Fail("guide allocation failed");
+        }
         auto outputFormat=targetFormat_;
         if (outputFormat==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) outputFormat=DXGI_FORMAT_R8G8B8A8_UNORM;
         if (outputFormat==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) outputFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -221,7 +247,7 @@ public:
     PassDx11(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device),context_(context) {}
     const std::string& Error() const { return error_; }
     bool Idle() {
-        if (recording_) return false;
+        if (recording_ || sharedInputs_.Quarantined()) return false;
         if (!submitted_) return true;
         BOOL completed=FALSE;
         if (context_->GetData(done_.Get(),&completed,sizeof(completed),D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK || !completed) return false;
@@ -240,11 +266,11 @@ public:
         if (!ReadJitter(jitter)) return false;
         return true;
     }
-    bool Begin(const Profile& profile, const Invocation& call, bool reset,jitter::Input jitter={}) {
+    bool Begin(const Profile& profile, const Invocation& call, jitter::Input jitter={},
+               ID3D12Device* sharingDevice=nullptr, bool legacyOnly=false) {
         if (!Idle()) return Fail("TAA input still in GPU use");
         // Replace source references only after the slot's actual event retires.
         if (!Probe(profile,call,jitter)) return false;
-        frame_.reset=reset;
         if (!workState_) {
             ComPtr<ID3D11Device1> device1; const D3D_FEATURE_LEVEL level=device_->GetFeatureLevel(); D3D_FEATURE_LEVEL chosen{};
             if (FAILED(device_.As(&device1)) || FAILED(device1->CreateDeviceContextState(0,&level,1,D3D11_SDK_VERSION,__uuidof(ID3D11Device),&chosen,&workState_))) return Fail("full D3D11 state isolation unavailable");
@@ -256,21 +282,42 @@ public:
             D3D11_BUFFER_DESC d{}; d.ByteWidth=32; d.Usage=D3D11_USAGE_DEFAULT; d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             if (FAILED(device_->CreateBuffer(&d,nullptr,&settings_))) return Fail("TAA guide settings allocation failed");
         }
-        bool changed=!allocated_ || madeTarget_.Width!=targetDesc_.Width || madeTarget_.Height!=targetDesc_.Height || madeTargetFormat_!=targetFormat_;
+        bool changed=!allocated_ || madeTarget_.Width!=targetDesc_.Width || madeTarget_.Height!=targetDesc_.Height ||
+            madeTargetFormat_!=targetFormat_ || sharingDevice_.Get()!=sharingDevice || legacyOnly_!=legacyOnly;
         for (unsigned i=0;i<3;++i) changed|=madeInputs_[i].Width!=input_[i].desc.Width || madeInputs_[i].Height!=input_[i].desc.Height || madeInputs_[i].Format!=input_[i].desc.Format || madeFormats_[i]!=input_[i].srv.Format;
         if (changed) {
             allocated_=false;
-            for (auto& input:input_) { input.snapshot.Reset(); input.view.Reset(); }
+            color_.Reset();
             output_.Reset();depth_.Reset();motion_.Reset();depthUav_.Reset();motionUav_.Reset();
+            sharedInputs_ = {};
+            sharingDevice_ = sharingDevice;
+            legacyOnly_ = legacyOnly;
             if (!Allocate()) return false;
         }
         if (!done_) { D3D11_QUERY_DESC d{D3D11_QUERY_EVENT,0}; if (FAILED(device_->CreateQuery(&d,&done_))) return Fail("TAA completion query creation failed"); }
-        frame_.color=input_[0].snapshot.Get();frame_.depth=depth_.Get();frame_.motion=motion_.Get();frame_.output=output_.Get();
+        frame_.color=color_.Get();frame_.depth=depth_.Get();frame_.motion=motion_.Get();frame_.output=output_.Get();
+        frame_.sharedInputs = shareInputs_ ? &sharedInputs_ : nullptr;
         frame_.sourceColor=input_[0].source.Get();
         frame_.colorStorage=frame_.colorView=input_[0].srv.Format;
         frame_.sourceStorage=input_[0].desc.Format;frame_.sourceView=input_[0].srv.Format;
         recording_=true;
-        for (auto& input:input_) context_->CopyResource(input.snapshot.Get(),input.source.Get());
+        {
+            ContextStateGuard state(context1_.Get(),workState_.Get());
+            context_->CopyResource(color_.Get(),input_[0].source.Get());
+            // Freeze and normalize the original guides in one dispatch BEFORE
+            // the game can overwrite them. No intermediate depth/MV snapshots.
+            struct Settings { UINT width,height,encoding,unused; float scaleX,scaleY,pad[2]; } settings{
+                frame_.renderWidth,frame_.renderHeight,profile_.encoding==Encoding::SignedSquare?1u:0u,profile_.motionSampling==MotionSampling::NearestDepth5Max?1u:0u,
+                PixelScale(profile_.motionUnits,frame_.renderWidth,profile_.motionScaleX),
+                PixelScale(profile_.motionUnits,frame_.renderHeight,profile_.motionScaleY),{0,0}};
+            context_->UpdateSubresource(settings_.Get(),0,nullptr,&settings,0,0);
+            ID3D11ShaderResourceView* srvs[]{input_[1].view.Get(),input_[2].view.Get()};
+            ID3D11UnorderedAccessView* uavs[]{depthUav_.Get(),motionUav_.Get()}; ID3D11Buffer* cb=settings_.Get();
+            context_->CSSetShader(convert_.Get(),nullptr,0);context_->CSSetShaderResources(0,2,srvs);
+            context_->CSSetUnorderedAccessViews(0,2,uavs,nullptr);context_->CSSetConstantBuffers(0,1,&cb);
+            context_->Dispatch((frame_.renderWidth+7)/8,(frame_.renderHeight+7)/8,1);
+            context_->ClearState();
+        }
         error_.clear(); return true;
     }
     using Evaluate = std::function<bool(const Frame&)>;
@@ -292,17 +339,6 @@ public:
         bool currentOutput=false;
         {
             ContextStateGuard state(context1_.Get(),workState_.Get());
-            struct Settings { UINT width,height,encoding,unused; float scaleX,scaleY,pad[2]; } settings{
-                frame_.renderWidth,frame_.renderHeight,profile_.encoding==Encoding::SignedSquare?1u:0u,profile_.motionSampling==MotionSampling::NearestDepth5Max?1u:0u,
-                PixelScale(profile_.motionUnits,frame_.renderWidth,profile_.motionScaleX),
-                PixelScale(profile_.motionUnits,frame_.renderHeight,profile_.motionScaleY),{0,0}};
-            context_->UpdateSubresource(settings_.Get(),0,nullptr,&settings,0,0);
-            ID3D11ShaderResourceView* srvs[]{input_[1].view.Get(),input_[2].view.Get()};
-            ID3D11UnorderedAccessView* uavs[]{depthUav_.Get(),motionUav_.Get()}; ID3D11Buffer* cb=settings_.Get();
-            context_->CSSetShader(convert_.Get(),nullptr,0);context_->CSSetShaderResources(0,2,srvs);
-            context_->CSSetUnorderedAccessViews(0,2,uavs,nullptr);context_->CSSetConstantBuffers(0,1,&cb);
-            context_->Dispatch((frame_.renderWidth+7)/8,(frame_.renderHeight+7)/8,1);
-            context_->ClearState();
             currentOutput=evaluate(frame_);
             context_->ClearState();
             if (currentOutput && copyBack) context_->CopyResource(target_.Get(),output_.Get());

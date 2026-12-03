@@ -11,11 +11,15 @@ struct Key
     uint64_t epoch = 0;
     unsigned long thread = 0;
 };
-inline bool Matches(const Key& owner, const Key& caller) noexcept
+inline bool MatchesOrderedCopyScope(const Key& owner, const Key& caller) noexcept
 {
-    return owner.child && owner.producer && owner.consumer && owner.epoch && owner.epoch != UINT64_MAX &&
+    return owner.child && owner.producer && owner.consumer && owner.epoch != UINT64_MAX &&
         owner.thread && owner.child == caller.child && owner.producer == caller.producer &&
         owner.consumer == caller.consumer && owner.epoch == caller.epoch && owner.thread == caller.thread;
+}
+inline bool Matches(const Key& owner, const Key& caller) noexcept
+{
+    return owner.epoch && MatchesOrderedCopyScope(owner, caller);
 }
 inline bool ReadyValueValid(uint64_t value, uint64_t completed) noexcept
 {

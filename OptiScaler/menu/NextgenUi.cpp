@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "F6Motion.h"
 #include "NextgenUi.h"
 #include "NextgenNrLayers.h"
 
@@ -8,6 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cfloat>
+#include <cstdio>
+#include <initializer_list>
 #include <string>
 
 // NEXT nav labels are simplified Chinese; keep narrow literals UTF-8 on any system codepage.
@@ -19,13 +24,48 @@ namespace NextgenUi
 {
 namespace
 {
-constexpr int kStyleColorCount = 35;
-constexpr int kStyleVarCount = 10;
+bool searchRequested = false;
+
+bool QueryMatches(const char* query, std::initializer_list<const char*> fields)
+{
+    if (!query || !*query) return true;
+    auto lowerAscii = [](const char* s)
+    {
+        std::string out;
+        if (!s) return out;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p)
+            out.push_back(*p < 0x80 ? static_cast<char>(std::tolower(*p)) : static_cast<char>(*p));
+        return out;
+    };
+    const std::string needle = lowerAscii(query);
+    for (const char* field : fields)
+    {
+        if (lowerAscii(field).find(needle) != std::string::npos)
+            return true;
+    }
+    return false;
+}
 
 ImVec4 Alpha(ImVec4 color, float alpha)
 {
     color.w = alpha;
     return color;
+}
+
+ImVec4 Mix(const ImVec4& a, const ImVec4& b, float t, float alpha = 1.0f)
+{
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, alpha);
+}
+
+// F6 brand accent: warm amber, deepened on light surfaces to keep text contrast.
+ImVec4 AccentColor(bool lightTheme)
+{
+    return lightTheme ? ImVec4(0.64f, 0.38f, 0.04f, 1.0f) : ImVec4(0.96f, 0.71f, 0.33f, 1.0f);
+}
+
+ImVec4 AccentHoverColor(bool lightTheme)
+{
+    return lightTheme ? ImVec4(0.55f, 0.32f, 0.02f, 1.0f) : ImVec4(1.00f, 0.79f, 0.44f, 1.0f);
 }
 
 const char* Label(const char* chinese, const char* english)
@@ -43,39 +83,65 @@ const char* Label(const char* chinese, const char* english)
     return chinese;
 }
 
-bool Tab(const char* id, const char* label, bool selected, float width, float height, bool primary = false)
+bool LightTheme() { return Config::Instance()->LightTheme.value_or_default(); }
+
+float PillRounding(float width, float height) { return std::max(0.0f, std::min(width, height) * 0.5f); }
+
+// Raised thumb inside a recessed segmented strip: lighter than the track in both themes.
+ImU32 SegmentThumbColor()
+{
+    return ImGui::GetColorU32(LightTheme() ? ImGuiCol_PopupBg : ImGuiCol_Button);
+}
+
+bool Tab(const char* id, const char* label, bool selected, float width, float height, bool primary = false,
+         bool drawStaticSelection = true, bool disabled = false)
 {
     const ImVec2 low = ImGui::GetCursorScreenPos();
     const ImVec2 high(low.x + width, low.y + height);
+    ImGui::BeginDisabled(disabled);
     const bool clicked = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+    const ImGuiID itemId = ImGui::GetItemID();
+    const bool hovered = ImGui::IsItemHovered();
+    ImGui::EndDisabled();
+    const float selT = F6Motion::Approach(itemId ^ 0x4101u, selected ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
+    const float hovT = F6Motion::Approach(itemId ^ 0x4102u, hovered ? 1.0f : 0.0f, F6Motion::kHoverSpeed);
+
     auto* draw = ImGui::GetWindowDrawList();
-    const float rounding = std::min({ImGui::GetFontSize() * .28f, width * .25f, height * .25f});
-    if (selected || ImGui::IsItemHovered())
-        draw->AddRectFilled(low, high,
-            ImGui::GetColorU32(selected ? (primary ? ImGuiCol_Header : ImGuiCol_WindowBg) : ImGuiCol_HeaderHovered),
-            rounding);
-    if (selected && !primary)
-        draw->AddRect(low, high, ImGui::GetColorU32(ImGuiCol_Border), rounding);
-    if (selected && primary)
-        draw->AddLine(ImVec2(low.x + rounding, high.y - 1.0f), ImVec2(high.x - rounding, high.y - 1.0f),
-                      ImGui::GetColorU32(ImGuiCol_CheckMark), std::max(1.0f, ImGui::GetFontSize() * .11f));
-    // InvisibleButton already renders the navigation cursor and observes
-    // NavCursorVisible. A second unconditional focus border stays after a
-    // mouse takes over and makes ordinary retained focus look stuck.
+    const float rounding = PillRounding(width, height);
+    if (drawStaticSelection && selT > 0.01f)
+    {
+        const ImVec4 targetBg = ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive);
+        draw->AddRectFilled(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(targetBg, targetBg.w * selT)), rounding);
+        const ImVec4 ring = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+        draw->AddRect(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(ring, .45f * selT)), rounding);
+    }
+    if (hovT > 0.01f && !selected && !disabled)
+    {
+        const ImVec4 hovBg = ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered);
+        draw->AddRectFilled(low, high, ImGui::GetColorU32(F6Motion::WithAlpha(hovBg, hovBg.w * hovT)), rounding);
+    }
 
     const ImVec2 extent = ImGui::CalcTextSize(label);
+    const float textBlend = disabled ? 0.0f : std::max(selT, hovT * 0.7f);
+    ImVec4 textColor = F6Motion::LerpColor(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+                                           ImGui::GetStyleColorVec4(ImGuiCol_Text), textBlend);
+    // Primary destinations carry the accent on their label once selected.
+    if (primary && !disabled)
+        textColor = F6Motion::LerpColor(textColor, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), selT);
+    if (disabled)
+        textColor.w *= ImGui::GetStyle().DisabledAlpha;
     // Large fonts and very narrow windows must not paint over neighboring tabs.
     draw->PushClipRect(low, high, true);
     draw->AddText(ImVec2(low.x + std::max(2.0f, (width - extent.x) * 0.5f),
                          low.y + (height - extent.y) * 0.5f),
-                  ImGui::GetColorU32(selected ? ImGuiCol_Text : ImGuiCol_TextDisabled), label);
+                  ImGui::GetColorU32(textColor), label);
     draw->PopClipRect();
-    if (extent.x > width - 4.0f && ImGui::IsItemHovered())
+    if (extent.x > width - 4.0f && hovered && !disabled)
         ImGui::SetTooltip("%s", label);
-    return clicked;
+    return clicked && !disabled;
 }
 
-void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool revealCurrent)
+void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool revealCurrent, MenuPages::ModAccess modAccess)
 {
     std::array<MenuPages::Page, MenuPages::kPageCount> pages {};
     std::array<float, MenuPages::kPageCount> widths {};
@@ -92,7 +158,8 @@ void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool rev
         textWidth += widths[count++];
     }
 
-    if (count == 0) return;
+    // Single-page groups omit the secondary strip.
+    if (count <= 1) return;
     const float available = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float font = ImGui::GetFontSize(), height = ImGui::GetFrameHeight(), gap = std::max(1.0f, font * .16f);
     const float padding = std::clamp((available - gap * (count - 1) - textWidth) / count,
@@ -116,101 +183,342 @@ void SecondaryTabs(MenuPages::Page currentPage, MenuPages::Group group, bool rev
     ImGui::BeginChild("##secondary-strip", ImVec2(available, height + (overflow ? ImGui::GetStyle().ScrollbarSize : 0.0f)),
                        ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoBackground);
     const auto strip = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddRectFilled(strip, ImVec2(strip.x + totalWidth, strip.y + height),
-        ImGui::GetColorU32(ImGuiCol_FrameBg), font * .35f);
+    auto* draw = ImGui::GetWindowDrawList();
+    const float stripRounding = PillRounding(totalWidth, height);
+    draw->AddRectFilled(strip, ImVec2(strip.x + totalWidth, strip.y + height),
+                        ImGui::GetColorU32(ImGuiCol_FrameBg), stripRounding);
+
+    // Compute selected pill geometry and glide smoothly inside the recessed strip.
+    float targetLeft = 0.0f, targetWidth = widths[0];
+    float cursor = 0.0f;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (pages[i] == currentPage)
+        {
+            targetLeft = cursor;
+            targetWidth = widths[i];
+            break;
+        }
+        cursor += widths[i] + gap;
+    }
+    const ImGuiID pillLeftKey = ImGui::GetID("sub-pill-left") ^ (static_cast<ImGuiID>(group) << 4);
+    const ImGuiID pillWidthKey = ImGui::GetID("sub-pill-width") ^ (static_cast<ImGuiID>(group) << 4);
+    const float pillLeft = F6Motion::Approach(pillLeftKey, targetLeft, F6Motion::kTabGlideSpeed, 0.25f);
+    const float pillWidth = F6Motion::Approach(pillWidthKey, targetWidth, F6Motion::kTabGlideSpeed, 0.25f);
+    const float inset = std::max(1.0f, font * .10f);
+    const ImVec2 pillMin(strip.x + pillLeft + inset, strip.y + inset);
+    const ImVec2 pillMax(strip.x + pillLeft + pillWidth - inset, strip.y + height - inset);
+    const float pillRounding = PillRounding(pillMax.x - pillMin.x, pillMax.y - pillMin.y);
+    // Soft drop under the raised thumb, then the thumb and a hairline rim.
+    draw->AddRectFilled(ImVec2(pillMin.x, pillMin.y + inset), ImVec2(pillMax.x, pillMax.y + inset),
+                        ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, LightTheme() ? .08f : .22f)), pillRounding);
+    draw->AddRectFilled(pillMin, pillMax, SegmentThumbColor(), pillRounding);
+    draw->AddRect(pillMin, pillMax, ImGui::GetColorU32(ImGuiCol_Border), pillRounding);
+
     for (size_t i = 0; i < count; ++i)
     {
         if (i)
             ImGui::SameLine();
         ImGui::PushID(static_cast<int>(pages[i]));
-        if (Tab("##secondary-tab", Label(MenuPages::Label(pages[i]), MenuPages::Info(pages[i]).english),
-                pages[i] == currentPage, widths[i], height) && pages[i] != currentPage)
+        const char* tabLabel = Label(MenuPages::Label(pages[i]), MenuPages::Info(pages[i]).english);
+        if (Tab("##secondary-tab", tabLabel,
+                pages[i] == currentPage, widths[i], height, false, false, !modAccess.Enables(pages[i])) && pages[i] != currentPage)
             MenuPages::RequestPage(pages[i]);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s\n%s", tabLabel,
+                              Label("Ctrl+PgUp / Ctrl+PgDn 切换，滚轮也可切换",
+                                    "Ctrl+PgUp / Ctrl+PgDn or mouse wheel to switch"));
         if (revealCurrent && pages[i] == currentPage)
             ImGui::SetScrollHereX(0.5f);
         ImGui::PopID();
     }
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (!overflow && wheel != 0.0f && ImGui::IsWindowHovered())
+    {
+        const int step = wheel < 0.0f ? 1 : -1;
+        int cur = -1;
+        for (size_t i = 0; i < count; ++i)
+            if (pages[i] == currentPage) { cur = static_cast<int>(i); break; }
+        if (cur >= 0)
+        {
+            for (int next = cur + step; next >= 0 && next < static_cast<int>(count); next += step)
+            {
+                if (modAccess.Enables(pages[static_cast<size_t>(next)]))
+                {
+                    MenuPages::RequestPage(pages[static_cast<size_t>(next)]);
+                    break;
+                }
+            }
+        }
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
+}
+
+void PageSearchPopup(MenuPages::Page current, MenuPages::ModAccess modAccess, const char* const* groupLabels)
+{
+    if (searchRequested)
+    {
+        searchRequested = false;
+        ImGui::OpenPopup("##page-search");
+    }
+    auto* win = ImGui::GetCurrentWindow();
+    const float font = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(win->Pos.x + win->Size.x * .5f, win->Pos.y + win->Size.y * .16f),
+                            ImGuiCond_Appearing, ImVec2(.5f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(win->Size.x * .70f, font * 30.f), 0.f));
+    if (!ImGui::BeginPopup("##page-search")) return;
+
+    static char query[64] {};
+    static int selection = 0;
+    if (ImGui::IsWindowAppearing())
+    {
+        query[0] = '\0';
+        selection = 0;
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputTextWithHint("##query", Label("搜索页面…", "Search pages…"), query, sizeof(query)))
+        selection = 0;
+    ImGui::SetItemKeyOwner(ImGuiKey_UpArrow);
+    ImGui::SetItemKeyOwner(ImGuiKey_DownArrow);
+
+    struct Entry
+    {
+        MenuPages::Page page;
+        const char* group;
+        const char* label;
+        bool enabled;
+    };
+    std::array<Entry, MenuPages::kPageCount> entries {};
+    size_t n = 0;
+    for (const auto p : MenuPages::kNavigationPages)
+    {
+        if (!MenuPages::IsVisiblePage(p) || !NextgenNrLayers::IsVisiblePage(p))
+            continue;
+        const auto group = MenuPages::GroupOf(p);
+        if (!modAccess.Shows(group))
+            continue;
+        const char* label = Label(MenuPages::Label(p), MenuPages::Info(p).english);
+        const char* groupLabel = groupLabels[static_cast<size_t>(group)];
+        if (!QueryMatches(query, { MenuPages::Label(p), MenuPages::Info(p).english, groupLabel }))
+            continue;
+        entries[n++] = { p, groupLabel, label, modAccess.Enables(p) };
+    }
+
+    const int count = static_cast<int>(n);
+    if (count > 0)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) ++selection;
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) --selection;
+        selection = std::clamp(selection, 0, count - 1);
+    }
+    else
+        selection = 0;
+
+    const bool enterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter);
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& e = entries[i];
+        ImGui::PushID(static_cast<int>(e.page));
+        const bool isCurrent = e.page == current;
+        if (isCurrent)
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s / %s", e.group, e.label);
+        const ImGuiSelectableFlags selFlags = e.enabled ? 0 : ImGuiSelectableFlags_Disabled;
+        const bool clicked = ImGui::Selectable(line, i == selection, selFlags);
+        if (isCurrent)
+            ImGui::PopStyleColor();
+        if (i == selection && !ImGui::IsItemVisible())
+            ImGui::SetScrollHereY();
+        if ((clicked || (enterPressed && i == selection)) && e.enabled)
+        {
+            MenuPages::RequestPage(modAccess.Resolve(e.page));
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopID();
+    }
+    if (count == 0)
+        ImGui::TextDisabled("%s", Label("没有匹配的页面", "No matching pages"));
+    ImGui::Separator();
+    ImGui::TextDisabled("%s", Label("Up/Down 选择 | Enter 打开 | Esc 关闭", "Up/Down select | Enter open | Esc close"));
+    ImGui::EndPopup();
 }
 } // namespace
 
 StyleScope::StyleScope(bool lightTheme)
 {
     // Font-relative rhythm applies to the real pages while retaining the user's light/dark choice.
-    const ImVec4 accent = lightTheme ? ImVec4(0.56f, 0.38f, 0.14f, 1.0f)
-                                    : ImVec4(0.91f, 0.67f, 0.30f, 1.0f);
-    const ImVec4 accentHover = lightTheme ? ImVec4(0.48f, 0.31f, 0.10f, 1.0f)
-                                         : ImVec4(0.98f, 0.75f, 0.38f, 1.0f);
-    const ImVec4 button = lightTheme ? ImVec4(0.86f, 0.84f, 0.78f, 1.0f)
-                                    : ImVec4(0.18f, 0.19f, 0.18f, 1.0f);
+    // Layering (low -> high): translucent window, inset fields, neutral controls, opaque popups.
+    // The warm F6 accent is reserved for selection, focus and primary actions.
+    const ImVec4 accent = AccentColor(lightTheme);
+    const ImVec4 accentHover = AccentHoverColor(lightTheme);
 
     const auto base = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
     const auto text = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-    const ImVec4 field(base.x + (text.x - base.x) * .055f, base.y + (text.y - base.y) * .055f,
-                       base.z + (text.z - base.z) * .055f, base.w);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, field);
-    ImGui::PushStyleColor(ImGuiCol_Border, Alpha(text, lightTheme ? .28f : .20f));
-    ImGui::PushStyleColor(ImGuiCol_Header, Alpha(accent, lightTheme ? 0.12f : 0.16f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, Alpha(accentHover, lightTheme ? 0.10f : 0.14f));
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, Alpha(accent, lightTheme ? 0.22f : 0.26f));
-    ImGui::PushStyleColor(ImGuiCol_Button, Alpha(button, 0.72f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Alpha(accentHover, lightTheme ? 0.24f : 0.34f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Alpha(accent, lightTheme ? 0.38f : 0.48f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, Alpha(accentHover, lightTheme ? 0.15f : 0.22f));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, Alpha(accent, lightTheme ? 0.24f : 0.32f));
-    ImGui::PushStyleColor(ImGuiCol_CheckMark, accent);
-    ImGui::PushStyleColor(ImGuiCol_SliderGrab, Alpha(accent, 0.90f));
-    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_Separator, Alpha(accent, lightTheme ? 0.24f : 0.32f));
+    const ImVec4 field = Mix(base, text, lightTheme ? .050f : .060f, base.w);
+    const ImVec4 control = Mix(base, text, lightTheme ? .085f : .105f, std::max(base.w, .92f));
+    const ImVec4 popup = Mix(base, text, lightTheme ? .015f : .045f, std::max(base.w, .975f));
+
+    Color(ImGuiCol_FrameBg, field);
+    Color(ImGuiCol_PopupBg, popup);
+    Color(ImGuiCol_Border, Alpha(text, lightTheme ? .15f : .10f));
+    Color(ImGuiCol_Header, Alpha(text, lightTheme ? .060f : .070f));
+    Color(ImGuiCol_HeaderHovered, Alpha(accentHover, lightTheme ? .12f : .14f));
+    Color(ImGuiCol_HeaderActive, Alpha(accent, lightTheme ? .20f : .24f));
+    Color(ImGuiCol_Button, control);
+    Color(ImGuiCol_ButtonHovered, Alpha(accentHover, lightTheme ? .22f : .28f));
+    Color(ImGuiCol_ButtonActive, Alpha(accent, lightTheme ? .36f : .44f));
+    Color(ImGuiCol_FrameBgHovered, Mix(field, accentHover, lightTheme ? .10f : .12f, std::max(field.w, .85f)));
+    Color(ImGuiCol_FrameBgActive, Mix(field, accent, lightTheme ? .18f : .22f, std::max(field.w, .90f)));
+    Color(ImGuiCol_CheckMark, accent);
+    Color(ImGuiCol_SliderGrab, Alpha(accent, .95f));
+    Color(ImGuiCol_SliderGrabActive, accentHover);
+    Color(ImGuiCol_Separator, Alpha(text, lightTheme ? .12f : .09f));
     // Native widgets nested inside custom sheets must use the same palette:
     // combo menus, tooltips, tab bars, table headers and keyboard selection.
-    ImGui::PushStyleColor(ImGuiCol_Tab, field);
-    ImGui::PushStyleColor(ImGuiCol_TabHovered, Alpha(accentHover, lightTheme ? .20f : .28f));
-    ImGui::PushStyleColor(ImGuiCol_TabSelected, Alpha(accent, lightTheme ? .16f : .24f));
-    ImGui::PushStyleColor(ImGuiCol_TabSelectedOverline, accent);
-    ImGui::PushStyleColor(ImGuiCol_TabDimmed, field);
-    ImGui::PushStyleColor(ImGuiCol_TabDimmedSelected, Alpha(accent, lightTheme ? .10f : .16f));
-    ImGui::PushStyleColor(ImGuiCol_TabDimmedSelectedOverline, Alpha(accent, .55f));
-    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, field);
-    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, Alpha(accent, lightTheme ? .22f : .32f));
-    ImGui::PushStyleColor(ImGuiCol_NavCursor, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_InputTextCursor, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_TextLink, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, Alpha(accent, lightTheme ? .40f : .45f));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, Alpha(accentHover, .65f));
-    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_SeparatorHovered, Alpha(accentHover, .65f));
-    ImGui::PushStyleColor(ImGuiCol_SeparatorActive, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_ResizeGrip, Alpha(accent, .25f));
-    ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, Alpha(accentHover, .65f));
-    ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, accentHover);
-    ImGui::PushStyleColor(ImGuiCol_TreeLines, Alpha(text, lightTheme ? .20f : .25f));
+    Color(ImGuiCol_Tab, field);
+    Color(ImGuiCol_TabHovered, Alpha(accentHover, lightTheme ? .18f : .24f));
+    Color(ImGuiCol_TabSelected, Alpha(accent, lightTheme ? .16f : .22f));
+    Color(ImGuiCol_TabSelectedOverline, accent);
+    Color(ImGuiCol_TabDimmed, field);
+    Color(ImGuiCol_TabDimmedSelected, Alpha(accent, lightTheme ? .10f : .14f));
+    Color(ImGuiCol_TabDimmedSelectedOverline, Alpha(accent, .55f));
+    Color(ImGuiCol_TableHeaderBg, field);
+    Color(ImGuiCol_TableBorderStrong, Alpha(text, lightTheme ? .14f : .10f));
+    Color(ImGuiCol_TableBorderLight, Alpha(text, lightTheme ? .08f : .06f));
+    Color(ImGuiCol_TableRowBgAlt, Alpha(text, lightTheme ? .025f : .022f));
+    Color(ImGuiCol_TextSelectedBg, Alpha(accent, lightTheme ? .22f : .30f));
+    Color(ImGuiCol_NavCursor, accentHover);
+    Color(ImGuiCol_InputTextCursor, accentHover);
+    Color(ImGuiCol_TextLink, accentHover);
+    // Minimal overlay scrollbars: no track, a neutral thumb that warms up on interaction.
+    Color(ImGuiCol_ScrollbarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    Color(ImGuiCol_ScrollbarGrab, Alpha(text, lightTheme ? .22f : .18f));
+    Color(ImGuiCol_ScrollbarGrabHovered, Alpha(accentHover, .60f));
+    Color(ImGuiCol_ScrollbarGrabActive, accentHover);
+    Color(ImGuiCol_SeparatorHovered, Alpha(accentHover, .65f));
+    Color(ImGuiCol_SeparatorActive, accentHover);
+    Color(ImGuiCol_ResizeGrip, Alpha(text, lightTheme ? .10f : .08f));
+    Color(ImGuiCol_ResizeGripHovered, Alpha(accentHover, .65f));
+    Color(ImGuiCol_ResizeGripActive, accentHover);
+    Color(ImGuiCol_TreeLines, Alpha(text, lightTheme ? .18f : .20f));
+    Color(ImGuiCol_PlotLines, Alpha(accent, .90f));
+    Color(ImGuiCol_PlotLinesHovered, accentHover);
+    Color(ImGuiCol_PlotHistogram, Alpha(accent, .85f));
+    Color(ImGuiCol_PlotHistogramHovered, accentHover);
 
     const float font = ImGui::GetFontSize();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, font * .4f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, font * .3f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, font * .28f);
-    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, font * .28f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(font * .45f, font * .22f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(font * .5f, font * .3f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(font * .75f, font * .55f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(font * .35f, font * .22f));
-    ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, font);
-    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, font * .65f);
+    Var(ImGuiStyleVar_WindowRounding, font * .70f);
+    Var(ImGuiStyleVar_ChildRounding, font * .45f);
+    Var(ImGuiStyleVar_PopupRounding, font * .45f);
+    Var(ImGuiStyleVar_FrameRounding, font * .38f);
+    Var(ImGuiStyleVar_GrabRounding, font * .38f);
+    Var(ImGuiStyleVar_TabRounding, font * .38f);
+    Var(ImGuiStyleVar_ScrollbarRounding, font);
+    Var(ImGuiStyleVar_FramePadding, ImVec2(font * .58f, font * .30f));
+    Var(ImGuiStyleVar_ItemSpacing, ImVec2(font * .58f, font * .40f));
+    Var(ImGuiStyleVar_WindowPadding, ImVec2(font * .95f, font * .75f));
+    Var(ImGuiStyleVar_ItemInnerSpacing, ImVec2(font * .38f, font * .26f));
+    Var(ImGuiStyleVar_CellPadding, ImVec2(font * .42f, font * .22f));
+    Var(ImGuiStyleVar_IndentSpacing, font * .90f);
+    Var(ImGuiStyleVar_ScrollbarSize, font * .50f);
+    Var(ImGuiStyleVar_GrabMinSize, font * .55f);
+    Var(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    Var(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    Var(ImGuiStyleVar_SeparatorTextBorderSize, std::max(1.0f, font * .06f));
 }
 
 StyleScope::~StyleScope()
 {
-    ImGui::PopStyleVar(kStyleVarCount);
-    ImGui::PopStyleColor(kStyleColorCount);
+    ImGui::PopStyleVar(vars_);
+    ImGui::PopStyleColor(colors_);
 }
 
-void RenderHeader(MenuPages::Page currentPage)
+void StyleScope::Color(ImGuiCol idx, const ImVec4& value)
+{
+    ImGui::PushStyleColor(idx, value);
+    ++colors_;
+}
+
+void StyleScope::Var(ImGuiStyleVar idx, float value)
+{
+    ImGui::PushStyleVar(idx, value);
+    ++vars_;
+}
+
+void StyleScope::Var(ImGuiStyleVar idx, const ImVec2& value)
+{
+    ImGui::PushStyleVar(idx, value);
+    ++vars_;
+}
+
+OverlayStyleScope::OverlayStyleScope()
+{
+    const float font = ImGui::GetFontSize();
+    auto push = [&](ImGuiStyleVar idx, auto value)
+    {
+        ImGui::PushStyleVar(idx, value);
+        ++vars_;
+    };
+    push(ImGuiStyleVar_WindowRounding, font * .55f);
+    push(ImGuiStyleVar_ChildRounding, font * .35f);
+    push(ImGuiStyleVar_PopupRounding, font * .45f);
+    push(ImGuiStyleVar_FrameRounding, font * .35f);
+    push(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    push(ImGuiStyleVar_WindowPadding, ImVec2(font * .75f, font * .50f));
+}
+
+OverlayStyleScope::~OverlayStyleScope()
+{
+    ImGui::PopStyleVar(vars_);
+}
+
+ImVec4 OnAccentText()
+{
+    // Dark ink on the bright dark-theme amber; white on the deeper light-theme amber.
+    return Config::Instance()->LightTheme.value_or_default() ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                             : ImVec4(0.10f, 0.07f, 0.03f, 1.0f);
+}
+
+void PushPrimaryButton()
+{
+    const bool light = Config::Instance()->LightTheme.value_or_default();
+    const ImVec4 accent = AccentColor(light);
+    ImGui::PushStyleColor(ImGuiCol_Button, accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, AccentHoverColor(light));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Mix(accent, ImVec4(0, 0, 0, 1), .18f));
+    ImGui::PushStyleColor(ImGuiCol_Text, OnAccentText());
+}
+
+void PopPrimaryButton() { ImGui::PopStyleColor(4); }
+
+void DrawWindowShadow()
+{
+    auto* window = ImGui::GetCurrentWindow();
+    if (!window) return;
+    const ImVec2 min = window->Pos, max(window->Pos.x + window->Size.x, window->Pos.y + window->Size.y);
+    const float font = ImGui::GetFontSize();
+    const float rounding = ImGui::GetStyle().WindowRounding;
+    auto* draw = ImGui::GetBackgroundDrawList(window->Viewport);
+    const float spread = font * 1.1f, offsetY = font * .25f;
+    constexpr int kLayers = 8;
+    const float peak = LightTheme() ? .045f : .085f;
+    for (int i = kLayers; i >= 1; --i)
+    {
+        const float t = float(i) / kLayers;            // outer layers faint
+        const float grow = spread * t;
+        const float alpha = peak * (1.0f - t) * (1.0f - t) + peak * .15f;
+        draw->AddRectFilled(ImVec2(min.x - grow, min.y - grow + offsetY), ImVec2(max.x + grow, max.y + grow + offsetY),
+                            ImGui::GetColorU32(ImVec4(0, 0, 0, alpha)), rounding + grow);
+    }
+}
+
+void RenderHeader(MenuPages::Page currentPage, MenuPages::ModAccess modAccess)
 {
     using MenuPages::Group;
     using MenuPages::Page;
-    currentPage = MenuPages::NavigationPage(currentPage);
     if (!NextgenNrLayers::IsVisiblePage(currentPage))
     {
         currentPage = Page::NrStatus;
@@ -221,7 +529,7 @@ void RenderHeader(MenuPages::Page currentPage)
     ImGui::PushID("nextgen-navigation");
     // Window-owned state avoids sharing remembered pages across ImGui contexts/windows.
     auto* storage = ImGui::GetStateStorage();
-    const char* keys[] = { "last-sr", "last-nr", "last-fg", "last-pro", "last-settings" };
+    const char* keys[] = { "last-sr", "last-nr", "last-fg", "last-mod", "last-filter", "last-settings" };
     static_assert(IM_ARRAYSIZE(keys) == MenuPages::kGroupCount);
     std::array<ImGuiID, MenuPages::kGroupCount> rememberedKeys {};
     for (size_t i = 0; i < rememberedKeys.size(); ++i)
@@ -240,31 +548,126 @@ void RenderHeader(MenuPages::Page currentPage)
     storage->SetFloat(fontKey, ImGui::GetFontSize());
     storage->SetInt(languageKey, static_cast<int>(English()));
 
-    const char* labels[] = { "SR", "NR", "FG", "Pro", Label("设置", "Settings") };
+    const char* labels[] = { "SR", "NR", "FG", "MOD", Label("滤镜", "Filters"), Label("设置", "Settings") };
     static_assert(IM_ARRAYSIZE(labels) == MenuPages::kGroupCount);
-    const float gap = std::max(1.0f, ImGui::GetFontSize() * .22f);
-    const float width = std::max(1.0f, (available - gap * (MenuPages::kGroupCount - 1)) / MenuPages::kGroupCount);
+    auto activateGroup = [&](size_t i)
+    {
+        const Group group = static_cast<Group>(i);
+        Page target = static_cast<Page>(storage->GetInt(rememberedKeys[i], static_cast<int>(MenuPages::DefaultPage(group))));
+        if (static_cast<size_t>(target) >= MenuPages::kPageCount || MenuPages::GroupOf(target) != group ||
+            !MenuPages::IsVisiblePage(target) || !NextgenNrLayers::IsVisiblePage(target))
+            target = MenuPages::DefaultPage(group);
+        MenuPages::RequestPage(modAccess.Resolve(target));
+    };
+
+    std::array<size_t, MenuPages::kGroupCount> visibleGroups {};
+    size_t visibleCount = 0;
+    size_t selectedIndex = 0;
     for (size_t i = 0; i < MenuPages::kGroupCount; ++i)
     {
-        if (i)
+        const Group group = static_cast<Group>(i);
+        if (!modAccess.Shows(group)) continue;
+        if (group == selected) selectedIndex = visibleCount;
+        visibleGroups[visibleCount++] = i;
+    }
+
+    std::array<Page, MenuPages::kPageCount> groupPages {};
+    size_t groupCount = 0;
+    size_t currentGroupPageIdx = 0;
+    for (const auto p : MenuPages::kNavigationPages)
+    {
+        if (MenuPages::GroupOf(p) != selected || !MenuPages::IsVisiblePage(p) ||
+            !NextgenNrLayers::IsVisiblePage(p) || !modAccess.Enables(p))
+            continue;
+        if (p == currentPage) currentGroupPageIdx = groupCount;
+        groupPages[groupCount++] = p;
+    }
+
+    const bool windowFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (windowFocused)
+    {
+        for (size_t k = 0; k < visibleCount && k < 6; ++k)
+        {
+            const ImGuiKey key = static_cast<ImGuiKey>(ImGuiKey_1 + static_cast<int>(k));
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | key, ImGuiInputFlags_RouteGlobal) &&
+                static_cast<Group>(visibleGroups[k]) != selected)
+                activateGroup(visibleGroups[k]);
+        }
+        if (groupCount > 1)
+        {
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_PageDown, ImGuiInputFlags_RouteGlobal))
+                MenuPages::RequestPage(modAccess.Resolve(groupPages[(currentGroupPageIdx + 1) % groupCount]));
+            if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_PageUp, ImGuiInputFlags_RouteGlobal))
+                MenuPages::RequestPage(modAccess.Resolve(groupPages[(currentGroupPageIdx + groupCount - 1) % groupCount]));
+        }
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_F, ImGuiInputFlags_RouteGlobal))
+            searchRequested = true;
+    }
+
+    const float font = ImGui::GetFontSize();
+    const float barPad = std::max(2.0f, font * .16f);
+    const float gap = std::max(1.0f, font * .20f);
+    const float innerAvailable = std::max(1.0f, available - 2.0f * barPad);
+    const float width = std::max(1.0f, (innerAvailable - gap * (std::max<size_t>(1, visibleCount) - 1)) /
+                                           std::max<size_t>(1, visibleCount));
+    const float tabHeight = font * 1.75f;
+    const ImVec2 barOrigin = ImGui::GetCursorScreenPos();
+    const ImVec2 barMax(barOrigin.x + available, barOrigin.y + tabHeight + 2.0f * barPad);
+    const float barRounding = PillRounding(available, barMax.y - barOrigin.y);
+    auto* headerDraw = ImGui::GetWindowDrawList();
+    headerDraw->AddRectFilled(barOrigin, barMax, ImGui::GetColorU32(ImGuiCol_FrameBg), barRounding);
+
+    // Gliding raised thumb behind the active destination: drawn before the labels so text stays on top.
+    const float targetThumbX = barPad + static_cast<float>(selectedIndex) * (width + gap);
+    const float thumbX = F6Motion::Approach(ImGui::GetID("primary-thumb-x"), targetThumbX, F6Motion::kTabGlideSpeed, 0.25f);
+    const float thumbW = F6Motion::Approach(ImGui::GetID("primary-thumb-w"), width, F6Motion::kTabGlideSpeed, 0.25f);
+    const ImVec2 thumbMin(barOrigin.x + thumbX, barOrigin.y + barPad);
+    const ImVec2 thumbMax(thumbMin.x + thumbW, thumbMin.y + tabHeight);
+    const float thumbRounding = PillRounding(thumbW, tabHeight);
+    const float drop = std::max(1.0f, font * .08f);
+    headerDraw->AddRectFilled(ImVec2(thumbMin.x, thumbMin.y + drop), ImVec2(thumbMax.x, thumbMax.y + drop),
+                              ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, LightTheme() ? .08f : .24f)), thumbRounding);
+    headerDraw->AddRectFilled(thumbMin, thumbMax, SegmentThumbColor(), thumbRounding);
+    headerDraw->AddRectFilled(thumbMin, thumbMax, ImGui::GetColorU32(ImGuiCol_HeaderActive, .55f), thumbRounding);
+    headerDraw->AddRect(thumbMin, thumbMax, ImGui::GetColorU32(ImGuiCol_CheckMark, .40f), thumbRounding);
+
+    ImGui::SetCursorScreenPos(ImVec2(barOrigin.x + barPad, barOrigin.y + barPad));
+    size_t visibleIndex = 0;
+    for (size_t i = 0; i < MenuPages::kGroupCount; ++i)
+    {
+        const Group group = static_cast<Group>(i);
+        if (!modAccess.Shows(group)) continue;
+        if (visibleIndex)
             ImGui::SameLine(0, gap);
         ImGui::PushID(static_cast<int>(i));
-        if (Tab("##primary-tab", labels[i], selected == static_cast<Group>(i), width, ImGui::GetFontSize() * 1.75f, true) &&
-            selected != static_cast<Group>(i))
-        {
-            const Group group = static_cast<Group>(i);
-            Page target = static_cast<Page>(storage->GetInt(rememberedKeys[i], static_cast<int>(MenuPages::DefaultPage(group))));
-            if (static_cast<size_t>(target) >= MenuPages::kPageCount || MenuPages::GroupOf(target) != group ||
-                !MenuPages::IsVisiblePage(target) || !NextgenNrLayers::IsVisiblePage(target))
-                target = MenuPages::DefaultPage(group);
-            MenuPages::RequestPage(MenuPages::NavigationPage(target));
-        }
+        if (Tab("##primary-tab", labels[i], selected == group, width, tabHeight, true, false) && selected != group)
+            activateGroup(i);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+            ImGui::SetTooltip("%s  (Ctrl+%d)", labels[i], static_cast<int>(visibleIndex) + 1);
         ImGui::PopID();
+        ++visibleIndex;
     }
-    SecondaryTabs(currentPage, selected, revealCurrent);
+    const float wheel = ImGui::GetIO().MouseWheel;
+    if (wheel != 0.0f && visibleCount > 1 &&
+        ImGui::IsMouseHoveringRect(barOrigin, barMax) &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
+    {
+        const int step = wheel < 0.0f ? 1 : -1;
+        const int nextIdx = static_cast<int>(selectedIndex) + step;
+        if (nextIdx >= 0 && nextIdx < static_cast<int>(visibleCount))
+            activateGroup(visibleGroups[static_cast<size_t>(nextIdx)]);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(barOrigin.x, barMax.y + font * .30f));
+
+    SecondaryTabs(currentPage, selected, revealCurrent, modAccess);
+    PageSearchPopup(currentPage, modAccess, labels);
     ImGui::PopID();
-    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * .12f));
+    ImGui::Dummy(ImVec2(0, font * .12f));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, font * .10f));
 }
+
+void RequestPageSearch() { searchRequested = true; }
 
 void FooterSameLineIfFits(float nextWidth, float spacing)
 {
@@ -283,8 +686,44 @@ bool RenderFooterLanguage()
     ImGui::PushID("nextgen-footer-language");
     ImGui::BeginGroup();
     // Keep the variant visible with the menu open, without changing any window/key IDs.
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("F6");
+    {
+        // Brand badge: filled accent pill sized to the footer controls.
+        const float frame = ImGui::GetFrameHeight();
+        const ImVec2 textSize = ImGui::CalcTextSize("F6");
+        const ImVec2 badgeSize(std::max(frame * 1.25f, textSize.x + frame * 0.7f), frame);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(badgeSize);
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(origin, ImVec2(origin.x + badgeSize.x, origin.y + badgeSize.y),
+                            ImGui::GetColorU32(ImGuiCol_CheckMark), PillRounding(badgeSize.x, badgeSize.y));
+        draw->AddText(ImVec2(origin.x + (badgeSize.x - textSize.x) * 0.5f, origin.y + (badgeSize.y - textSize.y) * 0.5f),
+                      ImGui::GetColorU32(OnAccentText()), "F6");
+    }
+    {
+        const float side = ImGui::GetFrameHeight();
+        FooterSameLineIfFits(side);
+        if (ImGui::InvisibleButton("##page-search-btn", ImVec2(side, side), ImGuiButtonFlags_EnableNav))
+            RequestPageSearch();
+        const bool searchHovered = ImGui::IsItemHovered();
+        const ImVec2 low = ImGui::GetItemRectMin();
+        const float cx = low.x + side * 0.5f;
+        const float cy = low.y + side * 0.5f;
+        auto* draw = ImGui::GetWindowDrawList();
+        if (searchHovered)
+            draw->AddCircleFilled(ImVec2(cx, cy), side * 0.5f, ImGui::GetColorU32(ImGuiCol_HeaderHovered), 24);
+        const ImU32 iconCol = ImGui::GetColorU32(searchHovered ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+        const float r = side * 0.20f;
+        const float lx = cx - side * 0.06f;
+        const float ly = cy - side * 0.06f;
+        const float stroke = std::max(1.0f, side * 0.07f);
+        draw->AddCircle(ImVec2(lx, ly), r, iconCol, 16, stroke);
+        const float offset = r * 0.7071f;
+        const float handle = side * 0.16f;
+        draw->AddLine(ImVec2(lx + offset, ly + offset),
+                      ImVec2(lx + offset + handle, ly + offset + handle), iconCol, stroke);
+        if (searchHovered)
+            ImGui::SetTooltip("%s", Label("搜索并跳转页面（Ctrl+F）", "Search and jump to a page (Ctrl+F)"));
+    }
     for (int i = 0; i < IM_ARRAYSIZE(labels); ++i)
     {
         const float width = ImGui::CalcTextSize(labels[i], nullptr, true).x +

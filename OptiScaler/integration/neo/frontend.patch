@@ -1,0 +1,39 @@
+diff --git a/Dx11FsrBridge/Dx11FsrBridge.cpp b/Dx11FsrBridge/Dx11FsrBridge.cpp
+--- a/Dx11FsrBridge/Dx11FsrBridge.cpp
++++ b/Dx11FsrBridge/Dx11FsrBridge.cpp
+@@ -11501,1 +11501,2 @@
++#if !defined(F6_NGX_ONLY)
+                     if (dcount == 1)
+@@ -11705,1 +11706,2 @@
++#endif
+                     fsr2_family_takeover::notify_accumulate_result(true, GetTickCount64());
+@@ -12532,1 +12534,2 @@
++#if !defined(F6_NGX_ONLY)
+     const std::uint64_t sdk_output = g_sdk234_output_ptr;
+@@ -12570,1 +12573,2 @@
++#endif
+     if (g_config.log_resource_ops)
+@@ -13368,1 +13368,0 @@
+-    install_factory_hooks_from_device(device);
+@@ -14035,1 +14035,1 @@
+-    g_module_dir = std::filesystem::path(std::wstring(module_path, module_path + length)).parent_path();
++    g_module_dir = std::filesystem::path(std::wstring(module_path, module_path + length)).parent_path() / L"F6Neo";
+@@ -14052,1 +14052,0 @@
+-        ffx12::preload(g_config.ffx12_dll_path.c_str()); // 唯一标准名 = 默认 provider
+@@ -14331,3 +14330,0 @@
+-    install_create_hooks_for_loaded_modules();
+-    install_loader_hooks_for_loaded_modules();
+-    install_hdr_environment_probe_for_loaded_modules();
+@@ -14380,1 +14376,1 @@
+-BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID reserved)
++#if 0 // Standalone lifecycle; the pinned F6 host owns this instance.
+@@ -14436,1 +14432,2 @@
+ }
++#endif
+diff --git a/Dx11FsrBridge/NgxBackend.cpp b/Dx11FsrBridge/NgxBackend.cpp
+--- a/Dx11FsrBridge/NgxBackend.cpp
++++ b/Dx11FsrBridge/NgxBackend.cpp
+@@ -3387,2 +3387,3 @@
++            const ContextPolicyBypass providerCommands(ctx);
+             rr = neo::ngx::call_provider(eval_exception,
+                 g_provider.evaluate_f6, ctx, inst.feature.get(), g_params, nullptr, request, &receipt);

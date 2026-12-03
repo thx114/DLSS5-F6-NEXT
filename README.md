@@ -8,6 +8,8 @@
 
 当前正式离线覆盖包为 **F6 v5.3.1**，搭配 F6 Launcher 1.5.0。见[发行说明](docs/F6-5.3.1-RELEASE.md)了解更新、校验值及公开范围。
 
+公开源码快照包含这一版的 F6 图形宿主（SR、NR、FG 等）。使用 VS 2022 Build Tools、Windows SDK 和 PowerShell 7 执行 `./build.ps1 -MSBuildPath <MSBuild.exe>` 可构建公开的 `OptiScaler.dll`。此构建不包含或加载私有 MOD ASI，也不能替换正式覆盖包里的配对 DLL。
+
 ## 功能说明
 
 | 功能 | 用途 |

@@ -60,10 +60,12 @@ struct DlssNrFrameInfo
     // owns the source recording and submission; it is not a finished picture
     // and does not claim an independent NR command list.
     bool SourceOutput = false;
+    bool BorrowedSourceRecording = false;
     bool PreviewIndependentCommands = false;
     bool CanRecordPreview() const { return IndependentCommands || PreviewIndependentCommands; }
     // Native DLSS-G input: experimental spatial compression is held off after a device hang.
     bool FrameGenerationInput = false;
+    bool FgCompressionRecording = false;
     // The motion vectors describe this very picture, HUD and post-processing included, because they were measured on
     // it (Optical F5Low's native input) rather than rendered by the game for its scene. Reuse detail between frames
     // needs that to run on a finished picture.
@@ -77,6 +79,7 @@ struct DlssNrFrameInfo
     // SceneGuides::Resolve rechecks the exact source, view and model-guide contract.
     // NativeGuideContractVerified/phase below separately govern temporal history.
     bool NativeSceneRoute = false;
+    bool OwnedEvaluateColour = false;
     // Actual Color/MV/Depth from one live NGX Evaluate before SR. Unlike a final
     // picture, this colour and its guides share the current raster jitter.
     bool NativePreSrRoute = false;
@@ -85,6 +88,7 @@ struct DlssNrFrameInfo
     bool NativeBaseIdentityVerified = false;
     bool NativeCurrentDepthVerified = false;
     uint64_t SourceCaptureSerial = 0;
+    uint64_t SourceAttemptSerial = 0; // strictly monotonic capture/source attempt counter (includes skipped/unqualified frames)
     uint64_t SourceCaptureEpoch = 0; // actual capture epoch; never the model submission token
     ID3D12CommandQueue* NativePresentQueueIdentity = nullptr; // identity only, valid during Dispatch
     bool NativeFeatureFlagsKnown = false;
@@ -192,4 +196,16 @@ struct DlssNrFrameInfo
     // DLSS output extent, independent of the NR injection point or working scale.
     unsigned int OutputWidth = 0;
     unsigned int OutputHeight = 0;
+    GuideSourceMetadata::Ptr ZzzGateObservation;
+    bool BridgeSourceGuidesMatchEvaluate = false;
+    const GuideSourceMetadata::Ptr& GateSource() const noexcept
+    {
+        if (RawSourceMetadata || !OwnedEvaluateColour || !ZzzGateObservation) return RawSourceMetadata;
+        const auto& observed = *ZzzGateObservation;
+        if (!SourceCaptureSerial || SourceCaptureSerial != observed.evaluateFrame ||
+            SourceCaptureEpoch != observed.generation || SceneGuideOwner[0] != observed.feature ||
+            SceneGuideOwner[1] != observed.context || SceneGuideOwner[2] != observed.generation)
+            return RawSourceMetadata;
+        return ZzzGateObservation;
+    }
 };

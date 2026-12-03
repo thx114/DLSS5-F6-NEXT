@@ -36,7 +36,8 @@ inline const char* Validate(const std::vector<GuideCapture::Image>& images,const
         if (im.width<3 || im.height<3 || im.width>GuideCalibration::MaxWidth || im.height>GuideCalibration::MaxHeight)
             return "invalid reduced dimensions";
         const size_t n=size_t(im.width)*im.height;
-        if (!im.colourPresent||!im.depthPresent||!im.motionPresent||im.colour.size()!=n||
+        const bool colourValid=im.colourPresent?im.colour.size()==n:im.stream==GuideCapture::Stream::Fg&&im.colour.empty();
+        if (!colourValid||!im.depthPresent||!im.motionPresent||
             im.depth.size()!=n||im.motion.size()!=n ||
             (!im.contribution.empty()&&im.contribution.size()!=n) ||
             (im.contributionPresent&&im.contribution.size()!=n)) return "missing/mismatched colour/depth/motion pixels";
@@ -208,6 +209,7 @@ inline Comparison Compare(const std::vector<GuideCapture::Image>& images,const G
     const auto refuse=[&](const char* reason){result.reason=reason;return result;};
     for(const auto& im:images)if((im.stream!=GuideCapture::Stream::Source&&im.stream!=GuideCapture::Stream::Fg)||im.stamp.opticalFlow)
         return refuse("only Source/FG scene-guide pairs supported; picture-flow is not scene motion");
+    for(const auto& im:images)if(!im.colourPresent)return refuse("FG guide pair has no final colour for reprojection");
     if(const auto why=Mapping(p))return refuse(why);
     if(const auto why=Mapping(c))return refuse(why);
     const auto& a=p.metadata;const auto& b=c.metadata;

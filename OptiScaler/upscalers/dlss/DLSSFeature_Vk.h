@@ -10,7 +10,7 @@ class DLSSFeatureVk : public DLSSFeature, public IFeature_Vk
   protected:
     // From IFeature_Vk
     bool InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter* InParameters) override;
-    bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
+    FeatureEvaluation EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
 
   public:
     feature_version Version() override { return DLSSFeature::Version(); }

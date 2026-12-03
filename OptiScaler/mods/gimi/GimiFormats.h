@@ -19,4 +19,5 @@ bool FormatSurface(DXGI_FORMAT format, std::uint32_t width, std::uint32_t height
                    SurfaceLayout& out) noexcept;
 DXGI_FORMAT ParseResourceFormat(std::string_view name);
 bool SupportedTextureFormat(DXGI_FORMAT format) noexcept;
+bool FloatTextureSampleFormat(DXGI_FORMAT format) noexcept;
 } // namespace gimi

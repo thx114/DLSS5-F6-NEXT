@@ -55,6 +55,7 @@ class OpticalFlowDx12
 
     // Compiles the shaders and makes the pipelines. False with a reason in Error().
     bool Init(ID3D12Device* device);
+    bool InitForFinishedPicture(ID3D12Device* device, bool bidirectional = false);
 
     // Records the flow from the previous Dispatch's frame to this one. `color` must be in a shader-readable state
     // (NON_PIXEL_SHADER_RESOURCE) and stays so. After it returns, Flow() is readable and FlowValid() says whether it
@@ -70,8 +71,13 @@ class OpticalFlowDx12
     void Reset()
     {
         _havePrevious = false;
+        _flowValid = false;
+        _reverseValid = false;
+        _guideReady = false;
+        _guideSourceReady = false;
         _globalReady = false;
         _sceneCut.Reset();
+        _sceneCutRan = false;
         _ageValid = false;
     }
 
@@ -88,6 +94,18 @@ class OpticalFlowDx12
     // The flow, in the NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE state between Dispatches.
     ID3D12Resource* Flow() const { return _flow.resource; }
     bool FlowValid() const { return _flowValid; }
+    // Only in bidirectional mode: same units, extent and state as Flow(), on the previous frame's grid.
+    ID3D12Resource* ReverseFlow() const { return _reverseValid ? _reverse.resource : nullptr; }
+    bool ReverseFlowValid() const { return _reverseValid; }
+
+    // On the same list as Dispatch and trust. A matched pair requires R8_UNORM halfHardDistrust. The optional full-size
+    // R8_UNORM nativeVeto may only remove evidence. Both must be compute-readable. The guide is full-size RGBA16F in
+    // NON_PIXEL_SHADER_RESOURCE: XY backward full pixels, Z closure confidence, W eligibility (0 or 1). Seed frames
+    // allow fresh evidence (W=1 where not protected), but have no temporal confidence (Z=0).
+    bool BuildFinishedPictureGuide(ID3D12GraphicsCommandList* list, ID3D12Resource* halfHardDistrust,
+                                   ID3D12Resource* nativeVeto = nullptr, DXGI_FORMAT nativeVetoFormat = DXGI_FORMAT_R8_UNORM,
+                                   const float* tuning = nullptr, bool explain = false);
+    ID3D12Resource* FinishedPictureGuide() const { return _guideReady ? _finishedGuide.resource : nullptr; }
     bool UsedDepth() const { return _usedDepth; } // the last Dispatch matched with depth
 
     // The scene-cut flag of the last Dispatch: a 2x1 R32_UINT texture in the NON_PIXEL_SHADER_RESOURCE state, texel 0
@@ -177,6 +195,8 @@ class OpticalFlowDx12
     const char* TimestampName(uint32_t index) const { return index < _timeCount ? _timeNames[index] : ""; }
 
   private:
+    bool InitPipelines(ID3D12Device* device, bool finishedPicture, bool bidirectional = false);
+
     struct Tex
     {
         ID3D12Resource* resource = nullptr;
@@ -206,7 +226,7 @@ class OpticalFlowDx12
         float stillMargin;    // Match: what the camera must win by where the age is at least stillFrames
         uint32_t lookWeights; // Match, finest level, no depth: the brightness weights (see Settings)
         float lookRange, lookDistance;
-        uint32_t padding[4];
+        uint32_t finishedPair, finishedNativeVeto, finishedHasTrust, padding;
     };
 
     bool CreateTexture(Tex& tex, uint32_t width, uint32_t height, DXGI_FORMAT format, const wchar_t* name);
@@ -240,21 +260,29 @@ class OpticalFlowDx12
     ID3D12PipelineState* _smooth = nullptr;
     ID3D12PipelineState* _visualise = nullptr;
     ID3D12PipelineState* _global = nullptr;
+    ID3D12PipelineState* _buildFinishedGuide = nullptr;
+    ID3D12PipelineState* _tunedFinishedGuide = nullptr;
     ID3D12DescriptorHeap* _heap = nullptr;
     UINT _descriptorSize = 0;
     UINT _heapCursor = 0;
+    UINT _heapCapacity = 0;
 
     Tex _pyramid[2][kLevels]; // luma, 1/2 .. 1/64 of the colour; one set is the current frame, the other the previous
     Tex _levelFlow[2][kLevels]; // this frame's flow at each level, and the last frame's (a candidate for this one)
     Tex _flowMedian; // the median's result, which the smoothing reads
     Tex _globalFlow; // 1x1: the whole picture's motion in full-resolution pixels, z = 1 when there was enough to say
     Tex _flow;
+    Tex _reverse;
+    Tex _finishedGuide;
     Tex _preview;
     Tex _age[2]; // R8_UINT, half resolution: the still age (see Settings::stillFrames), this frame's and the last one's
     bool _ageValid = false; // the last frame's ages are there (not after a Reset or a size change)
     int _current = 0;
     bool _havePrevious = false;
     bool _flowValid = false;
+    bool _reverseValid = false;
+    bool _guideReady = false;
+    bool _guideSourceReady = false;
     bool _usedDepth = false;
     bool _globalReady = false; // _globalFlow holds the last frame's whole-frame motion
 

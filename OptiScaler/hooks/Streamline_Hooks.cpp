@@ -13,6 +13,8 @@
 #include <menu/menu_overlay_base.h>
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <framegen/dlssg/DlssgTelemetry.h>
+#include <framegen/dlssg/DlssgGameInterface.h>
+#include <framegen/dlssg/DlssgOptionsPolicy.h>
 #include <framegen/dlssg/FgDepthContract.h>
 #include <framegen/dlssg/ZzzFrameScope.h>
 #include <proxies/KernelBase_Proxy.h>
@@ -42,6 +44,7 @@ thread_local const sl::Preferences* gamePluginPreferences = nullptr;
 // This mutex serializes every Begin...Commit sequence in this file against every other one.
 std::mutex g_detoursTransactionMutex;
 framegen::DlssgStateQueries g_dlssgStateQueries;
+dlssg::options::OutputCounterOptions g_dlssgOutputOptions;
 std::atomic<decltype(&slGetNewFrameToken)> g_tokenExport{nullptr};
 std::atomic<decltype(&slGetNewFrameToken)> g_tokenTrampoline{nullptr};
 std::atomic<bool> g_tokenHooked{false};
@@ -188,7 +191,16 @@ sl::Result StreamlineHooks::SubmitDlssgOptions(decltype(&slDLSSGSetOptions) setO
     if (!setOptions || setOptions==&hkslDLSSGSetOptions || setOptions==&hkslDLSSGSetOptionsSerial)
         return sl::Result::eErrorInvalidState;
     sl::Result result=sl::Result::eErrorInvalidState;
-    g_dlssgStateQueries.SubmitOptions([&] { result=setOptions(viewport,options); });
+    const auto api = reinterpret_cast<uintptr_t>(setOptions);
+    const auto viewportId = static_cast<uint32_t>(viewport);
+    g_dlssgStateQueries.SubmitOptions(
+        [&] { return g_dlssgOutputOptions.Begin(api, viewportId, options); },
+        [&] {
+            result = setOptions(viewport, options);
+            if (result != sl::Result::eOk) return false;
+            g_dlssgOutputOptions.Acknowledge(api, viewportId, options);
+            return true;
+        });
     return result;
 }
 
@@ -333,6 +345,27 @@ static bool NullFrameToken(const sl::FrameToken& frame, const char* hook, std::a
         LOG_WARN("{}: null frame token from the game, passed on unread", hook);
 
     return true;
+}
+
+// ZZZ's UnityPlayer caches the game interposer's PCL function even when F6
+// generates frames from the upscaler. Keep this callback separate from the
+// optional Reflex/Streamline FG-input hooks, which can publish other functions.
+static std::atomic<decltype(&slPCLSetMarker)> g_zzzGamePclMarker{nullptr};
+
+// At this Win64 boundary Unity passes a token pointer. Validate it before
+// forming the reference required by the vendor's C++ signature.
+static sl::Result GuardZzzGamePclMarker(sl::PCLMarker marker, const sl::FrameToken* frame)
+{
+    if (!frame)
+    {
+        static std::atomic_bool logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            LOG_WARN("ZZZ game PCL marker rejected: null frame token marker={}", static_cast<unsigned>(marker));
+        return sl::Result::eErrorInvalidParameter;
+    }
+
+    const auto original = g_zzzGamePclMarker.load(std::memory_order_acquire);
+    return original ? original(marker, *frame) : sl::Result::eErrorFeatureMissing;
 }
 
 static bool IsSL1AndDLSSGActive()
@@ -718,7 +751,7 @@ static sl::Result dummy_slDLSSGSetOptions(const sl::ViewportHandle& viewport, co
 
 sl::Result StreamlineHooks::hkslGetFeatureFunction(sl::Feature feature, const char* functionName, void*& function)
 {
-    if (feature == sl::kFeatureDLSS_G)
+    if (feature == sl::kFeatureDLSS_G && State::Instance().activeFgInput == FGInput::DLSSG)
     {
         if (strcmp(functionName, "slDLSSGSetOptions") == 0)
         {
@@ -735,7 +768,19 @@ sl::Result StreamlineHooks::hkslGetFeatureFunction(sl::Feature feature, const ch
         }
     }
 
-    return o_slGetFeatureFunction(feature, functionName, function);
+    const auto result = o_slGetFeatureFunction(feature, functionName, function);
+    if (result == sl::Result::eOk && function && feature == sl::kFeaturePCL &&
+        dlssg::depth_contract::Game() == GameRouting::Identity::ZenlessZoneZero &&
+        strcmp(functionName, "slPCLSetMarker") == 0)
+    {
+        if (function != reinterpret_cast<void*>(&GuardZzzGamePclMarker))
+        {
+            const auto original = reinterpret_cast<decltype(&slPCLSetMarker)>(function);
+            g_zzzGamePclMarker.store(original, std::memory_order_release);
+            function = reinterpret_cast<void*>(&GuardZzzGamePclMarker);
+        }
+    }
+    return result;
 }
 
 sl::Result StreamlineHooks::hkslSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag* tags,
@@ -917,7 +962,7 @@ sl::Result StreamlineHooks::hkslEvaluateFeature(sl::Feature feature, const sl::F
     const auto api=dlssg::zzz::gameApi.load(std::memory_order_acquire);
     const auto caller=Util::GetCallerModule(_ReturnAddress());
     const bool gameDlss=dlssg::depth_contract::Game()==GameRouting::Identity::ZenlessZoneZero &&
-        api && api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer) &&
+        api && api!=reinterpret_cast<uintptr_t>(State::Instance().optiSlInterposer.load()) &&
         caller && caller!=dllModule && caller!=State::Instance().optiSlInterposer &&
         caller!=State::Instance().optiSlCommon && caller!=State::Instance().optiSlDLSSG &&
         feature==sl::kFeatureDLSS && tokenValid;
@@ -1537,22 +1582,8 @@ bool StreamlineHooks::hkcommon_slOnPluginLoad(sl::param::IParameters* params, co
 sl::Result StreamlineHooks::hkslDLSSGSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options)
 {
     lastDlssgViewport = viewport;
-    lastDlssgOptions = options;
-
-    // Avoid reading past the game's struct's size
-    sl::DLSSGOptions newOptions {};
-    auto newStructVer = newOptions.structVersion;
-
-    if (options.structVersion == 1)
-        memcpy(&newOptions, &options, 104);
-    else if (options.structVersion == 2 || options.structVersion == 3)
-        memcpy(&newOptions, &options, 112);
-    else if (options.structVersion == 4 || options.structVersion == 5)
-        memcpy(&newOptions, &options, 120);
-    else
-        newOptions = options;
-
-    newOptions.structVersion = newStructVer;
+    auto newOptions = dlssg::game::CopyOptions(options);
+    lastDlssgOptions = newOptions;
 
     // What the game asked for, before any override. A struct too old to carry the field reads as 1 (2X).
     const unsigned int requestedCount = newOptions.numFramesToGenerate;
@@ -1880,7 +1911,9 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
 
     if (strcmp(functionName, "slDLSSGSetOptions") == 0)
     {
-        o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) o_dlssg_slGetPluginFunction(functionName);
+        const auto api = dlssg::game::Resolve(o_dlssg_slGetPluginFunction);
+        o_slDLSSGSetOptions = api.setOptions;
+        o_slDLSSGGetState = api.getState;
 
         // Give steam overlay the original as it seems to be hooking it
         auto steamOverlay = KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
@@ -1895,7 +1928,9 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
 
     if (strcmp(functionName, "slDLSSGGetState") == 0)
     {
-        o_slDLSSGGetState = (decltype(&slDLSSGGetState)) o_dlssg_slGetPluginFunction(functionName);
+        const auto api = dlssg::game::Resolve(o_dlssg_slGetPluginFunction);
+        o_slDLSSGSetOptions = api.setOptions;
+        o_slDLSSGGetState = api.getState;
 
         // Preserve the overlay's pass-through semantics, with serialization.
         if (auto steam=KernelBaseProxy::GetModuleHandleA_()("gameoverlayrenderer64.dll");
@@ -1917,11 +1952,12 @@ void* StreamlineHooks::hkdlssg_slGetPluginFunction(const char* functionName)
     }
 
     // Ensure that we have those DLSSG calls
-    if (!o_slDLSSGSetOptions)
-        o_slDLSSGSetOptions = (decltype(&slDLSSGSetOptions)) o_dlssg_slGetPluginFunction("slDLSSGSetOptions");
-
-    if (!o_slDLSSGGetState)
-        o_slDLSSGGetState = (decltype(&slDLSSGGetState)) o_dlssg_slGetPluginFunction("slDLSSGGetState");
+    if (!o_slDLSSGSetOptions || !o_slDLSSGGetState)
+    {
+        const auto api = dlssg::game::Resolve(o_dlssg_slGetPluginFunction);
+        o_slDLSSGSetOptions = api.setOptions;
+        o_slDLSSGGetState = api.getState;
+    }
 
     return o_dlssg_slGetPluginFunction(functionName);
 }
@@ -2267,6 +2303,7 @@ void StreamlineHooks::applyMenuDlssgInterlock(sl::DLSSGOptions& options, bool po
 }
 
 // SL INTERPOSER
+static bool g_featureFunctionHooked = false; // Under the interposer API-change lock.
 
 void StreamlineHooks::unhookInterposer(bool tokenDomainHeld)
 {
@@ -2297,6 +2334,9 @@ void StreamlineHooks::unhookInterposer(bool tokenDomainHeld)
     if (o_slInit)
         DetourDetach(&(PVOID&) o_slInit, hkslInit);
 
+    if (g_featureFunctionHooked)
+        DetourDetach(&(PVOID&) o_slGetFeatureFunction, hkslGetFeatureFunction);
+
     if (o_slInit_sl1)
         DetourDetach(&(PVOID&) o_slInit_sl1, hkslInit_sl1);
 
@@ -2325,6 +2365,9 @@ void StreamlineHooks::unhookInterposer(bool tokenDomainHeld)
         g_tokenExport.store(nullptr,std::memory_order_release);
         g_tokenTrampoline.store(nullptr,std::memory_order_release);
         dlssg::zzz::gameApi.store(0,std::memory_order_release);
+        g_featureFunctionHooked = false;
+        g_zzzGamePclMarker.store(nullptr, std::memory_order_release);
+        o_slGetFeatureFunction = nullptr;
         o_slInit = nullptr;
         o_slInit_sl1 = nullptr;
         o_slSetTag = nullptr;
@@ -2472,10 +2515,12 @@ bool StreamlineHooks::hookInterposer(HMODULE slInterposer)
 
                     if (o_slGetFeatureVersion != nullptr)
                         DetourAttach(&(PVOID&) o_slGetFeatureVersion, hkslGetFeatureVersion);
-
-                    if (o_slGetFeatureFunction != nullptr)
-                        DetourAttach(&(PVOID&) o_slGetFeatureFunction, hkslGetFeatureFunction);
                 }
+
+                const bool hookFeatureFunction = o_slGetFeatureFunction &&
+                    (zzz || State::Instance().activeFgInput == FGInput::DLSSG);
+                if (hookFeatureFunction)
+                    DetourAttach(&(PVOID&) o_slGetFeatureFunction, hkslGetFeatureFunction);
 
                 // if (o_slAllocateResources != nullptr)
                 //     DetourAttach(&(PVOID&) o_slAllocateResources, hkslAllocateResources);
@@ -2487,6 +2532,7 @@ bool StreamlineHooks::hookInterposer(HMODULE slInterposer)
                 //     DetourAttach(&(PVOID&) o_slSetD3DDevice, hkslSetD3DDevice);
 
                 auto detourResult = DetourTransactionCommit();
+                g_featureFunctionHooked = detourResult == NO_ERROR && hookFeatureFunction;
                 g_tokenTrampoline.store(detourResult==NO_ERROR?o_slGetNewFrameToken:nullptr,std::memory_order_release);
                 g_tokenHooked.store(detourResult==NO_ERROR && o_slGetNewFrameToken,std::memory_order_release);
                 if (zzz && detourResult==NO_ERROR && o_slEvaluateFeature)

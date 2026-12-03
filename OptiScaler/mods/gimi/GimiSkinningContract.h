@@ -1,6 +1,8 @@
 #pragma once
 
+#include "GimiResourceTypes.h"
 #include <d3d11_1.h>
+#include <wrl/client.h>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -8,10 +10,6 @@
 
 namespace gimi
 {
-struct BufferResizeRule
-{
-    std::uint32_t hash = 0, byteWidth = 0, vertexCount = 0, byteStride = 0, uavStride = 0;
-};
 // Creation-only scratch owns any padded initial bytes through the real API.
 struct BufferCreationEdit
 {
@@ -52,6 +50,8 @@ struct Dx11StreamOutputTarget
     // checked again by the serial owner before reservation and publication.
     // A cursor is only an upper byte bound, never the driver's hidden counter.
     std::uint64_t contentGeneration = 0;
+    UINT bindingOffset = UINT(-1);
+    Microsoft::WRL::ComPtr<ID3D11Buffer> nativeBuffer;
 };
 struct Dx11StreamOutputBinding
 {

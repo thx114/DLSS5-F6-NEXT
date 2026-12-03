@@ -1,0 +1,22 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Neo>$(F6NeoSource)\Dx11FsrBridge\</Neo>
+    <Hosted>$(MSBuildThisFileDirectory)</Hosted>
+  </PropertyGroup>
+  <ItemGroup>
+    <ClCompile Update="dllmain.cpp;hooks\D3D11_Hooks.cpp;inputs\NVNGX_DLSS_Dx11.cpp;wrapped\wrapped_swapchain.cpp;with_dx12\dx11_with_dx12_sc.cpp">
+      <AdditionalOptions>%(AdditionalOptions) /DF6_HOSTED_NEO</AdditionalOptions>
+    </ClCompile>
+    <NeoUnit Include="$(Hosted)HostedFrontend.cpp;$(Hosted)ProviderBinding.cpp;$(Hosted)NgxOnlyDispatch.cpp" />
+    <NeoUnit Include="$(Neo)runtime\GraphicsIngress.cpp;$(Neo)runtime\ContextDispatch.cpp;$(Neo)runtime\FrameBindings.cpp;$(Neo)runtime\CandidateSignature.cpp;$(Neo)runtime\OutputHistory.cpp;$(Neo)runtime\FrameAttribution.cpp;$(Neo)runtime\ProducerTransfer.cpp;$(Neo)runtime\BridgeConfig.cpp;$(Neo)game\VersionDiscovery.cpp" />
+    <NeoUnit Include="$(Neo)BridgeLogger.cpp;$(Neo)RenderScaleMenu.cpp;$(Neo)Fsr2FamilyTakeover.cpp;$(Neo)Il2CppCallSiteHook.cpp;$(Neo)TransparentJitterHook.cpp;$(Neo)NgxParamMap.cpp;$(Neo)NgxBackend.cpp;$(Neo)ngx\BeforeSr.cpp;$(Neo)ngx\BeforeSrAo.cpp;$(Neo)ngx\FrameResources.cpp;$(Neo)ngx\Hudless.cpp" />
+    <ClCompile Include="@(NeoUnit)">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)Neo_%(Filename).obj</ObjectFileName>
+      <FloatingPointModel>Precise</FloatingPointModel>
+      <PreprocessorDefinitions>F6_NGX_ONLY;DX11FSRBRIDGE_ENABLE_NGX;DX11FSRBRIDGE_RELEASE_RUNTIME;DX11FSRBRIDGE_ENABLE_FSR2_TRANSLATION_EXPERIMENTAL;WIN32_LEAN_AND_MEAN;NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(Neo);$(Neo)third_party;$(Neo)third_party\detours;$(Neo)third_party\ngx;$(F6NeoSource);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemGroup>
+  <ItemDefinitionGroup><Link><AdditionalDependencies>version.lib;%(AdditionalDependencies)</AdditionalDependencies></Link></ItemDefinitionGroup>
+</Project>

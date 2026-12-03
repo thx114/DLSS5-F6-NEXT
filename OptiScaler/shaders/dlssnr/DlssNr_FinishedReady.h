@@ -4,6 +4,16 @@
 
 namespace DlssNr
 {
+inline constexpr bool ZzzUsesOwnedSourcePresent(bool externalFg, bool upscalerInput, bool dlssgOutput)
+{
+    return !externalFg && upscalerInput && dlssgOutput;
+}
+
+inline constexpr bool FreshSuccessfulSource(uint64_t attempt, uint64_t completed, uint64_t claimed, bool succeeded)
+{
+    return attempt && succeeded && completed == attempt && claimed != attempt;
+}
+
 // Whether a finished-picture pass may use guides the producer queue signals at `required`.
 // A producer's queued signal can itself sit behind a wait on this presentation (the game's DLSS-G
 // does this), so the present queue must never wait on another queue. Same-queue submission order is

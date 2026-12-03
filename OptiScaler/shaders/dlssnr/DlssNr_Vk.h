@@ -38,6 +38,14 @@ class DlssNr_Vk : public Shader_Vk
 
     VkDeviceSize _slotStride = 0;   // sizeof(DlssNrConstants), rounded up to the device's alignment
     uint32_t _slot = 0;             // next slot to hand out, wrapping
+    bool _layersOnly = false;
+    struct LayerBindings
+    {
+        VkImageView source, input, base, target;
+        uint32_t mode, width, height;
+        bool operator==(const LayerBindings&) const = default;
+    };
+    std::vector<LayerBindings> _immutableLayers;
 
     // Stands in for a resource a given mode does not read. One pixel, never sampled for its content,
     // present only because Vulkan will not accept an unwritten binding.
@@ -70,7 +78,7 @@ class DlssNr_Vk : public Shader_Vk
     bool EnsurePipeline(VkPipeline& pipeline, bool& failed, const unsigned char* code, size_t size, const char* what);
 
   public:
-    DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice);
+    DlssNr_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice, bool layersOnly = false);
     ~DlssNr_Vk();
 
     // One dispatch of the composition shader.

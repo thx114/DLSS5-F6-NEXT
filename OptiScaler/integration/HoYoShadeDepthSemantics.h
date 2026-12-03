@@ -5,7 +5,7 @@
 
 namespace reshade::api { struct effect_runtime; }
 namespace HoYoShade::Selection { struct Source; }
-namespace HoYoShade::Depth { struct Access; }
+namespace HoYoShade::Depth { struct Access; enum class Transform : uint32_t; }
 namespace HoYoShade::Depth::Semantics
 {
 inline constexpr const char* Reversed = "RESHADE_DEPTH_INPUT_IS_REVERSED";
@@ -15,6 +15,7 @@ enum class Outcome { ColorOnly, Pending, Ready };
 struct Result {
     Outcome outcome = Outcome::ColorOnly;
     bool invalidateSelection = false;
+    Transform transform{};
 };
 struct Key {
     uintptr_t runtime = 0;
@@ -159,10 +160,12 @@ void ObserveCompiled(CompiledDefinitions&, reshade::api::effect_runtime*, uint64
 // in the caller; neither this module nor a reload event proves GPU sampling.
 // The user-owned config is read-only to F6. No macro setters, preset writes or reloads.
 // Caller separately validates current API objects and copy lifetime. This only
-// compares the selected effects to genuinely observed compiled definitions.
+// compares the selected effects to genuinely observed, unanimous compiled
+// directions. A caller with a supported private copy may adapt the input.
 Result InspectDirections(const CompiledDefinitions&,reshade::api::effect_runtime*,const Selection::Source&,
-    bool reversed,bool flipped,ReloadCounter) noexcept;
-Result InspectCurrent(const CompiledDefinitions&, reshade::api::effect_runtime*, const Selection::Source&, const Access*, ReloadCounter) noexcept;
+    bool reversed,bool flipped,bool canTransform,ReloadCounter) noexcept;
+Result InspectCurrent(const CompiledDefinitions&, reshade::api::effect_runtime*, const Selection::Source&, const Access*,
+    bool beforeSr, ReloadCounter, bool flipDepth = false) noexcept;
 Result Project(State&, reshade::api::effect_runtime*, uint64_t runtimeGeneration,
-    Selection::Source&, const Access* realInput, ReloadCounter) noexcept;
+    Selection::Source&, const Access* realInput, ReloadCounter, bool flipDepth = false) noexcept;
 }

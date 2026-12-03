@@ -5,10 +5,12 @@
 #include <framegen/Dx12InputPresent.h>
 #include <framegen/GuideOrientation.h>
 #include "DlssgInputContinuity.h"
+#include "StarRailRecoveryTrace.h"
 #include "DlssgOptionsPolicy.h"
 #include "ZzzFrameScope.h"
 #include "FgColourJoin.h"
 #include "NativeGuideListInterest.h"
+#include "PassiveFgGuideReceipt.h"
 #include <dlssnr/FinishedPictureOutcome.h>
 #include <framegen/FinalOutputEndpoint.h>
 #include <mutex>
@@ -31,6 +33,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
 {
     std::shared_ptr<framegen::final_output::Provider> _finalOutputProvider;
   public:
+    // Observation only. Caller already holds the Present execution guard.
+    dlssg::options::ProviderOwner PacingOwner() const { return CurrentProviderOwner(); }
     // Minted only alongside accepted guides. The snapshot is copied once from
     // that source; SDK/provider counters never replace its Evaluate ordinal.
     class UpscalerColourSource final
@@ -131,6 +135,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     Microsoft::WRL::ComPtr<ID3D12Resource> _dx11GuideInputs[BUFFER_COUNT][2];
     bool _dx11GuideBorrowed[BUFFER_COUNT] {};
     UINT64 _dx11GuideSealedFrame[BUFFER_COUNT] {};
+    Microsoft::WRL::ComPtr<ID3D12Resource> _dx11PassiveGuideInputs[BUFFER_COUNT][2];
+    bool _dx11PassiveGuideBorrowed[BUFFER_COUNT] {};
     struct Dx11GuideSubmission
     {
         UINT64 frame=0,generation=0,value=0;
@@ -146,6 +152,14 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         UpscalerColourSourcePtr source;
         Dx12Resource input{}; // Hudfix retains its real capture allocation.
     } _upscalerPendingHudless[BUFFER_COUNT];
+    struct GameHudlessSource {
+        UpscalerColourSourcePtr source;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_COMMON;
+        bool flip=false;
+    } _gameHudlessSources[BUFFER_COUNT];
+    Microsoft::WRL::ComPtr<ID3D12Resource> _gameHudlessReads[BUFFER_COUNT];
+    UINT64 _gameHudlessReadValues[BUFFER_COUNT]{};
     UpscalerColourSourcePtr _upscalerHudlessCapture;
     const Dx12Resource* _upscalerColourPublication=nullptr;
     UINT64 _upscalerColourSerial=0;
@@ -156,6 +170,29 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void PublishGuideObservation(int slot, GuideDiagnostics::Stage stage, const char* reason) noexcept;
     void PollGuideObservations() noexcept;
     void ObserveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
+    dlssg::passive_guide::SlotReceipt _passiveGuideReceipts[BUFFER_COUNT] {};
+    struct PassivePreviewSide
+    {
+        ID3D12Resource* resource = nullptr;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        GuideDiagnostics::Rect rect {};
+    };
+    PassivePreviewSide _passivePreviewSides[BUFFER_COUNT][2] {};
+    uint64_t _passiveGuideScopeSerial = 0;
+    dlssg::passive_guide::OwnerKey CurrentPassiveGuideOwner() const;
+    bool WantsPassiveGuideToken(int slot, FG_ResourceType type) const noexcept;
+    void RecordPassiveGuideTag(int slot, bool isDepth, const dlssg::passive_guide::OwnerKey& owner,
+        UINT64 sourceFrame, UINT64 sourceGeneration, ID3D12GraphicsCommandList* cmdList, uint32_t token,
+        const GuideDiagnostics::Resource& resource, ID3D12Resource* taggedResource,
+        D3D12_RESOURCE_STATES taggedState, bool regionValid,
+        const framegen::GuideOrientation& orientation, bool flipped) noexcept;
+    void ObservePassiveGuideConstantsAccepted(UINT slot, UINT64 frame, UINT64 sourceGeneration,
+        const sl::Constants& constData) noexcept;
+    void ObservePassiveGuideSubmission(UINT slot, ID3D12Fence* fence, UINT64 value) noexcept;
+    void ObservePassiveGuideTeardownSubmission(UINT slot, ID3D12CommandQueue* drainQueue,
+        ID3D12Fence* fence, UINT64 value) noexcept;
+    void CapturePassiveAcceptedGuides(UINT slot) noexcept;
+    void CapturePassivePresentColour(UINT slot) noexcept;
     void RequestGuideHooks();
     void ResetCompletedGuideRecordings() noexcept;
     void RecordDx11GuideSubmission(UINT slot) noexcept;
@@ -264,6 +301,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void RetryReflexOff(); // Caller holds the existing continuity lock.
     bool _deactivationRequested = false, _unretainedOffPending = false;
     dlssg::options::ProviderOwner _deactivationOwner {};
+    UINT64 _preDeactivationInputEpoch = 0;
     UINT64 _deactivationInputEpoch = 0;
     void RetryUnretainedProviderOff();
     bool _managedRetained = false;
@@ -304,33 +342,45 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Close failed before Execute; retain the slot until the existing host drain.
     bool _uiCloseFailed[BUFFER_COUNT] {};
     bool _scCloseFailed[BUFFER_COUNT] {};
-    // ZZZ/F5-owned SC work only. These references belong to the exact recording /
+    // F6-owned SC work only. These references belong to the exact recording /
     // submission, independently of mutable game queue and frame-resource maps.
-    struct ZzzSCWork
+    struct SCWork
     {
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer, ui, hudless;
+        IDXGISwapChain* swapchain = nullptr;
         bool submitted = false, signalled = false, poisoned = false;
-    } _zzzSCWork[BUFFER_COUNT];
-    bool _zzzSCCompletion = false; // Sticky: a route change cannot bypass old work.
-    bool _zzzSCFailed = false;
+    } _scWork[BUFFER_COUNT];
+    bool _requireZzzSCOwner = false; // Sticky: a route change cannot bypass the ZZZ owner gate.
+    bool _scFailed = false;
     // Only the last GetSCCommandList's verified pending fence may defer optional SC.
-    bool _zzzSCBusy = false;
-    bool _zzzSCSubmitReported = false, _zzzSCReuseReported = false, _zzzSCFailureReported = false;
-    UINT64 _zzzSCFenceValue = 0; // Never rewind while the existing SC fence survives.
+    bool _scBusy = false;
+    bool _scSubmitReported = false, _scReuseReported = false, _scFailureReported = false;
+    UINT64 _scFenceValue = 0; // Never rewind while the existing SC fence survives.
     bool IsZzzSCOwner() const;
-    bool HasZzzSCWork() const;
-    bool PollZzzSCWork(bool* busy = nullptr);
-    bool SubmitZzzSCWork(UINT index);
-    bool FailZzzSCWork(UINT index, const char* stage, HRESULT result);
+    bool HasSCWork() const;
+    bool PollSCWork(bool* busy = nullptr);
+    bool SubmitSCWork(UINT index);
+    bool FailSCWork(UINT index, const char* stage, HRESULT result);
     // Admission is under the existing Inputs guard, before StartNewFrame can
     // clear a slot. UI completion is not SDK/generated-frame reader completion.
     bool _starRailUiBusy = false, _starRailUiGap = false;
     // Source pause, SDK suppression and final GPU retirement are independent.
     // Protected by continuity. No cached token/resource gets a new lifetime.
     bool _starRailRuntimeOwner = false, _starRailGapOffAccepted = false;
+    uint64_t _starRailBackendRevision = 0;
+    std::weak_ptr<const uint64_t> _exposureRebuild;
+    struct StarRailRecovery
+    {
+        bool active = false, offRetried = false, resumeAttempted = false;
+        UINT64 warningFrame = 0, warningGeneration = 0;
+        UINT64 lastPresented = 0, presentedGeneration = 0;
+        unsigned sourcePresents = 0;
+        dlssg::recovery::Trace trace;
+    } _starRailRecovery;
+    void ReportStarRailRecovery(dlssg::recovery::Step step, int sdkResult = -1, int64_t presentResult = -1);
     bool _starRailGapSuppressing = false; // Prevent reentrant On during the Off/null-tag transaction.
     bool _starRailDispatchPending = false;
     UINT64 _starRailDispatchFrame = 0, _starRailDispatchGeneration = 0;
@@ -462,6 +512,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     FGExecutionGuard GuardExecution(FGExecutionScope scope) override final;
     bool CanSubmitInputs() override final;
     std::shared_ptr<framegen::DlssgPacingLifetime> PacingLifetime() override final;
+    ID3D12Device* SourceSimulationDevice(UINT64 frame) const;
     enum class StarRailPresent { Proceed, NativeFallback, Failed };
     // Early call chooses independent current-picture NR. Final admission consumes
     // one real Dispatch; the first missing source sends Off+retain.
@@ -469,13 +520,26 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     // Final admission returns that successful Dispatch's exact source frame for
     // PresentStart/End/Sleep, never a later FrameCount read after callbacks.
     StarRailPresent PrepareStarRailPresent(bool beforeSdkPresent = false, UINT64* dispatchedFrame = nullptr);
+    bool HoldExposureRebuild(const std::shared_ptr<const uint64_t>& revision);
+    struct StarRailRecoveryPresent
+    {
+        dlssg::options::ProviderOwner provider;
+        dlssg::InputOwner input;
+        UINT64 frame = 0, generation = 0;
+        bool base = false;
+    };
+    StarRailRecoveryPresent CaptureStarRailRecoveryPresent(IDXGISwapChain* chain, UINT flags,
+        bool base, UINT64 dispatchedFrame);
+    void CompleteStarRailRecoveryPresent(const StarRailRecoveryPresent& present, HRESULT result);
     // Caller holds the existing Present execution guard.
     bool UsesStarRailF5DsScheduling() const { return IsStarRailF5DsOwner(); }
     bool CompletePendingTeardown() override final;
+    bool ReflexReleasedForNativePacing();
     // Hook retries may finish an EXISTING drain before advisory COM ref probes.
     // Does not request teardown of an otherwise active provider.
     FGHookRetirementResult CompletePendingTeardownForHook(bool terminal);
     bool PrepareForSwapchainChange(bool terminal = false) override final;
+    bool CompletePendingSwapchainResize(IDXGISwapChain* chain) override final;
 
     // Called only after same-present ticket/depth/MV/final-color authentication.
     // Ordinary selected-SR guides. Genshin cannot enter this API; its sealed
@@ -486,6 +550,7 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void ObservePresentReturned(IDXGISwapChain* chain, UINT flags, HRESULT result) override final;
     FGExecutionGuard BeginNativeUpscalerInputs(ID3D12Device* device, FG_Constants& fgConstants);
     bool NativeGuidePresentToken(sl::FrameToken*& token, dlssg::NativeSource& source);
+    dlssg::NativeSource DispatchedNativeGuideSource();
     bool BeginNativeGuidePresent(const dlssg::NativeSource& source);
     bool NativeGuideBasePresentSafe();
     bool PrepareNativeGuideGapPresent();
@@ -500,7 +565,14 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
         GuideTransport transport=GuideTransport::NativeDx12);
     // Called in the same Inputs guard after the actual shared-cache pair.
     bool SealDx11GuideInputs(bool tagsAccepted, ID3D12CommandQueue* sourceQueue);
+    void MarkPassiveDx11GuideBorrow(UINT slot, ID3D12Resource* depth, ID3D12Resource* motion) noexcept;
+    bool SealPassiveDx11GuideInputs(ID3D12CommandQueue* sourceQueue);
     UpscalerColourSourcePtr CurrentUpscalerColourSource();
+    static bool AllowsHudless();
+    void StageGameHudless(const UpscalerColourSourcePtr& source, ID3D12Resource* resource,
+        D3D12_RESOURCE_STATES state, bool flip);
+    bool CaptureGameHudless(const UpscalerColourSourcePtr& source, ID3D12GraphicsCommandList* list,
+        ID3D12Resource* resource, D3D12_RESOURCE_STATES state, bool flip);
     void CaptureUpscalerHudless(const UpscalerColourSourcePtr& source,
         ID3D12GraphicsCommandList* list, ID3D12Resource* output, D3D12_RESOURCE_STATES state);
     // Called on the real source Present stack after the actual NR endpoint.
@@ -514,6 +586,9 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void ObserveUpscalerGuideSource(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
         UINT64 sourceFrame, const GuideDiagnostics::Resource& colour = {},
         std::shared_ptr<const GuideSourceMetadata::Descriptor> rawSource = {});
+    uint64_t BeginPassiveUpscalerGuideObservation(IFeature* feature, const NVSDK_NGX_Parameter* parameters,
+        UINT64 sourceFrame, ID3D12GraphicsCommandList* cmdList) noexcept;
+    void EndPassiveUpscalerGuideObservation(uint64_t scopeSerial, int slot) noexcept;
     // Existing native Execute/Reset hooks only; no alternate producer or queue.
     bool TracksNativeGuides() const noexcept { return _nativeGuideTracking.load(std::memory_order_acquire); }
     UINT64 NativeGuidesSubmitting(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
@@ -529,19 +604,8 @@ class DLSSG_Dx12 : public virtual IFGFeature_Dx12
     void* FrameGenerationContext() override final;
     void* SwapchainContext() override final;
 
-    DLSSG_Dx12() : IFGFeature_Dx12(), IFGFeature()
-    {
-        _maxInterpolationCount = 0; // No capability until this provider's GetState succeeds.
-        _framesToInterpolate = 0; // No acknowledged configuration yet.
-        if (StreamlineProxy::Module() == nullptr)
-            StreamlineProxy::LoadStreamline();
-
-        if (StreamlineProxy::Module() != nullptr && !StreamlineProxy::IsD3D12Inited() &&
-            State::Instance().currentD3D12Device != nullptr)
-        {
-            StreamlineProxy::InitWithD3D12(State::Instance().currentD3D12Device);
-        }
-    }
+    static DLSSG_Dx12* Create();
+    DLSSG_Dx12();
 
     ~DLSSG_Dx12();
 

@@ -13,7 +13,7 @@ struct NativeOverlayResult
 
 // Overlay component of ONE native PRE packet. The enclosing executor preflights
 // the complete ordered text/overlay tape, then reserves ONE Session reader.
-// This component owns its actual backbuffer/private inputs/immutable t120 pages;
+// This component retains its actual backbuffer/private inputs/t120 reader views;
 // it has no independent submission, reservation or completion. Only the enclosing
 // packet's NEW post-final-reader Signal can retire either component.
 class NativeOverlayPacket final
@@ -30,11 +30,12 @@ public:
     // Called in tape order only for output/binding/overlay actions. Text scopes
     // restore their exact entry state, so they leave this OM/PS/viewport cursor
     // unchanged. The enclosing preflight proves their resources and CS->GS pair.
-    bool PrepareAction(const Action&, std::uint32_t immutableParameters, Dx11ResourceProvider*,
+    bool PrepareAction(const Action&, const float* image, ID3D11ShaderResourceView* parameterView, Dx11ResourceProvider*,
                        UINT& step, const char*& reason) noexcept;
-    bool PrepareMouse(const Action&, const float* completeImage, const OptiInput::GameCursorSnapshot&,
+    bool PrepareMouse(const Action&, const float* completeImage, ID3D11ShaderResourceView* parameterView, const OptiInput::GameCursorSnapshot&,
                       Dx11ResourceProvider*, UINT& step, const char*& reason) noexcept;
     bool EndPrepare(ID3D11DeviceContext*, const char*& reason) noexcept;
+    bool InMouseScope() const noexcept;
     bool BeginSubmit(ID3D11DeviceContext*, std::uint64_t nativeEpoch) noexcept; // getters only
     NativeOverlayResult Execute(ID3D11DeviceContext*, UINT step) noexcept;
     void Restore(ID3D11DeviceContext*) const noexcept;

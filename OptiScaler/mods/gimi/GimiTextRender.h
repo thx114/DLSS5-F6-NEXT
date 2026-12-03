@@ -14,6 +14,7 @@ struct NativeTextStages
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
     Microsoft::WRL::ComPtr<ID3D11GeometryShader> gs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
 };
 class NativeTextShaderLibrary final
 {
@@ -64,7 +65,6 @@ class NativeTextDrawState final
         void Reset() noexcept;
     };
     Snapshot entry_, scope_;
-    Microsoft::WRL::ComPtr<ID3D11BlendState> overlayBlend_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> overlayDepth_;
     ComRaster overlayRaster_;
     D3D11_VIEWPORT overlayViewport_{};

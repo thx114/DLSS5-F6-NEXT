@@ -162,6 +162,7 @@ class IFeature
     virtual bool DepthLinear() { return _depthLinear; }
 
     virtual bool AutoExposure() { return _initFlags.AutoExposure; }
+    void SetBridgeAutoExposure(bool enabled) { _initFlags.AutoExposure = enabled; }
     virtual bool DepthInverted() { return _initFlags.DepthInverted; }
     virtual bool IsHdr() { return _initFlags.IsHdr; }
     virtual bool JitteredMV() { return _initFlags.JitteredMV; }

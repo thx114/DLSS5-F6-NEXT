@@ -20,6 +20,7 @@ template <class Key> struct HistoryRecord
     bool pending = false, publish = false, shown = false, submitted = false, quarantined = false;
     bool retirementProven = false, retirementAmbiguous = false;
     bool ordered = false, logicalPublished = false;
+    bool bindQueueAtSubmit = false;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> retirementQueue;
 };
 template <class Record, class Apply>
@@ -135,6 +136,8 @@ public:
                     execution = nullptr;
 #endif
                 const bool repeated = slot.submitted;
+                if (execution && !repeated && slot.bindQueueAtSubmit && !slot.ordered && !slot.queue)
+                    slot.queue = execution->queue.Get();
                 slot.submitted = true;
                 if (repeated && (!slot.retirementProven || slot.retirementQueue.Get() != queue))
                     slot.retirementAmbiguous = true;

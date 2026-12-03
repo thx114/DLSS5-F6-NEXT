@@ -5,6 +5,20 @@
 
 namespace Dx11InteropSwapchain
 {
+// A window callback can reenter Present while DXGI is resizing the same
+// source. Never wait on the thread that is servicing that callback.
+class SourceOperation
+{
+    std::atomic_flag& busy;
+    const bool admitted;
+
+public:
+    explicit SourceOperation(std::atomic_flag& flag) : busy(flag), admitted(!busy.test_and_set(std::memory_order_acquire)) {}
+    SourceOperation(const SourceOperation&) = delete;
+    ~SourceOperation() { if (admitted) busy.clear(std::memory_order_release); }
+    explicit operator bool() const { return admitted; }
+};
+
 struct ResizeArgs
 {
     UINT bufferCount;

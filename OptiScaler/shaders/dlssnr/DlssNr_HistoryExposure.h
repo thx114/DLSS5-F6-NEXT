@@ -13,6 +13,7 @@ struct Input {
     unsigned compare=0,debug=0,inputEncoding=0,colourEncoding=0;
     bool encodingKnown=true,encodingForced=false;
     float preExposure=1;
+    bool verifiedFinishedScene=false;
 };
 inline bool Independent(const Input& f,const DlssNrConstants& encode) {
     const bool domain=((f.colourEncoding==0||f.colourEncoding==2)&&f.inputEncoding==0) ||
@@ -21,6 +22,17 @@ inline bool Independent(const Input& f,const DlssNrConstants& encode) {
         !f.linearHdr&&!f.spatial&&!f.compare&&!f.debug&&domain&&
         encode.Mode==DlssNrMode_Encode&&encode.Passthrough==1&&encode.InputEncoding==f.inputEncoding&&
         std::isfinite(f.preExposure)&&f.preExposure>0;
+}
+// HDR and packed-model history is evaluated AFTER unpacking and final resolve.
+// These are route candidates only: the scene adapter still requires a complete
+// current resolve before admitting its ordinary, unpacked history grid.
+inline bool SceneDomain(const Input& f, const DlssNrConstants& encode) {
+    return f.feedback && (f.sourceOutput || (f.finishedPicture && f.verifiedFinishedScene)) &&
+        !f.beforeUpscale && !f.nativePreSr &&
+        (f.linearHdr || f.spatial) && !f.compare && !f.debug &&
+        encode.Mode == DlssNrMode_Encode && encode.Passthrough == (f.linearHdr ? 0u : 1u) &&
+        encode.InputEncoding == f.inputEncoding &&
+        std::isfinite(f.preExposure) && f.preExposure > 0;
 }
 inline DlssNrConstants CanonicalEncoding(const DlssNrConstants& source) {
     auto c=source;
@@ -33,6 +45,11 @@ inline DlssNrConstants CanonicalEncoding(const DlssNrConstants& source) {
         offsetof(DlssNrConstants,ExposureTrimAnchorExposure0)+16*sizeof(float));
     std::memset(reinterpret_cast<unsigned char*>(&c)+offsetof(DlssNrConstants,ExposureTrimAnchorExposure0),0,16*sizeof(float));
     c.AutoExposureShadowProtection=0;
+    return c;
+}
+inline DlssNrConstants SceneEncoding(const DlssNrConstants& resolve) {
+    auto c = CanonicalEncoding(resolve);
+    c.DebugScale = 1; // normal scene history never reads the HDR debug white point
     return c;
 }
 inline uint64_t Domain(const Input& f) {

@@ -1,4 +1,6 @@
 #include "GimiFormatText.h"
+#include "GimiBufferCompute.h"
+#include "GimiDx11Parameters.h"
 #include "third_party/textprinter/TextPrinterSource.h"
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
@@ -155,14 +157,14 @@ struct NativeComputePacket::Storage
     {
         Id shader = InvalidId;
         std::array<Dx11LeaseView, 4> resources{};
-        std::vector<float> image;
-        ComPtr<ID3D11Texture1D> parameters;
+        const IniParameterImage* image = nullptr;
         ComPtr<ID3D11ShaderResourceView> parameterView;
     };
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     std::shared_ptr<const Dx11StaticResources> statics;
     std::shared_ptr<const FormatTextLibrary> library;
+    std::shared_ptr<Dx11BufferCompute> bufferCompute;
     std::shared_ptr<const NativeTextShaderLibrary> textLibrary;
     SavedState saved, dispatchScope;
     NativeTextDrawState textState;
@@ -173,20 +175,23 @@ struct NativeComputePacket::Storage
     std::vector<Step> steps;
     std::vector<Dx11AliasChange> aliases;
     std::vector<Dx11RetainedBinding> clears;
-    UINT clearCount = 0, finalParameters = 0;
-    bool parameterCommit = false, postPhase = false;
-    std::vector<float> working;
+    std::vector<Binding> bufferClears;
+    UINT clearCount = 0;
+    bool postPhase = false;
+    std::shared_ptr<Dx11ParameterPages> parameters;
+    std::uint64_t initialParameterRevision = 0;
     UINT aliasCount = 0, dispatchCount = 0, drawCount = 0, stepCount = 0;
     bool prepared = false, submitted = false;
     void ReleaseTransient() noexcept
     {
         if (overlay) overlay->Retire();
-        overlayPrepared = false;
+        overlayPrepared = false; bufferCompute.reset();
         textState.ReleaseTransient(); saved.Reset(); dispatchScope.Reset(); context.Reset();
         for (UINT i = 0; i < aliasCount; ++i) aliases[i] = {};
         for (UINT i = 0; i < dispatchCount; ++i) dispatches[i].resources = {};
         for (UINT i = 0; i < clearCount; ++i) clears[i] = {};
-        clearCount = 0; parameterCommit = postPhase = false;
+        parameters.reset();
+        clearCount = 0; postPhase = false;
         aliasCount = dispatchCount = drawCount = stepCount = 0;
         prepared = submitted = false;
     }
@@ -214,15 +219,6 @@ struct NativeComputePacket::Storage
         }
         return provider && (provider->ResolvePrivateTexture(binding, out) || provider->RetainNativeReference(binding, out)) &&
             SameBinding(binding, out.value.binding);
-    }
-    bool ImmutableParameters(UINT initial, UINT& page) const noexcept
-    {
-        // The WHOLE tape-position image is the key, including restored text
-        // x/y/w and every unwritten default. Resolve it atomically: walking one
-        // scalar at a time would demand unreachable intermediate overlay pages.
-        // No upload, allocation, guessed defaults or partial-image fallback.
-        if (!statics->ParameterView(initial)) return false;
-        return statics->Files()->Parameters().Find(working, page) && statics->ParameterView(page) != nullptr;
     }
     bool Views(Dispatch& dispatch) const noexcept
     {
@@ -294,7 +290,7 @@ struct NativeComputePacket::Storage
         for (const auto value : paramsCpu) if (!std::isfinite(value)) return false;
         if (!(paramsCpu[2] > paramsCpu[0]) || !(paramsCpu[17] > 0) ||
             paramsCpu[16] < 0 || paramsCpu[16] > 2 || std::trunc(paramsCpu[16]) != paramsCpu[16]) return false;
-        const auto& image = dispatch.image;
+        const auto& image = *dispatch.image;
         if (!(image[0] > 0) || !(image[1] > 0) || !(image[3] > 0)) return false;
         const float scale = image[3] > 120 ? image[3] / 120 : 1;
         return std::isfinite(16 / image[0] * 2 * paramsCpu[17] * scale) &&
@@ -369,22 +365,10 @@ NativeComputePacket::NativeComputePacket(UINT actions, ID3D11Device* device,
     s.textLibrary = std::move(textLibrary);
     if (s.statics->Files()->Commands().Touches().backbufferViewport)
         s.overlay = std::make_unique<NativeOverlayPacket>(actions, device, s.statics);
-    s.aliases.resize(actions); s.clears.resize(actions); s.steps.resize(actions); s.working.resize(IniParameterScalars);
+    s.aliases.resize(actions); s.clears.resize(actions); s.bufferClears.resize(actions); s.steps.resize(actions);
     if (!s.textLibrary->stages.empty() && !s.textState.Initialize(device))
         throw std::runtime_error("Native text raster/blend/depth state creation failed");
-    D3D11_TEXTURE1D_DESC desc{};
-    desc.Width = IniParameterVectors; desc.MipLevels = desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; desc.Usage = D3D11_USAGE_DEFAULT; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-    view.Format = desc.Format; view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D; view.Texture1D.MipLevels = 1;
-    // A clear-only native plan does not need any formatter GPU parameters.
-    if (!s.library->shaders.empty()) for (auto& dispatch : s.dispatches)
-    {
-        dispatch.image.resize(IniParameterScalars);
-        if (FAILED(device->CreateTexture1D(&desc, nullptr, dispatch.parameters.GetAddressOf())) ||
-            FAILED(device->CreateShaderResourceView(dispatch.parameters.Get(), &view, dispatch.parameterView.GetAddressOf())))
-            throw std::runtime_error("Native FormatText packet parameter Texture1D/SRV creation failed");
-    }
+
 }
 NativeComputePacket::~NativeComputePacket() = default;
 const Plan* NativeComputePacket::Commands() const noexcept { return state_->library->plan.get(); }
@@ -394,17 +378,19 @@ UINT NativeComputePacket::AliasCount() const noexcept
 { return state_->aliasCount; }
 std::uint64_t NativeComputePacket::ReaderEpoch() const noexcept
 { return state_->overlayPrepared ? state_->overlay->Epoch() : 0; }
+bool NativeComputePacket::RetainsSwapChainBuffer() const noexcept
+{ return state_->overlayPrepared || state_->drawCount != 0; }
 UINT NativeComputePacket::DispatchCount() const noexcept { return state_->dispatchCount; }
 const Dx11RetainedBinding* NativeComputePacket::Clears() const noexcept { return state_->clears.data(); }
 UINT NativeComputePacket::ClearCount() const noexcept { return state_->clearCount; }
-bool NativeComputePacket::ParameterCommit() const noexcept { return state_->parameterCommit; }
-UINT NativeComputePacket::FinalParameters() const noexcept { return state_->finalParameters; }
+std::uint64_t NativeComputePacket::InitialParameterRevision() const noexcept { return state_->initialParameterRevision; }
 void NativeComputePacket::Retire() noexcept { state_->ReleaseTransient(); }
 NativeComputeExecutor::NativeComputeExecutor(UINT actions, unsigned flights, ID3D11Device* device,
     std::shared_ptr<const Dx11StaticResources> statics, std::shared_ptr<const FormatTextLibrary> library,
-    std::shared_ptr<const NativeTextShaderLibrary> textLibrary) : device_(device)
+    std::shared_ptr<const NativeTextShaderLibrary> textLibrary, std::shared_ptr<const Dx11ParameterFlights> parameterFlights)
+    : parameterFlights_(std::move(parameterFlights)), device_(device)
 {
-    if (!actions || actions > 4096 || !flights || flights > 16 || !device || !statics || !library || !textLibrary ||
+    if (!actions || actions > 4096 || !flights || flights > 16 || !device || !statics || !library || !textLibrary || !parameterFlights_ ||
         statics->Files()->PlanOwner() != library->plan || textLibrary->plan != library->plan)
         throw std::invalid_argument("Invalid native text preparation owner/capacity");
     flights_.reserve(flights);
@@ -412,7 +398,7 @@ NativeComputeExecutor::NativeComputeExecutor(UINT actions, unsigned flights, ID3
         flights_.push_back(std::shared_ptr<NativeComputePacket>(new NativeComputePacket(actions, device, statics, library, textLibrary)));
 }
 std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11DeviceContext* context,
-    IDXGISwapChain* chain, HWND window, const BatchView& batch, UINT parameterState, const char*& failure, Dx11ResourceProvider* privateTargets, std::uint64_t nativeEpoch, const OptiInput::GameCursorSnapshot* cursor) noexcept
+    IDXGISwapChain* chain, HWND window, const BatchView& batch, const CommandState& commands, const char*& failure, Dx11ResourceProvider* privateTargets, std::uint64_t nativeEpoch, const OptiInput::GameCursorSnapshot* cursor) noexcept
 {
     failure = "Native PRE/private-clear POST complete tape preflight failed";
     if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !OnDevice(context, device_) ||
@@ -423,26 +409,34 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
     auto& s = *packet->state_; s.ReleaseTransient();
     struct Abort { NativeComputePacket& packet; bool committed = false;
         ~Abort() { if (!committed) packet.Retire(); } } abort{*packet};
-    if (batch.plan != s.library->plan.get() || batch.count > s.aliases.size()) return {};
+    if (batch.plan != s.library->plan.get() || batch.plan != commands.PlanOwner().get() ||
+        batch.count > s.aliases.size()) return {};
+    s.parameters = parameterFlights_->Acquire();
+    if (!s.parameters || s.parameters->Owner() != s.statics)
+    { failure = "Native IniParams flight unavailable"; return {}; }
     s.context = context;
-    s.finalParameters = parameterState;
+    s.bufferCompute=privateTargets ? privateTargets->BufferComputeOwner() : nullptr;
+    s.parameters->Reset(commands.Parameters());
+    s.initialParameterRevision = commands.ParameterRevision();
     if (batch.phase == Phase::Post)
     {
         s.postPhase = true;
-        Microsoft::WRL::ComPtr<ID3D11Predicate> predicate; BOOL predicateValue = FALSE;
-        context->GetPredication(&predicate, &predicateValue);
-        if (predicate) { failure = "Conditional private clear cannot certify initialized contents"; return {}; }
+        bool hasClear = false;
+        for (UINT i = 0; i < batch.count; ++i) hasClear |= batch.actions[i].op == ActionOp::ClearTarget || batch.actions[i].op == ActionOp::ClearBuffer;
+        if (hasClear)
+        {
+            Microsoft::WRL::ComPtr<ID3D11Predicate> predicate; BOOL predicateValue = FALSE;
+            context->GetPredication(&predicate, &predicateValue);
+            if (predicate) { failure = "Conditional private clear cannot certify initialized contents"; return {}; }
+        }
         // Actual native return only. Every effect is a private clear; parameter
-        // actions select already-preloaded pages and publish after full submit.
+        // actions update CPU state and publish after the complete transaction.
         for (UINT i = 0; i < batch.count; ++i)
         {
             const auto& action = batch.actions[i];
             if (action.op == ActionOp::SetParameter)
             {
-                UINT next = 0;
-                if (!s.statics->WriteParameter(s.finalParameters, action.parameter, action.value, next) ||
-                    !s.statics->ParameterView(next)) return {};
-                s.finalParameters = next;
+                if (!s.parameters->Write(action.parameter, action.value)) return {};
             }
             else if (action.op == ActionOp::ClearTarget)
             {
@@ -454,17 +448,25 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
                     kept.ownedTexture->purpose != OwnedTexturePurpose::OutputDescription ||
                     action.binding.generation != s.statics->DeviceGeneration() ||
                     !ValidatePrivateTexture(*kept.ownedTexture, device_)) return {};
-                ++s.clearCount;
+                s.steps[s.stepCount++]={ActionOp::ClearTarget,s.clearCount}; ++s.clearCount;
+            }
+            else if (action.op==ActionOp::ClearBuffer)
+            {
+                Dx11LeaseView view;
+                if (!privateTargets || !privateTargets->PrepareBufferClear(action.binding,view) || !view.uav) return {};
+                const auto index=s.stepCount;
+                s.bufferClears[index]=action.binding;
+                s.steps[s.stepCount++]={ActionOp::ClearBuffer,index};
             }
             else return {}; // no text/draw/dispatch/alias setter GPU POST extension
         }
         if (FAILED(device_->GetDeviceRemovedReason())) return {};
-        s.parameterCommit = true; s.prepared = true; abort.committed = true; failure = nullptr; return packet;
+        s.prepared = true; abort.committed = true; failure = nullptr; return packet;
     }
     if (batch.phase != Phase::Pre) return {};
     bool overlayTape = false;
     for (UINT i = 0; i < batch.count; ++i)
-        overlayTape |= batch.actions[i].op == ActionOp::DebugOverlay || batch.actions[i].op == ActionOp::BackbufferViewport ||
+        overlayTape |= batch.actions[i].op == ActionOp::BackbufferDraw || batch.actions[i].op == ActionOp::DebugOverlay || batch.actions[i].op == ActionOp::BackbufferViewport ||
             batch.actions[i].op == ActionOp::BindOutput || batch.actions[i].op == ActionOp::Bind ||
             batch.actions[i].op == ActionOp::BeginMouse || batch.actions[i].op == ActionOp::EndMouse || batch.actions[i].op == ActionOp::MouseDraw;
     if (overlayTape)
@@ -476,8 +478,6 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
         // The caller cannot reserve or submit any prefix of a rejected tape.
     }
     bool awaitingRender = false;
-    if (batch.plan->Touches().iniParameters) for (Id scalar = 0; scalar < IniParameterScalars; ++scalar)
-        if (!s.statics->ReadParameter(parameterState, scalar, s.working[scalar])) return {};
     for (UINT i = 0; i < batch.count; ++i)
     {
         const auto& action = batch.actions[i];
@@ -490,24 +490,8 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
         }
         if (action.op == ActionOp::SetParameter)
         {
-            const bool textScalar = !s.library->shaders.empty() &&
-                (action.parameter == 0 || action.parameter == 1 || action.parameter == 3);
-            const bool overlayScalar = s.overlayPrepared &&
-                (action.parameter == 2 || action.parameter == 3 || action.parameter == 70 * 4);
-            const bool mouseScalar = s.overlayPrepared && cursor && !batch.plan->SoftwareMouse().empty() && action.parameter < 8;
-            const bool finiteScalar = action.parameter >= 8 && action.parameter < IniParameterScalars;
-            if ((!finiteScalar && !textScalar && !overlayScalar && !mouseScalar) || !std::isfinite(action.value)) return {};
-            if (finiteScalar)
-            {
-                // This is CPU page selection only. Retain ALL tape-position
-                // values, including intermediate writes and the final restore.
-                UINT next = 0;
-                if (!s.statics->WriteParameter(s.finalParameters, action.parameter, action.value, next) ||
-                    !s.statics->ParameterView(next))
-                { failure = "Native finite parameter transition is absent from immutable preloaded pages"; return {}; }
-                s.finalParameters = next;
-            }
-            s.working[action.parameter] = action.value;
+            if (!s.parameters->Write(action.parameter, action.value)) return {};
+
         }
         else if (action.op == ActionOp::SetResource)
         {
@@ -523,7 +507,10 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
             if (!s.library->shaders[dispatch.shader].object || !OnDevice(s.library->shaders[dispatch.shader].object.Get(), device_)) return {};
             for (unsigned n = 0; n < 4; ++n)
                 if (!s.statics->Resolve(action.formatBindings[n], dispatch.resources[n])) return {};
-            std::copy(s.working.begin(), s.working.end(), dispatch.image.begin());
+            unsigned reader = 0;
+            if (!s.parameters->Reader(reader)) { failure = "Native parameter reader capacity exhausted"; return {}; }
+            dispatch.image = &s.parameters->Image(reader);
+            dispatch.parameterView = s.parameters->View(reader);
             if (!s.Views(dispatch)) { failure = "FormatText real view/shape/data/device/parameter contract unavailable"; return {}; }
             s.steps[s.stepCount++] = {ActionOp::FormatText, s.dispatchCount};
             ++s.dispatchCount; awaitingRender = true;
@@ -543,44 +530,40 @@ std::shared_ptr<NativeComputePacket> NativeComputeExecutor::Prepare(ID3D11Device
             ++s.drawCount; awaitingRender = false;
         }
         else if (s.overlayPrepared && (action.op == ActionOp::BeginMouse || action.op == ActionOp::EndMouse ||
-            action.op == ActionOp::MouseDraw || (action.op == ActionOp::Bind &&
+            action.op == ActionOp::MouseDraw || (s.overlay->InMouseScope() && action.op == ActionOp::Bind &&
             (action.destination.kind == TargetKind::VertexTexture || action.destination.kind == TargetKind::PixelTexture) &&
             (action.destination.index == 100 || action.destination.index == 101))))
         {
             UINT index = 0;
-            if (!cursor || !s.overlay->PrepareMouse(action, s.working.data(), *cursor, privateTargets, index, failure)) return {};
+            unsigned reader = 0;
+            ID3D11ShaderResourceView* view = nullptr;
+            if (action.op == ActionOp::MouseDraw)
+            {
+                if (!s.parameters->Reader(reader)) { failure = "Native parameter reader capacity exhausted"; return {}; }
+                view = s.parameters->View(reader);
+            }
+            if (!cursor || !s.overlay->PrepareMouse(action, s.parameters->Working().data(), view, *cursor, privateTargets, index, failure)) return {};
             s.steps[s.stepCount++] = {action.op, index};
         }
         else if (s.overlayPrepared && (action.op == ActionOp::BindOutput || action.op == ActionOp::BackbufferViewport ||
-            action.op == ActionOp::Bind || action.op == ActionOp::DebugOverlay))
+            action.op == ActionOp::Bind || action.op == ActionOp::BackbufferDraw || action.op == ActionOp::DebugOverlay))
         {
-            UINT page = parameterState, index = 0;
-            if (action.op == ActionOp::DebugOverlay && !s.ImmutableParameters(parameterState, page))
-            { failure = "Native overlay t120 must exactly match the complete tape-position image in immutable pages"; return {}; }
-            if (!s.overlay->PrepareAction(action, page, privateTargets, index, failure)) return {};
+            UINT reader = 0, index = 0;
+            ID3D11ShaderResourceView* view = nullptr;
+            if (action.op == ActionOp::DebugOverlay || action.op == ActionOp::BackbufferDraw)
+            {
+                if (!s.parameters->Reader(reader)) { failure = "Native parameter reader capacity exhausted"; return {}; }
+                view = s.parameters->View(reader);
+            }
+            if (!s.overlay->PrepareAction(action, s.parameters->Working().data(), view, privateTargets, index, failure)) return {};
             s.steps[s.stepCount++] = {action.op, index};
         }
         else return {};
     }
     if ((s.drawCount && (awaitingRender || s.drawCount != s.dispatchCount)) ||
         (awaitingRender && s.textLibrary && !s.textLibrary->stages.empty())) return {};
-    // Dynamic text/Mouse/overlay coordinates must still restore. Persistent
-    // finite core flags instead publish the exact final full image, after the
-    // same complete tape submission and semantic commit as its alias journal.
-    if (batch.plan->Touches().iniParameters)
-    {
-        for (Id scalar = 0; scalar < 8; ++scalar)
-        {
-            float initial;
-            if (!s.statics->ReadParameter(parameterState, scalar, initial) ||
-                IniParameterBits(initial) != IniParameterBits(s.working[scalar]))
-            { failure = "Native PRE must restore its dynamic IniParams before any GPU effect"; return {}; }
-        }
-        UINT page = 0;
-        if (!s.ImmutableParameters(parameterState, page) || page != s.finalParameters)
-        { failure = "Native PRE final full parameter image differs from its finite transaction"; return {}; }
-        s.parameterCommit = true;
-    }
+    // The interpreter commits the final CPU image with the complete semantic
+    // transaction. Every reached GPU reader already owns its tape-position image.
     if (s.overlayPrepared && !s.overlay->EndPrepare(context, failure)) return {};
     // Whole-entry hazards plus each component's exact resource roles prove
     // cross-segment safety: text's UAV is a fixed structured buffer; overlay
@@ -604,10 +587,16 @@ NativeComputeResult NativeComputeExecutor::Submit(ID3D11DeviceContext* context, 
     if (s.postPhase)
     {
         bool consumed = false;
-        for (UINT i = 0; i < s.clearCount; ++i)
+        for (UINT i = 0; i < s.stepCount; ++i)
         {
             consumed = true; // BEFORE the void GPU call; never publish on partial failure
-            ClearPrivateTexture(context, *s.clears[i].ownedTexture);
+            const auto& step=s.steps[i];
+            if (step.op==ActionOp::ClearBuffer)
+            {
+                if (!s.bufferCompute || !s.bufferCompute->Clear(context,s.bufferClears[step.index]))
+                    return {false,consumed,"Private buffer clear failed; submitted owners require quarantine"};
+            }
+            else ClearPrivateTexture(context, *s.clears[step.index].ownedTexture);
             if (FAILED(device_->GetDeviceRemovedReason()))
                 return {false, consumed, "Private target clear device loss; submitted owners require quarantine"};
         }
@@ -622,6 +611,11 @@ NativeComputeResult NativeComputeExecutor::Submit(ID3D11DeviceContext* context, 
     };
     try
     {
+        if (s.parameters->Count())
+        {
+            consumed = true; // packet already reserved by the real reader owner
+            s.parameters->Upload(context);
+        }
         const UINT keep = ~UINT{0}; const UINT zero[4]{};
         ID3D11UnorderedAccessView* none = nullptr;
         for (UINT i = 0; i < s.stepCount; ++i)
@@ -643,7 +637,6 @@ NativeComputeResult NativeComputeExecutor::Submit(ID3D11DeviceContext* context, 
                     dispatch.resources[2].srv, dispatch.parameterView.Get()};
                 for (unsigned n = 0; n < std::size(Slots); ++n) context->CSSetShaderResources(Slots[n], 1, &views[n]);
                 context->CSSetShader(s.library->shaders[dispatch.shader].object.Get(), nullptr, 0);
-                context->UpdateSubresource(dispatch.parameters.Get(), 0, nullptr, dispatch.image.data(), 0, 0);
                 context->ClearUnorderedAccessViewUint(dispatch.resources[3].uav, zero);
                 auto* output = dispatch.resources[3].uav;
                 context->CSSetUnorderedAccessViews(0, 1, &output, &keep);

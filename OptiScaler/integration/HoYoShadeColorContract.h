@@ -66,6 +66,20 @@ constexpr Formats ResolveSource(DXGI_FORMAT endpoint) noexcept
     }
 }
 
+// The ZZZ NGX adapter operates on source values. For RGBA8/BGRA8 the
+// private RTV reads and writes normalized channel bytes, including alpha.
+// CopyTextureRegion preserves those bytes on both sides of the effect.
+// This choice never supplies colour-space metadata to a display endpoint.
+constexpr Formats ExternalNgxSource(DXGI_FORMAT storage) noexcept
+{
+    DXGI_FORMAT view = storage;
+    if (storage == DXGI_FORMAT_R8G8B8A8_TYPELESS) view = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (storage == DXGI_FORMAT_B8G8R8A8_TYPELESS) view = DXGI_FORMAT_B8G8R8A8_UNORM;
+    auto result = ResolveSource(view);
+    result.endpoint = storage;
+    return result;
+}
+
 // The producer supplies the source storage and its actual typed view. The
 // retained bridge input supplies the transport allocation, which may remain
 // typeless. This tuple describes byte-compatible copies, never color transfer.

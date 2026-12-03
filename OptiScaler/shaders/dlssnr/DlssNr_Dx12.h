@@ -21,6 +21,7 @@
 #include "DlssNr_DetailReuseConstants.h"
 #include "DlssNr_DetailStabilitySample.h"
 #include "DlssNr_LutConstants.h"
+#include "DlssNr_MappedConstants.h"
 #include "DlssNr_Spatial.h"
 #include "DlssNr_SubmissionLifetime.h"
 #include "DlssNr_OrderedLifetime.h"
@@ -61,7 +62,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // dispatches recorded onto one command list all map and overwrite the same upload buffer before
     // any of them executes, so every pass ends up reading whichever constants were written last --
     // encode and downsample would run with the resolve's parameters.
-    ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] = {};
+    DlssNrMappedConstants<sizeof(DlssNrConstants)> _constantBuffers[DLSSNR_NUM_OF_HEAPS];
 
     uint32_t _heapIndex = 0;
     DlssNrGpuLifetime::Use _heapUses[DLSSNR_NUM_OF_HEAPS];
@@ -70,7 +71,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // lazy slots are enough for the bounded preview; saturation skips inspection.
     static constexpr unsigned kHistoryInspectHeapCount = 3;
     FrameDescriptorHeap _historyInspectHeaps[kHistoryInspectHeapCount];
-    ID3D12Resource* _historyInspectConstants[kHistoryInspectHeapCount] = {};
+    DlssNrMappedConstants<sizeof(DlssNrConstants)> _historyInspectConstants[kHistoryInspectHeapCount];
     DlssNrGpuLifetime::Use _historyInspectUses[kHistoryInspectHeapCount];
     unsigned _historyInspectIndex = 0;
     bool _historyInspectReady = false, _historyInspectFailed = false;
@@ -79,7 +80,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // The shared table reads seven inputs and writes up to four outputs. Unused slots
     // still need a view bound -- an unbound descriptor is not an empty read, it is a read from
     // nothing -- so a stand-in is written into whichever are spare.
-    static constexpr uint32_t kSrvCount = 8; // t5 depth/distrust; t6/t7 optional adjacent stability sample
+    static constexpr uint32_t kSrvCount = 9;
     static constexpr uint32_t kUavCount = 5; // answer, original residual, birth context, optional stability sample
 
     uint32_t _numThreadsX = 8;
@@ -90,6 +91,15 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // dlssnr.hlsl blob is never regenerated (a current dxc produces materially different DXIL
     // from the committed one). Null on backends/builds where the finished-colour shader is absent.
     ID3D12PipelineState* _finishedColorPipelineState = nullptr;
+
+    // Post-resolve scene history shares the completion-aware dispatch ring,
+    // but has no exposure/group-reduction code in its compute program.
+    ID3D12PipelineState* _sceneHistoryPipelineState[2] {};
+    ID3D12PipelineState* _sceneComposeInPlacePipelineState[2] {};
+    bool _sceneHistoryPipelineFailed[2] {};
+    bool _sceneComposeInPlacePipelineFailed[2] {};
+    DXGI_FORMAT _sceneComposeViewFormat = DXGI_FORMAT_UNKNOWN;
+    bool _sceneComposeTypedLoad = false;
 
     // Display-only input preview, independent bytecode; uses the completion-aware shared ring.
 
@@ -106,6 +116,12 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     // failed to build.
     ID3D12PipelineState* _detailReusePipelineState = nullptr;
     bool _detailReusePipelineFailed = false;
+    ID3D12PipelineState* _reconstructionPipelineState[2] {};
+    ID3D12PipelineState* _cameraFitPipelineState = nullptr;
+    ID3D12PipelineState* _layerTransferPipeline = nullptr;
+    bool _layerTransferFailed = false;
+    bool _cameraFitPipelineFailed = false;
+    bool _reconstructionPipelineFailed[2] {};
 
     // Compress screen edges (dlssnr_spatial.hlsl): the colour pack / unpack and the depth + motion pack are two
     // pipelines of one shader, built on first use the same way. Not retried once they failed to build.
@@ -175,18 +191,19 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     void Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* colour, ID3D12Resource* depth,
                   ID3D12Resource* motion, ID3D12Resource* output, const DlssNrFrameInfo& frame,
                   ID3D12CommandQueue* timingQueue = nullptr);
+    struct FullCurrentResult { bool complete = false, packed = false; };
+    void Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* colour, ID3D12Resource* depth,
+                  ID3D12Resource* motion, ID3D12Resource* output, const DlssNrFrameInfo& frame,
+                  ID3D12CommandQueue* timingQueue, FullCurrentResult* fullCurrentAnswer);
 
-    // Records one pass. Resources that a given mode does not read may be null; a stand-in is bound in
-    // their place so every descriptor in the table is valid.
-    // One compute pass. The public entry below drives three of these plus the model.
+    // Records one pass. Unused inputs may be null; t4 can carry the layer UI mask.
     bool DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
                   ID3D12Resource* InSource, ID3D12Resource* InModel, ID3D12Resource* InOriginal,
-                  ID3D12Resource* InMotion,
-                  // Vestigial. Fed to the slot the removed edit accumulator read its history from;
-                  // nothing reads it now and every caller passes nullptr. Kept only so the binding
-                  // table keeps its shape -- not evidence that temporal accumulation exists.
-                  ID3D12Resource* InPrevEdit, ID3D12Resource* OutTarget,
-                  ID3D12Resource* OutKeep);
+                  ID3D12Resource* InMotion, ID3D12Resource* InPrevEdit, ID3D12Resource* OutTarget,
+                    ID3D12Resource* OutKeep, ID3D12Resource* previousVisibility = nullptr,
+                    ID3D12Resource* sceneMotion = nullptr, ID3D12Resource* sceneMotionChange = nullptr,
+                    ID3D12Resource* cameraFit = nullptr, bool legacyGenshinScene = false);
+    bool PrepareSceneComposeInPlace(const D3D12_RESOURCE_DESC& output, bool legacyGenshinScene = false);
 
     // One compute pass of Finished Picture's shader (dlssnr_finished_color.hlsl). Same descriptor
     // table shape as DispatchPass; binds _finishedColorPipelineState instead of _pipelineState.
@@ -194,7 +211,7 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     bool DispatchResidualPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
                               ID3D12Resource* InSource, ID3D12Resource* InModel,
                               ID3D12Resource* InOriginal, ID3D12Resource* InMotion,
-                              ID3D12Resource* OutTarget);
+                              ID3D12Resource* OutTarget, bool flipGainY = false);
 
     // One stats pass of "Tune for this scene" (dlssnr_detail_stats.hlsl): 64x64 thread groups, one per tile, into
     // the 256x64 RGBA32F grid. Same descriptor table shape as DispatchPass. False (no-op) if the PSO cannot be built.
@@ -220,7 +237,9 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
                              ID3D12Resource* In2, ID3D12Resource* In3, ID3D12Resource* In4, ID3D12Resource* OutTarget,
                              ID3D12Resource* OutSecond, ID3D12Resource* InHistoryDistrust = nullptr,
                              ID3D12Resource* OutContext = nullptr,
-                             DlssNrDetailStabilitySample InStability = {}, DlssNrDetailStabilitySample OutStability = {});
+                             DlssNrDetailStabilitySample InStability = {}, DlssNrDetailStabilitySample OutStability = {},
+                             ID3D12Resource* InLighting = nullptr, ID3D12Resource* OutLighting = nullptr,
+                             bool legacyGenshinScene = false);
 
     // Compress screen edges (dlssnr_spatial.hlsl, DlssNr_Spatial.h). SpatialReady builds the pipelines on first use and
     // says whether there are any; DispatchSpatial is false (no-op) without them. Same descriptor table shape as

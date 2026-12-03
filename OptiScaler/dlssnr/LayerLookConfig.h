@@ -1,9 +1,41 @@
 #pragma once
 #include "LayerLookProfile.h"
 #include <string>
+#include <charconv>
+#include <limits>
+#include <optional>
 
 namespace DlssNr::LayerLook
 {
+// Preserve every stored float bit across INI save/reload, including values
+// outside the drag rail and values too small for fixed six-decimal output.
+inline std::string FloatText(std::optional<float> value)
+{
+    if (!value) return "auto";
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *value,
+        std::chars_format::general, std::numeric_limits<float>::max_digits10);
+    return std::string(buffer, result.ptr);
+}
+
+template<class Configuration, class ReadFloat>
+void LoadGlobal(Configuration& config, ReadFloat readFloat)
+{
+    Visit(config, [&](unsigned i, auto& option) {
+        auto value = readFloat(std::string("Look") + Parameters[i].key);
+        if (value) *value = Sanitize(*value, Parameters[i]);
+        option.set_from_config(value);
+    });
+}
+
+template<class Configuration, class WriteFloat>
+void SaveGlobal(Configuration& config, WriteFloat writeFloat)
+{
+    Visit(config, [&](unsigned i, auto& option) {
+        writeFloat(std::string("Look") + Parameters[i].key, option.value_for_config());
+    });
+}
+
 template<class Configuration, class ReadBool, class ReadUInt, class ReadFloat>
 void Load(Configuration& config, ReadBool readBool, ReadUInt readUInt, ReadFloat readFloat)
 {
@@ -24,7 +56,7 @@ void Load(Configuration& config, ReadBool readBool, ReadUInt readUInt, ReadFloat
         storage.uiMask.set_from_config(uiMask);
         Visit(storage, [&](unsigned i, auto& option) {
             auto value = readFloat(prefix + Parameters[i].key);
-            if (value) *value = Bound(*value, Parameters[i]);
+            if (value) *value = Sanitize(*value, Parameters[i]);
             option.set_from_config(value);
         });
     }

@@ -106,6 +106,19 @@ std::shared_ptr<const NativeTextShaderLibrary> CreateNativeTextShaderLibrary(
                     Font | Parameters, ps))
             { fail("RenderText VS/GS/PS compile or exact reflected resource ABI refused"); return {}; }
             auto& stage = library->stages[id];
+            D3D11_BLEND_DESC blend{};
+            auto& rt = blend.RenderTarget[0]; rt.BlendEnable = TRUE;
+            switch (spec.blendSource)
+            {
+            case TextBlendSource::SourceAlpha: rt.SrcBlend = D3D11_BLEND_SRC_ALPHA; break;
+            case TextBlendSource::One: rt.SrcBlend = D3D11_BLEND_ONE; break;
+            default: fail("Unsupported RenderText blend source"); return {};
+            }
+            rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D11_BLEND_OP_ADD;
+            rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlendAlpha = D3D11_BLEND_ZERO;
+            rt.BlendOpAlpha = D3D11_BLEND_OP_ADD; rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (FAILED(device->CreateBlendState(&blend, stage.blend.GetAddressOf())))
+            { fail("Real RenderText blend state creation failed"); return {}; }
             if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
                     stage.vs.GetAddressOf())) ||
                 FAILED(device->CreateGeometryShader(gs->GetBufferPointer(), gs->GetBufferSize(), nullptr,
@@ -243,12 +256,6 @@ bool NativeTextDrawState::Initialize(ID3D11Device* device) noexcept
     raster.FillMode = D3D11_FILL_SOLID; raster.CullMode = D3D11_CULL_NONE;
     raster.DepthClipEnable = FALSE; // original TextPrinter packs a texcoord in z
     if (FAILED(device->CreateRasterizerState(&raster, overlayRaster_.GetAddressOf()))) return false;
-    D3D11_BLEND_DESC blend{};
-    auto& rt = blend.RenderTarget[0]; rt.BlendEnable = TRUE;
-    rt.SrcBlend = D3D11_BLEND_SRC_ALPHA; rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA; rt.BlendOp = D3D11_BLEND_OP_ADD;
-    rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlendAlpha = D3D11_BLEND_ZERO; rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device->CreateBlendState(&blend, overlayBlend_.GetAddressOf()))) return false;
     D3D11_DEPTH_STENCIL_DESC depth{}; depth.DepthEnable = FALSE; depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     if (FAILED(device->CreateDepthStencilState(&depth, overlayDepth_.GetAddressOf()))) return false;
     return true;
@@ -258,7 +265,7 @@ bool NativeTextDrawState::Prepare(ID3D11DeviceContext* c, IDXGISwapChain* chain,
     ID3D11Device* device, HWND expectedWindow) noexcept
 {
     ReleaseTransient();
-    if (!c || !chain || !device || !expectedWindow || !overlayRaster_ || !overlayBlend_ || !overlayDepth_ ||
+    if (!c || !chain || !device || !expectedWindow || !overlayRaster_ || !overlayDepth_ ||
         c->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !OnDevice(c, device)) return false;
     DWORD process = 0;
     if (!IsWindow(expectedWindow) || !GetWindowThreadProcessId(expectedWindow, &process) ||
@@ -296,7 +303,7 @@ bool NativeTextDrawState::Draw(ID3D11DeviceContext* c, const NativeTextStages& s
     ID3D11ShaderResourceView* font, ID3D11ShaderResourceView* positions, ID3D11ShaderResourceView* text,
     ID3D11ShaderResourceView* parameters, ID3D11ShaderResourceView* ini) noexcept
 {
-    if (!prepared_ || !scope_.Capture(c)) return false;
+    if (!prepared_ || !shaders.blend || !scope_.Capture(c)) return false;
     struct RestoreScope { Snapshot& saved; ID3D11DeviceContext* c;
         ~RestoreScope() { saved.Restore(c); } } restore{scope_, c};
     ID3D11RenderTargetView* target = target_.Get();
@@ -312,7 +319,7 @@ bool NativeTextDrawState::Draw(ID3D11DeviceContext* c, const NativeTextStages& s
     c->IASetInputLayout(nullptr); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
     c->RSSetState(overlayRaster_.Get()); c->RSSetViewports(1, &overlayViewport_);
     c->OMSetRenderTargets(1, &target, nullptr);
-    c->OMSetBlendState(overlayBlend_.Get(), factor, 0xffffffffu);
+    c->OMSetBlendState(shaders.blend.Get(), factor, 0xffffffffu);
     c->OMSetDepthStencilState(overlayDepth_.Get(), 0);
     ID3D11ShaderResourceView* gsViews[] = {font, positions, text, parameters, ini};
     ID3D11ShaderResourceView* psViews[] = {font, parameters};

@@ -11,6 +11,8 @@ struct ID3D12Device;
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct NVSDK_NGX_Handle;
+struct NVSDK_NGX_Parameter;
+struct ID3D12GraphicsCommandList;
 namespace interop { struct BeforeSrInput; }
 namespace neo::ngx { struct F6EvalReceiptV1; }
 namespace NgxInput
@@ -20,6 +22,7 @@ namespace NgxInput
 bool CanAttachNativeDx12Input(ID3D12Device* device);
 bool AttachNativeDx12Input(ID3D12Device* device);
 bool DetachNativeDx12Input();
+void FilterExternalSrInput(ID3D12GraphicsCommandList*, const NVSDK_NGX_Parameter*, uint64_t stream, std::optional<int> flags);
 // Internal TAA source: attach a real device without fabricating an NGX Init
 // call or replacing the game's app metadata. Release bypasses external ASI
 // feature caches, after the caller's D3D11 tail and the provider's own fences.
@@ -45,6 +48,7 @@ template <typename FeatureType> struct ContextData
     // The selected/fallback target belongs to this rebuild, across all phases.
     std::optional<Upscaler> rebuildBackend;
     uint64_t rebuildRequestRevision = 0;
+    std::shared_ptr<const uint64_t> exposureRebuild;
 
     ContextData() = default;
     ContextData(const ContextData&) = delete;
@@ -64,12 +68,14 @@ template <typename FeatureType> struct ContextData
             changeBackendCounter = std::exchange(other.changeBackendCounter, 0);
             rebuildBackend = std::exchange(other.rebuildBackend, std::nullopt);
             rebuildRequestRevision = std::exchange(other.rebuildRequestRevision, 0);
+            exposureRebuild = std::move(other.exposureRebuild);
         }
         return *this;
     }
 
     void ClearCreateParams()
     {
+        exposureRebuild.reset();
         createParams = nullptr;
         createParamsOwner.reset();
     }

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 
+namespace taa { class SharedInputsDx11; }
 namespace taa::source_output {
 // A synchronous producer capability, separate from UI/API names and diagnostic
 // metadata. It never owns resources or certifies GPU completion.
@@ -32,17 +33,21 @@ inline bool Creating(uintptr_t context,uintptr_t parameters) noexcept {
     return context && parameters && context==creationContext && parameters==creationParameters;
 }
 inline thread_local const Call* current=nullptr;
+inline thread_local SharedInputsDx11* sharedInputs=nullptr;
 inline thread_local bool bridgeCall=false;
 inline thread_local bool matchedCall=false;
 inline std::atomic_bool bridgeSelected{false};
 class Scope final {
     const Call* previous_=current;
+    SharedInputsDx11* previousInputs_=sharedInputs;
     bool previousBridge_=bridgeCall,previousMatched_=matchedCall;
     bool previousSelection_=bridgeSelected.load(std::memory_order_acquire);
     Call call_;
 public:
-    explicit Scope(Call call) noexcept : call_(call) {current=&call_;bridgeCall=false;matchedCall=false;}
-    ~Scope(){current=previous_;bridgeCall=previousBridge_;matchedCall=previousMatched_;if(previous_)bridgeSelected.store(previousSelection_,std::memory_order_release);}
+    explicit Scope(Call call, SharedInputsDx11* inputs=nullptr) noexcept : call_(call) {
+        current=&call_;sharedInputs=inputs;bridgeCall=false;matchedCall=false;
+    }
+    ~Scope(){current=previous_;sharedInputs=previousInputs_;bridgeCall=previousBridge_;matchedCall=previousMatched_;if(previous_)bridgeSelected.store(previousSelection_,std::memory_order_release);}
     Scope(const Scope&)=delete;
     Scope& operator=(const Scope&)=delete;
 };
@@ -61,6 +66,9 @@ inline bool PreparedRasterGuides(unsigned handle) noexcept {
 }
 inline bool Authorized(unsigned long long generation) noexcept {
     return current && current->Valid() && bridgeCall && current->handle==generation;
+}
+inline SharedInputsDx11* BridgeInputs(unsigned long long generation) noexcept {
+    return Authorized(generation) ? sharedInputs : nullptr;
 }
 inline bool Selected(bool ownsInput) noexcept {
     return bridgeSelected.load(std::memory_order_acquire) && (ownsInput || (current && bridgeCall));

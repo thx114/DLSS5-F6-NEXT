@@ -42,6 +42,7 @@ enum class Page : unsigned char
     ProUidAuthorization,
     ProFilters, // append; retain all historical Page values and INI names
     FrameGenerationAdvanced,
+    NrLook, // append; dedicated Fine-tune (Look) tab right beside Core
 };
 
 struct PageInfo
@@ -57,11 +58,11 @@ inline constexpr PageInfo kPages[] = {
     { "framegen", "帧生成", "Frame generation" },
     { "image", "图像", "Image" },
     { "framerate", "帧率", "Framerate" },
-    { "overlay", "界面与外观", "Interface & appearance" },
+    { "overlay", "界面与热键", "Interface & keys" },
     { "input", "快捷键", "Keybindings" },
     { "misc", "杂项", "Miscellaneous" },
     { "nr.f5low", "光学 F5Low", "Optical F5Low" },
-    { "nr.status", "全局", "Global" },
+    { "nr.status", "核心", "Core" },
     { "nr.options", "NR 选项", "NR options" },
     { "nr.input", "NR 输入", "NR input" },
     { "nr.output", "NR 输出", "NR output" },
@@ -69,33 +70,45 @@ inline constexpr PageInfo kPages[] = {
     { "nr.debug", "对比与调试", "Compare & debug" },
     { "nr.layer1", "第一层", "Layer 1" },
     { "nr.layer2", "第二层", "Layer 2" },
-    { "nr.unsorted", "NR 未整理", "NR unsorted" },
+    { "nr.unsorted", "第 4+ 层", "Layer 4+" },
     { "hdr", "HDR", "HDR" },
-    { "debug", "调试", "Debug" },
+    { "debug", "诊断与排障", "Diagnostics & debug" },
     { "diagnostics", "诊断与性能", "Diagnostics / performance" },
-    { "nr.reuse", "多帧NR复用", "Multi-frame NR reuse" },
+    { "nr.reuse", "多帧重构", "Reconstruction" },
     { "developer", "开发者", "Developer" },
     { "nr.layer3", "第三层", "Layer 3" },
-    { "pro.gimi", "GIMI", "GIMI" },
-    { "pro.uid", "UID与授权", "UID & authorization" },
-    { "pro.filters", "HoYoShade 滤镜", "HoYoShade filters" },
-    { "framegen.advanced", "高级", "Advanced" },
+    { "pro.gimi", "模组", "Mods" },
+    { "pro.uid", "UID 与授权", "UID & authorization" },
+    { "pro.filters", "滤镜", "Filters" },
+    { "framegen.advanced", "低延迟", "Low latency" },
+    { "nr.look", "精调", "Fine-tune" },
 };
 
 inline constexpr size_t kPageCount = sizeof(kPages) / sizeof(kPages[0]);
 
-inline constexpr bool IsNeuralRendering(Page page) { return (page >= Page::NrF5Low && page <= Page::NrUnsorted) || page == Page::NrReuse || page == Page::Hdr || page == Page::NrLayer3; }
+inline constexpr bool IsNeuralRendering(Page page)
+{
+    return page == Page::NrStatus || page == Page::NrLook ||
+           page == Page::NrLayer1 || page == Page::NrLayer2 ||
+           page == Page::NrLayer3 || page == Page::NrUnsorted ||
+           page == Page::NrReuse || page == Page::Hdr;
+}
 
-// Preserve enum values and INI names; legacy requests resolve to their new owning tab.
+// Preserve enum values and INI names; legacy/removed pages resolve cleanly to their new owner.
 inline constexpr Page NavigationPage(Page page)
 {
     switch (page)
     {
-    case Page::NrOutput: return Page::NrStatus;
-    case Page::NrInput: return Page::NrStatus;
-    case Page::NrPasses: return Page::NrLayer1;
+    case Page::NrOutput:
+    case Page::NrInput:
     case Page::NrOptions: return Page::NrStatus;
-    case Page::NrDebug: return Page::Debug;
+    case Page::NrPasses: return Page::NrLayer1;
+    case Page::Framerate: return Page::FrameGenerationAdvanced;
+    case Page::Input: return Page::OverlayLook;
+    case Page::NrDebug:
+    case Page::Misc:
+    case Page::Diagnostics:
+    case Page::Developer: return Page::Debug;
     default: return page;
     }
 }
@@ -108,32 +121,34 @@ inline bool Show(Category category)
     return category == Category::Core || (category == Category::Unfinished
         ? MenuVisibility().unfinished : MenuVisibility().nonessential);
 }
-inline constexpr bool IsVisiblePage(Page page, bool nonessential = MenuVisibility().nonessential)
+inline constexpr bool IsVisiblePage(Page page, bool /*nonessential*/ = MenuVisibility().nonessential)
 {
-    return NavigationPage(page) == page && (page != Page::Diagnostics || nonessential);
+    return NavigationPage(page) == page;
 }
 
-enum class Group : unsigned char { Sr, Nr, Fg, Pro, Settings };
-inline constexpr size_t kGroupCount = 5;
+enum class Group : unsigned char { Sr, Nr, Fg, Mod, Filter, Settings };
+inline constexpr size_t kGroupCount = 6;
 
 // Display order is independent of stable enum/INI identities.
 inline constexpr Page kNavigationPages[] = {
-    Page::Upscaler, Page::Image,
-    Page::NrStatus, Page::NrLayer1, Page::NrLayer2, Page::NrLayer3, Page::NrUnsorted, Page::NrReuse, Page::NrF5Low, Page::Hdr,
-    Page::FrameGeneration, Page::FrameGenerationAdvanced, Page::Framerate,
-    Page::ProGimi, Page::ProUidAuthorization, Page::ProFilters,
-    Page::OverlayLook, Page::Input, Page::Misc, Page::Debug, Page::Diagnostics, Page::Developer,
+    Page::Upscaler, Page::Image, Page::NrF5Low,
+    Page::NrStatus, Page::NrLook, Page::NrLayer1, Page::NrLayer2, Page::NrLayer3, Page::NrUnsorted, Page::NrReuse, Page::Hdr,
+    Page::FrameGeneration, Page::FrameGenerationAdvanced,
+    Page::ProUidAuthorization, Page::ProGimi,
+    Page::ProFilters,
+    Page::OverlayLook, Page::Debug,
 };
 
 inline constexpr Group GroupOf(Page page)
 {
     page = NavigationPage(page);
-    if (page == Page::ProGimi || page == Page::ProUidAuthorization || page == Page::ProFilters) return Group::Pro;
+    if (page == Page::ProGimi || page == Page::ProUidAuthorization) return Group::Mod;
+    if (page == Page::ProFilters) return Group::Filter;
     if (IsNeuralRendering(page))
         return Group::Nr;
-    if (page == Page::FrameGeneration || page == Page::FrameGenerationAdvanced || page == Page::Framerate)
+    if (page == Page::FrameGeneration || page == Page::FrameGenerationAdvanced)
         return Group::Fg;
-    if (page == Page::Upscaler || page == Page::Image)
+    if (page == Page::Upscaler || page == Page::Image || page == Page::NrF5Low)
         return Group::Sr;
     return Group::Settings;
 }
@@ -142,13 +157,33 @@ inline constexpr Page DefaultPage(Group group)
 {
     switch (group)
     {
-    case Group::Pro: return Page::ProGimi;
+    case Group::Mod: return Page::ProUidAuthorization;
+    case Group::Filter: return Page::ProFilters;
     case Group::Nr: return Page::NrStatus;
     case Group::Fg: return Page::FrameGeneration;
     case Group::Settings: return Page::OverlayLook;
     default: return Page::Upscaler;
     }
 }
+
+struct ModAccess
+{
+    bool available;
+    bool authorized;
+
+    constexpr bool Shows(Group group) const { return group != Group::Mod || available; }
+    constexpr bool Enables(Page page) const
+    {
+        return GroupOf(page) != Group::Mod || (available && (page == Page::ProUidAuthorization || authorized));
+    }
+
+    constexpr Page Resolve(Page page) const
+    {
+        page = NavigationPage(page);
+        if (Enables(page)) return page;
+        return available ? Page::ProUidAuthorization : Page::Upscaler;
+    }
+};
 
 inline constexpr const PageInfo& Info(Page page)
 {
@@ -162,7 +197,6 @@ inline constexpr const char* Label(Page page) { return Info(page).label; }
 // Missing or unknown names fall back to Upscaler.
 inline constexpr Page PageFromName(std::string_view name)
 {
-    if (name == "nr.unsorted") return Page::NrLayer3;
     for (size_t i = 0; i < kPageCount; ++i)
     {
         if (name == kPages[i].name)

@@ -71,6 +71,48 @@ inline bool Same(const sl::ReflexOptions& a, const sl::ReflexOptions& b)
 inline bool Running(const sl::DLSSGOptions& o) { return o.mode != sl::DLSSGMode::eOff; }
 inline bool Running(const sl::ReflexOptions& o) { return o.mode != sl::ReflexMode::eOff; }
 
+class OutputCounterOptions final
+{
+    uintptr_t api_ = 0;
+    uint32_t viewport_ = 0;
+    sl::DLSSGOptions acknowledged_ {};
+
+public:
+    bool Begin(uintptr_t api, uint32_t viewport, const sl::DLSSGOptions& options)
+    {
+        const bool repeat = api && api == api_ && viewport == viewport_ &&
+            Known(options) && Running(options) && Same(acknowledged_, options);
+        api_ = 0;
+        return repeat;
+    }
+
+    void Acknowledge(uintptr_t api, uint32_t viewport, const sl::DLSSGOptions& options)
+    {
+        if (!Known(options) || !Running(options)) return;
+        acknowledged_ = options;
+        viewport_ = viewport;
+        api_ = api;
+    }
+};
+
+inline sl::DLSSGOptions StarRailRetainedPauseOptions(sl::DLSSGOptions options)
+{
+    options.mode = sl::DLSSGMode::eOff;
+    options.numFramesToGenerate = sl::DLSSGOptions{}.numFramesToGenerate;
+    options.dynamicTargetFrameRate = 0.0f;
+    options.flags |= sl::DLSSGFlags::eRetainResourcesWhenOff;
+    return options;
+}
+
+inline sl::DLSSGOptions StarRailReleasePauseOptions(sl::DLSSGOptions options)
+{
+    options.mode = sl::DLSSGMode::eOff;
+    options.numFramesToGenerate = sl::DLSSGOptions{}.numFramesToGenerate;
+    options.dynamicTargetFrameRate = 0.0f;
+    options.flags &= ~(sl::DLSSGFlags::eRetainResourcesWhenOff | sl::DLSSGFlags::eEnableFullscreenMenuDetection);
+    return options;
+}
+
 inline sl::ReflexOptions ProviderReflexOptions(bool boost)
 {
     sl::ReflexOptions options {};
@@ -155,6 +197,7 @@ struct Submission
     // Why Apply hit or attempted submission, independently of its SDK result.
     // Observation only; never resource/synchronization authority.
     Reason reason = Reason::Unacknowledged;
+    bool currentOnReturn = false;
     sl::Result Result() const
     {
         return sdkResult == sl::Result::eOk && !confirmed ? sl::Result::eErrorInvalidState : sdkResult;
@@ -267,7 +310,7 @@ class ConfigurationState
         if (result != sl::Result::eOk || !stable || !known)
         {
             Invalidate(); // A recursive success cannot certify an outer failure.
-            return { result, true, false, reason };
+            return { result, true, false, reason, stable && known };
         }
         if (cacheable)
         {

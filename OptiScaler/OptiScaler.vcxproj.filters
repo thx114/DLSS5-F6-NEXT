@@ -1,6 +1,30 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClInclude Include="dlssnr\NrNvfp4.h" />
+    <ClInclude Include="dlssnr\NrFp8Dx12.h" />
+    <ClInclude Include="dlssnr\NrFp8Sequence.h" />
+    <ClInclude Include="dlssnr\NrFp8WeightManifest.h" />
+    <ClInclude Include="mods\MiWorkLane.h" />
+    <ClInclude Include="mods\textures\MiTextureCatalog.h" />
+    <ClInclude Include="mods\textures\MiTexturePayload.h" />
+    <ClInclude Include="mods\textures\MiTextureStorage.h" />
+    <ClInclude Include="mods\textures\MiTextureStream.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrFfnV2.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrSwin4.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrNet4.h" />
+    <ClInclude Include="dlssnr\NrModelSelection.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrUploadLifetime.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrAssetLayout.h" />
+    <ClCompile Include="dlssnr\NrNvfp4.cpp" />
+    <ClCompile Include="dlssnr\NrFp8Dx12.cpp" />
+    <ClCompile Include="mods\textures\MiTextureCatalog.cpp" />
+    <ClCompile Include="mods\textures\MiTexturePayload.cpp" />
+    <ClCompile Include="mods\textures\MiTextureStorage.cpp" />
+    <ClCompile Include="mods\textures\MiTextureStream.cpp" />
+    <ClCompile Include="dlssnr\nvfp4\NrFfnV2.cpp" />
+    <ClCompile Include="dlssnr\nvfp4\NrSwin4.cpp" />
+    <ClCompile Include="dlssnr\nvfp4\NrNet4.cpp" />
     <Filter Include="Header Files">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
@@ -35,7 +59,6 @@
     <ClInclude Include="hooks\D3D11On12FactoryRoutes.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideDiagnostics.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\NrPresentationOutput.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="shaders\dlssnr\DlssNr_GenshinPresentation.inl"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideSourceMetadata.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideSourceMetadataNgx.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="runtime\GuideCapture.h"><Filter>Header Files</Filter></ClInclude>
@@ -111,6 +134,18 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="framegen\dlssg\DlssgOptionsPolicy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="framegen\dlssg\DlssgGameInterface.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="hooks\FactoryHookTarget.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="menu\PresentQueue.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="upscalers\Dx11BridgeStateGuard.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="shaders\dlssnr\SceneGuideContract.h">
@@ -383,6 +418,20 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="menu\menu_common.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="menu\MiModPicker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="menu\MiRocketCards.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mods\gimi\MiRocketCatalog.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="mods\gimi\GimiSelection.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="mods\gimi\GimiSelectionPlan.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="menu\NextgenSection.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="menu\NextgenUi.h">
@@ -1399,6 +1448,9 @@
     <ClCompile Include="menu\menu_common.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="mods\MiUnavailable.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="runtime\GuideCapture.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="runtime\GuideCalibrationRuntime.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="menu\GuideDiagnosticsMenu.cpp"><Filter>Source Files</Filter></ClCompile>
@@ -1917,6 +1969,7 @@
     <ClInclude Include="runtime\LibraryLoadRequest.h"><Filter>Other</Filter></ClInclude>
     <ClInclude Include="integration\HoYoShadeApi.h"><Filter>Other</Filter></ClInclude>
     <ClInclude Include="integration\HoYoShadeOwnedRuntime.h"><Filter>Other</Filter></ClInclude>
+    <ClInclude Include="integration\HoYoShadeGpuTiming.h"><Filter>Other</Filter></ClInclude>
     <ClInclude Include="integration\HoYoShadePolicy.h"><Filter>Other</Filter></ClInclude>
     <ClInclude Include="integration\hoyoshade\sdk\reshade\reshade.hpp"><Filter>Other</Filter></ClInclude>
     <ClInclude Include="integration\hoyoshade\sdk\reshade\reshade_api.hpp"><Filter>Other</Filter></ClInclude>
@@ -1959,6 +2012,8 @@
     <ClInclude Include="runtime\ComIdentity.h" />
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
+    <ClInclude Include="runtime\PipelineTiming.h" />
+    <ClInclude Include="runtime\DeferredDestroy.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>
@@ -1986,8 +2041,10 @@
     <ClInclude Include="inputs\taa\TaaTemporalEvidenceDx11.h"><Filter>NVNGX</Filter></ClInclude>
     <ClInclude Include="inputs\taa\TaaConstantBuffer.h"><Filter>NVNGX</Filter></ClInclude>
     <ClInclude Include="inputs\taa\TaaPassDx11.h"><Filter>NVNGX</Filter></ClInclude>
+    <ClInclude Include="inputs\taa\TaaSharedInputsDx11.h"><Filter>NVNGX</Filter></ClInclude>
     <ClInclude Include="inputs\taa\TaaDepthStencilDx11.h"><Filter>NVNGX</Filter></ClInclude>
     <ClInclude Include="inputs\taa\TaaInputDx11.h"><Filter>NVNGX</Filter></ClInclude>
+    <ClInclude Include="inputs\taa\TaaFrameTiming.h"><Filter>NVNGX</Filter></ClInclude>
     <ClCompile Include="inputs\taa\TaaInputDx11.cpp"><Filter>NVNGX</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>

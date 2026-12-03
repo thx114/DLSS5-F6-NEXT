@@ -92,12 +92,17 @@ inline bool ResetButton(const char* stable, const char* tooltip, bool visible = 
         lastRow = {};
         return false;
     }
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
     const bool pressed = ImGui::Button(hidden.c_str(), ImVec2(side, side));
+    ImGui::PopStyleColor(3);
+    const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
     const auto a = ImGui::GetItemRectMin();
     const ImVec2 centre(a.x + side * .5f, a.y + side * .5f);
     const float radius = side * .24f;
     auto* draw = ImGui::GetWindowDrawList();
-    const ImU32 colour = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 colour = ImGui::GetColorU32(hovered ? ImGuiCol_Text : ImGuiCol_TextDisabled);
     // A drawn undo arrow avoids depending on a symbol in the selected CN/EN font.
     draw->PathArcTo(centre, radius, -IM_PI * .72f, IM_PI * .72f, 16);
     draw->PathStroke(colour, 0, std::max(1.f, side * .055f));
@@ -105,7 +110,7 @@ inline bool ResetButton(const char* stable, const char* tooltip, bool visible = 
                      centre.y + std::sin(-IM_PI * .72f) * radius);
     draw->AddTriangleFilled(end, ImVec2(end.x + radius * .85f, end.y - radius * .15f),
                             ImVec2(end.x + radius * .15f, end.y + radius * .75f), colour);
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tooltip);
+    if (hovered) ImGui::SetTooltip("%s", tooltip);
     // The reset keeps its own action tip; setting help stays on label/rail/number.
     RememberHelpTarget(settingHovered);
     lastRow = {};
@@ -223,9 +228,24 @@ inline bool EnableHeader(const char* stable, bool* enabled, bool* changed, const
     }
     const bool headerHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
     auto* draw = ImGui::GetWindowDrawList();
+    const float font = ImGui::GetFontSize();
+    if (headerHovered)
+        draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
+                            ImGui::GetColorU32(ImGuiCol_HeaderHovered), ImGui::GetStyle().FrameRounding);
+    const float openT = F6Motion::Approach(stateKey ^ 0x5EC7u, open ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
+    if (openT > 0.01f)
+    {
+        const float barWidth = std::max(2.0f, font * .12f);
+        const float barInset = height * (0.5f - 0.24f * openT);
+        const float barX = origin.x + font * .16f;
+        draw->AddRectFilled(
+            ImVec2(barX, origin.y + barInset), ImVec2(barX + barWidth, origin.y + height - barInset),
+            ImGui::GetColorU32(F6Motion::WithAlpha(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), openT)),
+            barWidth * 0.5f);
+    }
     ImGui::RenderArrow(draw, ImVec2(origin.x + ImGui::GetStyle().FramePadding.x, origin.y + ImGui::GetStyle().FramePadding.y),
                        ImGui::GetColorU32(ImGuiCol_Text), open ? ImGuiDir_Down : ImGuiDir_Right);
-    const ImVec2 textMin(origin.x + ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.x * 2, origin.y);
+    const ImVec2 textMin(origin.x + font + ImGui::GetStyle().FramePadding.x * 2, origin.y);
     const ImVec2 textMax(origin.x + disclosureWidth, origin.y + height);
     draw->PushClipRect(textMin, textMax, true);
     ImGui::RenderTextClipped(textMin, textMax, visible.data(), visible.data() + visible.size(), nullptr, ImVec2(0, .5f));
@@ -319,21 +339,31 @@ inline bool Render(const char* /*source*/, const char* stable, T* value, T low, 
     {
         const auto a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         const bool active = ImGui::IsItemActive(), hovered = ImGui::IsItemHovered();
+        const float hoverT = F6Motion::Approach(id ^ 0x62A1u, (active || hovered) ? 1.0f : 0.0f, F6Motion::kHoverSpeed);
+        const float activeT = F6Motion::Approach(id ^ 0x62A2u, active ? 1.0f : 0.0f, F6Motion::kToggleSpeed);
         const float inset = std::min(font * .6f, sliderWidth * .25f);
         const float left = a.x + inset, right = std::max(left, b.x - inset);
         const double span = double(high) - double(low);
         const float ratio = span > 0 ? float((double(*value) - double(low)) / span) : 0.f;
         const float t = std::isfinite(ratio) ? std::clamp(ratio, 0.f, 1.f) : 0.f;
         const float x = left + (right - left) * t, cy = (a.y + b.y) * .5f;
-        const float thickness = font * (active || hovered ? .16f : .12f);
-        const auto accent = ImGui::GetStyleColorVec4(ImGuiCol_SliderGrab);
-        const auto rail = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+        const float thickness = font * (0.14f + 0.06f * hoverT);
+        const auto accent = F6Motion::LerpColor(ImGui::GetStyleColorVec4(ImGuiCol_SliderGrab),
+                                                ImGui::GetStyleColorVec4(ImGuiCol_SliderGrabActive),
+                                                std::max(hoverT * 0.5f, activeT));
+        const auto rail = F6Motion::WithAlpha(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), 0.35f + 0.10f * hoverT);
         auto* draw = ImGui::GetWindowDrawList();
         draw->AddRectFilled(ImVec2(left, cy - thickness * .5f), ImVec2(x, cy + thickness * .5f), ImGui::GetColorU32(accent), thickness * .5f);
         draw->AddRectFilled(ImVec2(x, cy - thickness * .5f), ImVec2(right, cy + thickness * .5f), ImGui::GetColorU32(rail), thickness * .5f);
-        const float radius = std::min(font * (active ? .36f : hovered ? .33f : .30f), sliderWidth * .25f);
-        draw->AddCircleFilled(ImVec2(x, cy), radius, ImGui::GetColorU32(active ? ImGuiCol_SliderGrabActive : ImGuiCol_SliderGrab));
-        draw->AddCircle(ImVec2(x, cy), radius, ImGui::GetColorU32(ImGuiCol_Border));
+        const float radius = std::min(font * (0.30f + 0.04f * hoverT + 0.04f * activeT), sliderWidth * .25f);
+        if (activeT > 0.02f)
+        {
+            const ImVec4 halo = F6Motion::WithAlpha(accent, 0.24f * activeT);
+            draw->AddCircleFilled(ImVec2(x, cy), radius + font * 0.22f * activeT, ImGui::GetColorU32(halo), 24);
+        }
+        draw->AddCircleFilled(ImVec2(x, cy + radius * 0.15f), radius, ImGui::GetColorU32(ImVec4(0.f, 0.f, 0.f, 0.25f)), 20);
+        draw->AddCircleFilled(ImVec2(x, cy), radius, ImGui::GetColorU32(accent), 20);
+        draw->AddCircleFilled(ImVec2(x, cy), radius * 0.50f, ImGui::GetColorU32(ImVec4(1.f, 1.f, 1.f, 1.f)), 16);
     }
 
     if (row.numberBelow)

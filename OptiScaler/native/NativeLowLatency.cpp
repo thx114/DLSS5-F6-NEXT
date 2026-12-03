@@ -5,9 +5,11 @@
 
 #include <Config.h>
 #include <State.h>
+#include <Util.h>
 
 #include <dlssnr/DlssNr_NativeMode.h>
 #include <framegen/IFGFeature_Dx12.h>
+#include <framegen/dlssg/DLSSG_Dx12.h>
 #include <hooks/LibraryLoad_Hooks.h>
 #include <hooks/Reflex_Hooks.h>
 #include <hooks/Vulkan_Hooks.h>
@@ -15,6 +17,8 @@
 #include <misc/IdentifyGpu.h>
 #include <nvapi/NvApiHooks.h>
 #include <nvapi/fakenvapi.h>
+#include <runtime/PipelineTiming.h>
+#include <runtime/PrivateGraphicsScope.h>
 
 #include "NativeLowLatencyVkSync.h"
 
@@ -67,11 +71,27 @@ bool g_sentRefused = false;
 double g_sentAt = 0.0;
 CapSettle g_capSettle; // the cap plan in force (SettleCap)
 
-// GetStatus
-double g_latencyAskedAt = 0.0;
-bool g_hasLatency = false;
-float g_latencyMs = 0.0f;
-bool g_latencyEstimated = false;
+std::atomic_flag g_sourceInFlight = ATOMIC_FLAG_INIT;
+std::mutex g_sourceMutex;
+Target g_sourceTarget;
+bool g_sourceModeAccepted = false;
+bool g_sourceBoost = false;
+double g_sourceModeAt = 0.0;
+bool g_sourceTableTried = false;
+uint64_t g_sourceFrame = 0;
+struct SourceFrame
+{
+    const void* source = nullptr;
+    const void* submitQueue = nullptr;
+    uint64_t frame = 0;
+    uint64_t simulationStart = 0, simulationEnd = 0;
+    bool bridge = false;
+};
+SourceFrame g_nextSourceFrame;
+SourceCpuTiming g_sourceCpuTiming;
+std::atomic<uint64_t> g_sourceAwaitingSubmit = 0;
+std::atomic<Decision> g_sourceDecision = Decision::NoF5Low;
+std::atomic<bool> g_sourceRunning = false;
 
 // NV_LATENCY_MARKER_TYPE and NV_VULKAN_LATENCY_MARKER_TYPE share the same ordinals for every value used here, but are
 // unrelated enum types in the SDK: translated explicitly rather than cast, so a future SDK change cannot silently
@@ -119,7 +139,8 @@ void Marker(Api api, IUnknown* device, NV_LATENCY_MARKER_TYPE type,
 
 // `minimumIntervalUs`: the frame cap when we keep it (PlanCap), else 0 and OptiScaler's own limiter keeps it.
 // ReflexHooks never puts its stored cap into our calls.
-NvAPI_Status SetSleepMode(Api api, IUnknown* device, bool on, uint32_t minimumIntervalUs = 0, bool boost = false)
+NvAPI_Status SetSleepMode(Api api, IUnknown* device, bool on, uint32_t minimumIntervalUs = 0, bool boost = false,
+                          bool sourceOnly = false)
 {
     if (api == Api::Vulkan)
     {
@@ -128,7 +149,8 @@ NvAPI_Status SetSleepMode(Api api, IUnknown* device, bool on, uint32_t minimumIn
         params.bLowLatencyMode = on;
         params.bLowLatencyBoost = on && boost;
         params.minimumIntervalUs = on ? minimumIntervalUs : 0;
-        return ReflexHooks::ownSetSleepModeVulkan(reinterpret_cast<HANDLE>(device), &params);
+        return sourceOnly ? ReflexHooks::sourceSleepModeVulkan(device, &params)
+                          : ReflexHooks::ownSetSleepModeVulkan(device, &params);
     }
 
     NV_SET_SLEEP_MODE_PARAMS params {};
@@ -139,7 +161,7 @@ NvAPI_Status SetSleepMode(Api api, IUnknown* device, bool on, uint32_t minimumIn
     // The markers are approximate (no engine hooks), so the driver must not tune itself to them
     params.bUseMarkersToOptimize = false;
     params.bUseMinQueueTime = false;
-    return ReflexHooks::ownSetSleepMode(device, &params);
+    return sourceOnly ? ReflexHooks::sourceSleepMode(device, &params) : ReflexHooks::ownSetSleepMode(device, &params);
 }
 
 // The Reflex function table, from the nvapi the game would have loaded: Hook loads it like the game's LoadLibrary
@@ -172,7 +194,7 @@ VkSleepSync g_vkSync;
 VkDevice g_vkSyncDevice = VK_NULL_HANDLE;
 bool g_vkUnavailableLogged = false;
 
-VkSleepCalls VulkanSleepCalls(VkDevice device)
+VkSleepCalls VulkanSleepCalls(VkDevice device, bool sourceOnly = false)
 {
     VkSleepCalls calls;
     calls.timelineSemaphoresOn = [device] { return VulkanHooks::TimelineSemaphoresOn(device); };
@@ -183,8 +205,11 @@ VkSleepCalls VulkanSleepCalls(VkDevice device)
         *semaphore = handle;
         return static_cast<int>(status);
     };
-    calls.sleep = [device](uint64_t value)
-    { return static_cast<int>(ReflexHooks::ownSleepVulkan(reinterpret_cast<HANDLE>(device), value)); };
+    calls.sleep = [device, sourceOnly](uint64_t value)
+    {
+        return static_cast<int>(sourceOnly ? ReflexHooks::sourceSleepVulkan(device, value)
+                                           : ReflexHooks::ownSleepVulkan(device, value));
+    };
     calls.wait = [device](void* semaphore, uint64_t value, uint64_t timeoutNs)
     { return VulkanHooks::WaitTimelineSemaphore(device, reinterpret_cast<VkSemaphore>(semaphore), value, timeoutNs); };
     return calls;
@@ -233,15 +258,15 @@ bool VulkanDeviceReady(VkDevice device)
 }
 
 // One frame's NvAPI_Vulkan_Sleep and the wait for the semaphore value it signals
-void VulkanSleep(VkDevice device)
+bool VulkanSleep(VkDevice device, bool sourceOnly = false)
 {
     std::lock_guard lock(g_vkMutex);
 
     if (g_vkSyncDevice != device)
-        return;
+        return false;
 
     bool firstTimeout = false;
-    VkSleepFrame(g_vkSync, VulkanSleepCalls(device), &firstTimeout);
+    const auto result = VkSleepFrame(g_vkSync, VulkanSleepCalls(device, sourceOnly), &firstTimeout);
 
     if (firstTimeout)
         LOG_WARN("Optical F5Low low latency: the Vulkan sleep's semaphore did not reach its value within {} ms",
@@ -252,6 +277,7 @@ void VulkanSleep(VkDevice device)
         g_vkUnavailableLogged = true;
         LOG_WARN("Optical F5Low low latency: unavailable on this Vulkan device ({})", VulkanWhyText(g_vkSync.why));
     }
+    return result == VkSleepResult::Slept;
 }
 
 bool ForceReflexDisabled()
@@ -265,7 +291,7 @@ Inputs GatherInputs(bool deviceAvailable)
     auto& state = State::Instance();
 
     Inputs in;
-    in.setting = config->DlssNrNativeLowLatency.value_or_default();
+    in.setting = config->NativeLatencySetting();
 
     const auto shown = DlssNrNativeMode::FromKeys(
         { config->DlssNrNativeDepthFinder.value_or_default(), config->DlssNrNativeMotion.value_or_default(),
@@ -425,6 +451,127 @@ const char* PathText(Api api)
     }
 }
 
+bool SourceReflexRequested()
+{
+    const auto* config = Config::Instance();
+    const auto setting = config->NativeLatencySetting();
+    const auto& state = State::Instance();
+    if (setting != Setting::On || state.activeFgOutput == FGOutput::XeFG ||
+        (state.activeFgOutput != FGOutput::NoFG && config->FGEnabled.value_or_default()))
+        return false;
+
+    const auto output = config->LowLatencyOutput.value_or_default();
+    if (output != LowLatencyMode::Auto && output != LowLatencyMode::Reflex)
+        return false;
+
+    const bool explicitReflex = output == LowLatencyMode::Reflex;
+    const auto* adapters = IdentifyGpu::getLoaderRoutingSnapshot();
+    const bool nvidiaAuto = adapters && !adapters->empty() && adapters->front().vendorId == VendorId::Nvidia;
+    return SourceReflexSelected(setting, false, explicitReflex, nvidiaAuto);
+}
+
+bool SourceProviderReleased()
+{
+    const auto& state = State::Instance();
+    if (state.externalFrameGeneration) return false;
+    if (state.activeFgOutput == FGOutput::NoFG || !state.currentFG) return true;
+    if (auto* dlssg = dynamic_cast<DLSSG_Dx12*>(state.currentFG)) return dlssg->ReflexReleasedForNativePacing();
+    return !state.currentFG->IsActive();
+}
+
+bool SourceReflexCanContinue(bool providerReleased)
+{
+    if (State::Instance().isShuttingDown || !SourceReflexRequested()) return false;
+    auto inputs = GatherInputs(true);
+    inputs.otherFrameGenerationOwner = !providerReleased || State::Instance().externalFrameGeneration;
+    inputs.xefgRunning = false;
+    inputs.apiAvailable = true;
+    return Decide(inputs) == Decision::Run;
+}
+
+ReflexMarkerTiming::Api ReportApi(Api api)
+{
+    return api == Api::Vulkan ? ReflexMarkerTiming::Api::Vulkan : ReflexMarkerTiming::Api::D3D;
+}
+
+uint64_t NextSourceFrame()
+{
+    return g_sourceFrame = (g_sourceFrame + 1) | (uint64_t{1} << 63);
+}
+
+SourceFrame TakeSourceFrame()
+{
+    g_sourceAwaitingSubmit.store(0, std::memory_order_relaxed);
+    return std::exchange(g_nextSourceFrame, {});
+}
+
+bool IsGameSubmitCaller(void* caller)
+{
+    static const auto executable = GetModuleHandleW(nullptr);
+    const auto module = Util::GetCallerModule(caller);
+    if (!module) return false;
+    if (module == executable) return true;
+    if (module != GetModuleHandleW(L"UnityPlayer.dll")) return false;
+    wchar_t path[MAX_PATH];
+    const auto size = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+    return size && size < std::size(path) &&
+           Util::IsSubpath(std::filesystem::path(path).lexically_normal(),
+                           Util::ExePath().parent_path().lexically_normal());
+}
+
+void SourceFirstSubmit(const void* queue, void* caller, IUnknown* drawDevice, IUnknown* drawDeviceAlias)
+{
+    const auto pending = g_sourceAwaitingSubmit.load(std::memory_order_relaxed);
+    if (!pending || !caller || PrivateGraphics::Active() || !IsGameSubmitCaller(caller)) return;
+    const bool providerReleased = SourceProviderReleased();
+
+    std::scoped_lock lock(g_sourceMutex);
+    if (g_sourceAwaitingSubmit.load(std::memory_order_relaxed) != pending ||
+        g_sourceTarget.api != Api::D3D || !g_sourceTarget.device || g_nextSourceFrame.submitQueue != queue ||
+        (!queue && (!drawDevice || (g_sourceTarget.device != drawDevice && g_sourceTarget.device != drawDeviceAlias))))
+        return;
+
+    g_sourceAwaitingSubmit.store(0, std::memory_order_relaxed);
+    if (!SourceReflexCanContinue(providerReleased))
+    {
+        TakeSourceFrame();
+        g_sourceCpuTiming = {};
+        ReflexHooks::forgetSourceReport(ReportApi(g_sourceTarget.api), const_cast<void*>(g_sourceTarget.device));
+        return;
+    }
+
+    g_nextSourceFrame.simulationEnd = PipelineTiming::QpcNow();
+    if (!g_nextSourceFrame.bridge)
+        ReflexHooks::sourceMarker(ReportApi(Api::D3D), const_cast<void*>(g_sourceTarget.device), pending,
+                                  ReflexMarkerTiming::Point::SimEnd);
+}
+
+void ResetSourceMode()
+{
+    g_sourceTarget = {};
+    g_sourceModeAccepted = false;
+    g_sourceModeAt = 0.0;
+    g_sourceRunning = false;
+    g_sourceCpuTiming = {};
+    TakeSourceFrame();
+}
+
+void RetireSourceMode(Api api, void* device, bool mayWriteMode)
+{
+    if (g_sourceTarget.api != api || g_sourceTarget.device != device) return;
+    ReflexHooks::forgetSourceReport(ReportApi(api), device);
+    if (g_sourceModeAccepted && mayWriteMode)
+        SetSleepMode(api, reinterpret_cast<IUnknown*>(device), false, 0, false, true);
+    ResetSourceMode();
+}
+
+void ForgetSourceDevice(Api api, void* device)
+{
+    if (!device) return;
+    std::scoped_lock lock(g_sourceMutex);
+    RetireSourceMode(api, device, false);
+}
+
 void PresentBegin(Api api, IUnknown* device, PresentSource source)
 {
     // Ignored first: a FrameGeneration call must be noted even before we run, ahead of frame generation's own presents
@@ -569,28 +716,209 @@ void PresentEnd(Api api, IUnknown* device, PresentSource source)
 }
 } // namespace
 
+void SourceReflexPresent::Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue,
+                               bool bridge)
+{
+    if (!device || State::Instance().isShuttingDown ||
+        (!SourceReflexRequested() && g_sourceDecision.load(std::memory_order_relaxed) == Decision::NoF5Low))
+        return;
+    if (owns_ || g_sourceInFlight.test_and_set(std::memory_order_acquire)) return;
+    owns_ = true;
+
+    providerReleased = providerReleased && SourceProviderReleased();
+    std::scoped_lock lock(g_sourceMutex);
+    auto pending = TakeSourceFrame();
+    if (g_sourceTarget.device && (g_sourceTarget.device != device || g_sourceTarget.api != api ||
+        (pending.frame && (pending.source != source || pending.submitQueue != submitQueue || pending.bridge != bridge))))
+    {
+        g_sourceCpuTiming = {};
+        ReflexHooks::forgetSourceReport(ReportApi(g_sourceTarget.api), const_cast<void*>(g_sourceTarget.device));
+        pending = {};
+    }
+    auto inputs = GatherInputs(true);
+    const auto& state = State::Instance();
+    const bool fgOwns = !providerReleased || state.externalFrameGeneration ||
+        (state.activeFgOutput != FGOutput::NoFG && Config::Instance()->FGEnabled.value_or_default());
+    if (!SourceReflexRequested())
+    {
+        RetireSourceMode(api, device, !fgOwns && !inputs.gameRunsXell && !inputs.forceXell);
+        if (!g_sourceTarget.device) g_sourceDecision = Decision::NoF5Low;
+        return;
+    }
+
+    inputs.otherFrameGenerationOwner = fgOwns;
+    inputs.xefgRunning = false;
+    inputs.apiAvailable = true;
+    auto decision = Decide(inputs);
+    if (decision != Decision::Run)
+    {
+        g_sourceDecision = decision;
+        RetireSourceMode(api, device, !fgOwns && !inputs.gameRunsXell && !inputs.forceXell);
+        return;
+    }
+
+    if (g_running.load(std::memory_order_relaxed))
+        Stop(g_deviceApi.load(), g_device.load());
+
+    if (!g_sourceTableTried && !ReflexHooks::hasSourceReflex(ReportApi(api)))
+    {
+        g_sourceTableTried = true;
+        FindTable();
+    }
+    if (!ReflexHooks::hasSourceReflex(ReportApi(api)))
+    {
+        g_sourceDecision = Decision::NoApi;
+        return;
+    }
+
+    if ((g_sourceTarget.device && (g_sourceTarget.device != device || g_sourceTarget.api != api)) ||
+        (api == Api::Vulkan && !VulkanDeviceReady(static_cast<VkDevice>(device))))
+    {
+        g_sourceDecision = Decision::DeviceUnavailable;
+        return;
+    }
+
+    const bool boost = Config::Instance()->DlssNrNativeLowLatencyBoost.value_or_default();
+    const auto now = Util::MillisecondsNow();
+    if (!g_sourceTarget.device || boost != g_sourceBoost ||
+        (g_sourceDecision.load(std::memory_order_relaxed) == Decision::DeviceUnavailable &&
+         now - g_sourceModeAt >= kSleepModeRetryMs))
+    {
+        g_sourceTarget = { api, device };
+        g_sourceBoost = boost;
+        g_sourceModeAt = now;
+        const bool accepted = SetSleepMode(api, reinterpret_cast<IUnknown*>(device), true, 0, boost, true) == NVAPI_OK;
+        g_sourceModeAccepted |= accepted;
+        g_sourceRunning = accepted;
+    }
+
+    if (!g_sourceRunning.load(std::memory_order_relaxed))
+    {
+        g_sourceDecision = Decision::DeviceUnavailable;
+        return;
+    }
+
+    g_sourceDecision = Decision::Run;
+    api_ = api;
+    device_ = device;
+    source_ = source;
+    submitQueue_ = submitQueue;
+    bridge_ = bridge;
+    frame_ = pending.frame ? pending.frame : NextSourceFrame();
+    simulationStart_ = pending.simulationStart;
+    simulationEnd_ = pending.simulationEnd;
+    if (!bridge_)
+        began_ = ReflexHooks::sourceMarker(ReportApi(api), device, frame_, ReflexMarkerTiming::Point::PresentStart) == NVAPI_OK;
+    presentStart_ = PipelineTiming::QpcNow();
+}
+
+void SourceReflexPresent::Begin(IUnknown* device, bool providerReleased, const void* source, const void* submitQueue)
+{
+    Begin(Api::D3D, device, providerReleased, source, submitQueue);
+}
+
+void SourceReflexPresent::BeginDx11Bridge(IUnknown* sourceDevice, const void* source)
+{
+    Begin(Api::D3D, sourceDevice, true, source, nullptr, true);
+}
+
+void SourceReflexPresent::BeginVulkan(VkDevice device, bool providerReleased, const void* source)
+{
+    Begin(Api::Vulkan, device, providerReleased, source, nullptr);
+}
+
+void SourceReflexPresent::Complete(bool presented)
+{
+    if (!frame_ || completed_) return;
+    const auto presentEnd = PipelineTiming::QpcNow();
+    const bool providerReleased = presented && SourceProviderReleased();
+    std::scoped_lock lock(g_sourceMutex);
+    if (g_sourceTarget.api != api_ || g_sourceTarget.device != device_) return;
+    if (!presented || !SourceReflexCanContinue(providerReleased))
+    {
+        frame_ = 0;
+        g_sourceCpuTiming = {};
+        ReflexHooks::forgetSourceReport(ReportApi(api_), device_);
+        return;
+    }
+    completed_ = true;
+    g_sourceCpuTiming = { frame_, device_, api_, bridge_, simulationStart_, simulationEnd_, presentStart_, presentEnd };
+    if (began_)
+        ReflexHooks::sourceMarker(ReportApi(api_), device_, frame_, ReflexMarkerTiming::Point::PresentEnd);
+}
+
+void SourceReflexPresent::Pace()
+{
+    if (!std::exchange(completed_, false)) return;
+    frame_ = 0;
+    const bool maySleep = SourceReflexCanContinue(SourceProviderReleased());
+    const bool slept = maySleep && (api_ == Api::Vulkan ? VulkanSleep(static_cast<VkDevice>(device_), true)
+        : ReflexHooks::sourceSleep(static_cast<IUnknown*>(device_)) == NVAPI_OK);
+    const auto simulationStart = slept ? PipelineTiming::QpcNow() : 0;
+    const bool providerReleased = slept && SourceProviderReleased();
+
+    std::scoped_lock lock(g_sourceMutex);
+    if (g_sourceTarget.api != api_ || g_sourceTarget.device != device_) return;
+    if (!slept || !SourceReflexCanContinue(providerReleased))
+    {
+        g_sourceCpuTiming = {};
+        ReflexHooks::forgetSourceReport(ReportApi(api_), device_);
+        if (maySleep && !slept)
+        {
+            g_sourceModeAt = Util::MillisecondsNow();
+            g_sourceRunning = false;
+            g_sourceDecision = Decision::DeviceUnavailable;
+        }
+        return;
+    }
+
+    const auto next = NextSourceFrame();
+    g_nextSourceFrame = { source_, submitQueue_, next, simulationStart, 0, bridge_ };
+    if (!bridge_)
+        ReflexHooks::sourceMarker(ReportApi(api_), device_, next, ReflexMarkerTiming::Point::SimStart);
+    if (simulationStart && api_ == Api::D3D && source_)
+        g_sourceAwaitingSubmit.store(next, std::memory_order_relaxed);
+}
+
+SourceReflexPresent::~SourceReflexPresent()
+{
+    if (owns_) g_sourceInFlight.clear(std::memory_order_release);
+}
+
+SourceCpuTiming ReadSourceCpuTiming()
+{
+    if (!g_sourceRunning.load(std::memory_order_relaxed) ||
+        g_sourceDecision.load(std::memory_order_relaxed) != Decision::Run || !SourceReflexRequested() ||
+        State::Instance().externalFrameGeneration ||
+        State::Instance().isShuttingDown)
+        return {};
+    std::unique_lock lock(g_sourceMutex, std::try_to_lock);
+    return lock.owns_lock() && !ReflexHooks::gameCalledReflex() ? g_sourceCpuTiming : SourceCpuTiming {};
+}
+
 void OnPresentBegin(IUnknown* device, PresentSource source)
 {
-    PresentBegin(Api::D3D, device, source);
+    if (!SourceReflexRequested()) PresentBegin(Api::D3D, device, source);
 }
 
 void OnPresentEnd(IUnknown* device, PresentSource source)
 {
-    PresentEnd(Api::D3D, device, source);
+    if (!SourceReflexRequested()) PresentEnd(Api::D3D, device, source);
 }
 
 void OnPresentBeginVulkan(VkDevice device)
 {
-    PresentBegin(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
+    if (!SourceReflexRequested()) PresentBegin(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
 }
 
 void OnPresentEndVulkan(VkDevice device)
 {
-    PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
+    if (!SourceReflexRequested()) PresentEnd(Api::Vulkan, reinterpret_cast<IUnknown*>(device), PresentSource::SwapChain);
 }
 
-void OnFirstSubmit(const void* queue)
+void OnFirstSubmit(const void* queue, void* caller, IUnknown* drawDevice, IUnknown* drawDeviceAlias)
 {
+    SourceFirstSubmit(queue, caller, drawDevice, drawDeviceAlias);
     if (!g_running.load(std::memory_order_relaxed) || g_submitSent.load(std::memory_order_relaxed))
         return;
 
@@ -617,11 +945,22 @@ void OnFirstSubmit(const void* queue)
     Marker(Api::D3D, device, RENDERSUBMIT_START, MarkerSource::FirstSubmit);
 }
 
+void OnFirstSourceDraw(void* caller, IUnknown* drawDevice, IUnknown* drawDeviceAlias)
+{
+    SourceFirstSubmit(nullptr, caller, drawDevice, drawDeviceAlias);
+}
+
+bool WantsSourceFirstSubmit()
+{
+    return SourceReflexRequested() && SourceReflexCanContinue(SourceProviderReleased());
+}
+
 void OnDeviceReleased(IUnknown* device)
 {
     if (device == nullptr)
         return;
 
+    ForgetSourceDevice(Api::D3D, device);
     auto expected = device;
     g_device.compare_exchange_strong(expected, nullptr);
 
@@ -637,6 +976,7 @@ void OnDeviceReleasedVulkan(VkDevice device)
     if (device == nullptr)
         return;
 
+    ForgetSourceDevice(Api::Vulkan, device);
     auto* token = reinterpret_cast<IUnknown*>(device);
     auto expected = token;
     g_device.compare_exchange_strong(expected, nullptr);
@@ -659,12 +999,15 @@ void OnDeviceReleasedVulkan(VkDevice device)
 
 bool OwnsFrameCap()
 {
-    return g_running.load(std::memory_order_relaxed) &&
+    return g_running.load(std::memory_order_relaxed) && !SourceReflexRequested() &&
            g_capOwner.load(std::memory_order_relaxed) == CapOwner::LowLatency;
 }
 
 bool Running()
 {
+    if (SourceReflexRequested())
+        return g_sourceDecision.load(std::memory_order_relaxed) == Decision::Run &&
+               g_sourceRunning.load(std::memory_order_relaxed) && !ReflexHooks::gameCalledReflex();
     return g_decision.load(std::memory_order_relaxed) == Decision::Run && g_running.load(std::memory_order_relaxed);
 }
 
@@ -680,6 +1023,13 @@ bool WantsBoostForFrameGeneration()
 {
     return g_decision.load(std::memory_order_relaxed) == Decision::FrameGenerationOwnsReflex &&
            Config::Instance()->DlssNrNativeLowLatencyBoost.value_or_default();
+}
+
+bool BlocksGameReflex()
+{
+    const auto& state = State::Instance();
+    return Config::Instance()->BlocksGameLowLatency() && !state.externalFrameGeneration && !state.gameCalledSlInit &&
+           state.activeFgOutput == FGOutput::NoFG;
 }
 
 bool XefgGenerating()
@@ -736,6 +1086,18 @@ void WaitForGameQueueIdle()
 Status GetStatus()
 {
     Status status;
+    if (SourceReflexRequested())
+    {
+        status.sourcePresentOnly = true;
+        status.decision = ReflexHooks::gameCalledReflex() ? Decision::GameRunsReflex : g_sourceDecision.load();
+        if (status.decision == Decision::Run && g_sourceRunning.load(std::memory_order_relaxed))
+        {
+            status.path = "NVIDIA Reflex";
+            status.boost = Config::Instance()->DlssNrNativeLowLatencyBoost.value_or_default();
+            status.capOwner = CapOwner::Limiter;
+        }
+        return status;
+    }
     status.decision = g_decision.load();
     status.gameReflexFeedsXell = ReflexHooks::gameReflexFeedsXell();
     status.forceReflexDisabled = ForceReflexDisabled();
@@ -747,64 +1109,7 @@ Status GetStatus()
     status.forXefgOnly = g_forXefgOnly.load();
     status.xellIdle = g_xellIdle.load();
 
-    const auto api = g_deviceApi.load();
-    status.path = PathText(api);
-
-    auto device = g_device.load();
-
-    if (device == nullptr)
-        return status;
-
-    if (const auto now = Util::MillisecondsNow(); now - g_latencyAskedAt >= 500.0)
-    {
-        g_latencyAskedAt = now;
-        g_hasLatency = false;
-
-        // fakenvapi's report has the markers' times only; its GPU end is the last marker's plus 0.1 ms
-        const bool estimated = CurrentMethod(api) != Method::RealReflex;
-        const auto ReadLatency = [](const auto& report, bool estimated)
-        {
-            const uint64_t end = estimated ? report.presentEndTime : report.gpuRenderEndTime;
-
-            if (report.frameID != 0 && report.simStartTime != 0 && end > report.simStartTime)
-            {
-                g_latencyMs = (float) (end - report.simStartTime) / 1000.0f;
-                g_latencyEstimated = estimated;
-                g_hasLatency = true;
-            }
-        };
-
-        if (api == Api::Vulkan)
-        {
-            static NV_VULKAN_LATENCY_RESULT_PARAMS results {};
-            results.version = NV_VULKAN_LATENCY_RESULT_PARAMS_VER;
-
-            if (ReflexHooks::ownGetLatencyVulkan(reinterpret_cast<HANDLE>(device), &results) == NVAPI_OK)
-            {
-                // The newest report is the last; times are in microseconds
-                const auto& report = results.frameReport[63];
-
-                ReadLatency(report, estimated);
-            }
-        }
-        else
-        {
-            static NV_LATENCY_RESULT_PARAMS results {};
-            results.version = NV_LATENCY_RESULT_PARAMS_VER;
-
-            if (ReflexHooks::ownGetLatency(device, &results) == NVAPI_OK)
-            {
-                // The newest report is the last; times are in microseconds
-                const auto& report = results.frameReport[63];
-
-                ReadLatency(report, estimated);
-            }
-        }
-    }
-
-    status.hasLatency = g_hasLatency;
-    status.latencyMs = g_latencyMs;
-    status.latencyEstimated = g_latencyEstimated;
+    status.path = PathText(g_deviceApi.load());
     return status;
 }
 

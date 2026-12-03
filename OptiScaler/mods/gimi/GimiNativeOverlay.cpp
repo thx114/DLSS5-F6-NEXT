@@ -49,7 +49,7 @@ bool WindowOwner(HWND window) noexcept
 struct NativeOverlayPacket::Storage
 {
 
-    struct MouseScope
+    struct OverlayScope
     {
         // Native PRE shadow at this CALL, including a nested parent's cursor.
         std::array<bool, 9> outputNull{};
@@ -63,6 +63,7 @@ struct NativeOverlayPacket::Storage
         ComPtr<ID3D11DomainShader> ds;
         ComPtr<ID3D11GeometryShader> gs;
         ComPtr<ID3D11PixelShader> ps;
+        ComPtr<ID3D11ComputeShader> cs;
         ComPtr<ID3D11InputLayout> layout;
         ComPtr<ID3D11BlendState> blend;
         ComPtr<ID3D11RasterizerState> raster;
@@ -81,6 +82,7 @@ struct NativeOverlayPacket::Storage
             c->DSGetShader(&ds, nullptr, &classes); if (classes) return false;
             c->GSGetShader(&gs, nullptr, &classes); if (classes) return false;
             c->PSGetShader(&ps, nullptr, &classes); if (classes) return false;
+            c->CSGetShader(&cs, nullptr, &classes); if (classes) return false;
             c->IAGetInputLayout(&layout); c->IAGetPrimitiveTopology(&topology);
             c->OMGetBlendState(&blend, factors, &sampleMask); c->RSGetState(&raster);
             ID3D11RenderTargetView* views[8]{}; c->OMGetRenderTargets(8, views, &depth);
@@ -102,6 +104,7 @@ struct NativeOverlayPacket::Storage
             { auto* v = vertex[n].Get(); auto* p = pixel[n].Get(); c->VSSetShaderResources(MouseSlots[n], 1, &v); c->PSSetShaderResources(MouseSlots[n], 1, &p); }
             c->VSSetShader(vs.Get(), nullptr, 0); c->HSSetShader(hs.Get(), nullptr, 0);
             c->DSSetShader(ds.Get(), nullptr, 0); c->GSSetShader(gs.Get(), nullptr, 0); c->PSSetShader(ps.Get(), nullptr, 0);
+            c->CSSetShader(cs.Get(), nullptr, 0);
             c->IASetInputLayout(layout.Get()); c->IASetPrimitiveTopology(topology);
             c->OMSetBlendState(blend.Get(), factors, sampleMask); c->RSSetState(raster.Get());
             c->RSSetViewports(viewportCount, viewportCount ? viewports.data() : nullptr);
@@ -110,12 +113,11 @@ struct NativeOverlayPacket::Storage
     struct Step
     {
         ActionOp op = ActionOp::Bind;
-        UINT slot = 0, parameters = 0;
+        UINT slot = 0;
         Id shader = InvalidId;
         bool vertex = false;
         UINT scope = 0;
-        ComPtr<ID3D11Texture1D> mouseParameters;
-        ComPtr<ID3D11ShaderResourceView> mouseParameterView;
+        ComPtr<ID3D11ShaderResourceView> parameterView;
         Dx11RetainedBinding kept;
         std::array<Dx11RetainedBinding, 4> inputs{};
     };
@@ -123,8 +125,8 @@ struct NativeOverlayPacket::Storage
     std::shared_ptr<const Dx11StaticResources> statics;
     std::shared_ptr<const DebugOverlayLibrary> library;
     std::vector<Step> steps;
-    std::vector<MouseScope> mouseScopes;
-    UINT mouseScopeCount = 0, mouseDepth = 0, dynamicPages = 0;
+    std::vector<OverlayScope> mouseScopes;
+    UINT mouseScopeCount = 0, mouseDepth = 0;
     std::array<UINT, 2> mouseStack{};
     std::array<Binding, 4> mouseBindings{};
     std::array<bool, 4> mouseKnown{};
@@ -173,8 +175,7 @@ struct NativeOverlayPacket::Storage
         for (UINT n = 0; n < stepCount; ++n) steps[n] = {};
         for (UINT n = 0; n < mouseScopeCount; ++n) mouseScopes[n] = {};
         for (auto& view : mouseVertex) view.Reset();
-        statics->ReleaseNativeParameterPages(dynamicPages);
-        dynamicPages = mouseScopeCount = mouseDepth = 0; mouseBindings = {}; mouseKnown = {}; cursor = {};
+        mouseScopeCount = mouseDepth = 0; mouseBindings = {}; mouseKnown = {}; cursor = {};
         stepCount = nextStep = passes = 0; prepared = submitted = false; epoch = 0;
         outputNull = {}; pixelBindings = {}; known = {}; backbufferBound = false;
         liveTargets = {}; liveDepth = nullptr;
@@ -201,13 +202,12 @@ struct NativeOverlayPacket::Storage
     {
         if (!kept.value.binding.object) return Same(kept.value.binding, {});
         const auto& owned = kept.ownedTexture;
-        if (!owned || kept.game.get() != owned.get() || !owned->source.owner || !owned->ordered ||
+        if (!owned || kept.game.get() != owned.get() || !owned->ordered ||
             !owned->identity.gpuOrdered || !kept.stableReadOnly || !kept.value.sampleableFloat2D ||
             !Same(kept.value.binding, owned->binding) || kept.value.binding.generation != statics->DeviceGeneration() ||
             kept.value.resource != owned->texture.Get() || kept.value.srv != owned->srv.Get() ||
             !ValidatePrivateTexture(*owned, device.Get()) || kept.value.resource == backbuffer.Get() ||
-            (slot == 2 ? owned->purpose != OwnedTexturePurpose::DepthCopy : owned->purpose != OwnedTexturePurpose::OutputDescription) ||
-            (slot < 2 ? owned->source.view.depth : !owned->source.view.depth)) return false;
+            !owned->SupportsOverlayInput(slot)) return false;
         return true;
     }
     bool ReadResource(ID3D11Resource* resource) const noexcept
@@ -215,7 +215,7 @@ struct NativeOverlayPacket::Storage
         for (UINT i = 0; i < stepCount; ++i)
         {
             const auto& step = steps[i];
-            if (step.op == ActionOp::Bind && step.kept.value.resource == resource) return true;
+            if ((step.op == ActionOp::Bind || step.op == ActionOp::BackbufferDraw) && step.kept.value.resource == resource) return true;
             if (step.op == ActionOp::DebugOverlay || step.op == ActionOp::MouseDraw)
                 for (const auto& input : step.inputs) if (input.value.resource == resource) return true;
         }
@@ -352,8 +352,8 @@ NativeOverlayPacket::NativeOverlayPacket(UINT actions, ID3D11Device* device,
     if (!actions || !s.device || !s.statics || !(s.library = s.statics->DebugOverlay()) ||
         s.library->plan != s.statics->Files()->PlanOwner() ||
         (!s.library->stages.empty() && (!OnDevice(s.library->raster.Get(), device) || !OnDevice(s.library->blend.Get(), device))) ||
-        (!s.library->mouseStages.empty() && (!OnDevice(s.library->mouseRaster.Get(), device) ||
-          !OnDevice(s.library->mouseBlend[0].Get(), device) || !OnDevice(s.library->mouseBlend[1].Get(), device))))
+        ((!s.library->mouseStages.empty() || !s.library->backbufferStages.empty()) && (!OnDevice(s.library->stripRaster.Get(), device) ||
+          !OnDevice(s.library->stripBlend[0].Get(), device) || !OnDevice(s.library->stripBlend[1].Get(), device))))
         throw std::runtime_error("Native overlay requires its own authenticated device library");
     s.steps.resize(actions); s.mouseScopes.resize(actions);
 }
@@ -361,6 +361,7 @@ NativeOverlayPacket::~NativeOverlayPacket() { state_->Release(); }
 std::uint64_t NativeOverlayPacket::Epoch() const noexcept { return state_->epoch; }
 ID3D11Texture2D* NativeOverlayPacket::Backbuffer() const noexcept { return state_->backbuffer.Get(); }
 void NativeOverlayPacket::Retire() noexcept { state_->Release(); }
+bool NativeOverlayPacket::InMouseScope() const noexcept { return state_->mouseDepth != 0; }
 void NativeOverlayPacket::Restore(ID3D11DeviceContext* c) const noexcept { state_->Restore(c); }
 
 bool NativeOverlayPacket::BeginPrepare(ID3D11DeviceContext* c, IDXGISwapChain* chain, HWND window,
@@ -374,7 +375,7 @@ bool NativeOverlayPacket::BeginPrepare(ID3D11DeviceContext* c, IDXGISwapChain* c
 }
 
 
-bool NativeOverlayPacket::PrepareMouse(const Action& a, const float* image,
+bool NativeOverlayPacket::PrepareMouse(const Action& a, const float* image, ID3D11ShaderResourceView* parameterView,
     const OptiInput::GameCursorSnapshot& snapshot, Dx11ResourceProvider* provider, UINT& index, const char*& reason) noexcept
 {
     auto& s = *state_; reason = "SoftwareMouse complete scope/input/resource/parameter preflight failed";
@@ -453,20 +454,15 @@ bool NativeOverlayPacket::PrepareMouse(const Action& a, const float* image,
         // mask.height/2 exactly in the authenticated HLSL. Never substitute
         // an OS texture, force dimensions or promote an unknown game view.
         for (Id n = 0; n < IniParameterScalars; ++n) if (!std::isfinite(image[n])) return false;
-        if (!s.statics->ClaimNativeParameterPage()) return false;
-        ++s.dynamicPages; // reclaimed ONLY by pre-submit abort or real packet retirement
-        D3D11_TEXTURE1D_DESC desc{}; desc.Width = IniParameterVectors; desc.MipLevels = desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; desc.Usage = D3D11_USAGE_IMMUTABLE; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const D3D11_SUBRESOURCE_DATA initial{image, static_cast<UINT>(IniParameterScalars * sizeof(float)), 0};
-        if (FAILED(s.device->CreateTexture1D(&desc, &initial, &step.mouseParameters)) ||
-            FAILED(s.device->CreateShaderResourceView(step.mouseParameters.Get(), nullptr, &step.mouseParameterView))) return false;
+        if (!parameterView || !OnDevice(parameterView, s.device.Get())) return false;
+        step.parameterView = parameterView; // parent packet owns the frozen version
         ++scope.draws;
     }
     else return false;
     reason = nullptr; return true;
 }
 
-bool NativeOverlayPacket::PrepareAction(const Action& a, UINT immutableParameters,
+bool NativeOverlayPacket::PrepareAction(const Action& a, const float* image, ID3D11ShaderResourceView* parameterView,
     Dx11ResourceProvider* provider, UINT& index, const char*& reason) noexcept
 {
     auto& s = *state_; reason = "Native overlay ordered OM/PS/viewport action unavailable";
@@ -488,26 +484,40 @@ bool NativeOverlayPacket::PrepareAction(const Action& a, UINT immutableParameter
     }
     else if (a.op == ActionOp::Bind)
     {
-        if (a.destination.kind != TargetKind::PixelTexture || a.destination.index < 20 || a.destination.index > 23 ||
-            !s.backbufferBound || !s.Retain(a.binding, provider, step.kept) || !s.Readable(step.kept, a.destination.index - 20)) return false;
-        step.slot = a.destination.index; s.pixelBindings[step.slot - 20] = a.binding; s.known[step.slot - 20] = true;
+        if (!s.mouseDepth && a.destination == Target{TargetKind::PixelTexture, 100} && !s.library->backbufferStages.empty())
+        {
+            if (!s.Retain(a.binding, provider, step.kept) ||
+                (a.binding.object && (!step.kept.statics || !step.kept.value.sampleableFloat2D))) return false;
+            step.slot = 100;
+        }
+        else
+        {
+            if (a.destination.kind != TargetKind::PixelTexture || a.destination.index < 20 || a.destination.index > 23 ||
+                !s.backbufferBound || !s.Retain(a.binding, provider, step.kept) || !s.Readable(step.kept, a.destination.index - 20)) return false;
+            step.slot = a.destination.index; s.pixelBindings[step.slot - 20] = a.binding; s.known[step.slot - 20] = true;
+        }
+    }
+    else if (a.op == ActionOp::BackbufferDraw)
+    {
+        if (s.mouseDepth || a.debugOverlay >= s.library->backbufferStages.size() || !parameterView ||
+            !OnDevice(parameterView, s.device.Get()) || !s.Retain(a.binding, provider, step.kept) ||
+            (a.binding.object && (!step.kept.statics || !step.kept.value.sampleableFloat2D))) return false;
+        step.shader = a.debugOverlay; step.parameterView = parameterView;
     }
     else if (a.op == ActionOp::DebugOverlay)
     {
         if (!s.backbufferBound || s.passes == PassCapacity || a.debugOverlay >= s.library->stages.size()) return false;
         const auto& shaders = s.library->stages[a.debugOverlay];
         if (!OnDevice(shaders.vs.Get(), s.device.Get()) || !OnDevice(shaders.ps.Get(), s.device.Get())) return false;
-        float pass = 0, z = 0, w = 0;
-        if (!s.statics->ReadParameter(immutableParameters, 70 * 4, pass) || (pass != 1 && pass != 2) ||
-            !s.statics->ReadParameter(immutableParameters, 2, z) || z != 0 ||
-            !s.statics->ReadParameter(immutableParameters, 3, w) || w != 1 || !s.statics->ParameterView(immutableParameters)) return false;
+        if (!image || (image[70 * 4] != 1 && image[70 * 4] != 2) || image[2] != 0 || image[3] != 1 ||
+            !parameterView || !OnDevice(parameterView, s.device.Get())) return false;
         for (unsigned n = 0; n < s.known.size(); ++n)
             if (!s.known[n] || !Same(s.pixelBindings[n], a.overlayBindings[n]) ||
                 !s.Retain(a.overlayBindings[n], provider, step.inputs[n]) || !s.Readable(step.inputs[n], n)) return false;
         const auto& color = step.inputs[0]; const auto& rt6 = step.inputs[1];
         if (color.ownedTexture && rt6.ownedTexture && (color.value.resource == rt6.value.resource ||
             color.ownedTexture->alias == rt6.ownedTexture->alias)) return false;
-        step.parameters = immutableParameters; step.shader = a.debugOverlay; ++s.passes;
+        step.parameterView = parameterView; step.shader = a.debugOverlay; ++s.passes;
     }
     else return false; // the enclosing executor owns text, aliases and parameters
     reason = nullptr; return true;
@@ -554,9 +564,9 @@ NativeOverlayResult NativeOverlayPacket::Execute(ID3D11DeviceContext* c, UINT in
             c->VSSetShader(shaders.vs.Get(), nullptr, 0); c->PSSetShader(shaders.ps.Get(), nullptr, 0);
             c->HSSetShader(nullptr, nullptr, 0); c->DSSetShader(nullptr, nullptr, 0); c->GSSetShader(nullptr, nullptr, 0);
             c->IASetInputLayout(nullptr); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            c->RSSetState(s.library->mouseRaster.Get());
+            c->RSSetState(s.library->stripRaster.Get());
         }
-        const FLOAT zero[4]{}; c->OMSetBlendState(s.library->mouseBlend[scope.role - 1].Get(), zero, 0xffffffffu);
+        const FLOAT zero[4]{}; c->OMSetBlendState(s.library->stripBlend[scope.role - 1].Get(), zero, 0xffffffffu);
     }
     else if (step.op == ActionOp::EndMouse)
     {
@@ -566,10 +576,27 @@ NativeOverlayResult NativeOverlayPacket::Execute(ID3D11DeviceContext* c, UINT in
     }
     else if (step.op == ActionOp::MouseDraw)
     {
-        auto* parameters = step.mouseParameterView.Get();
+        auto* parameters = step.parameterView.Get();
         c->VSSetShaderResources(IniParameterRegister, 1, &parameters);
         // Original Mouse PS has no t120 reader. Preserve its entry binding.
         c->Draw(4, 0);
+    }
+    else if (step.op == ActionOp::BackbufferDraw)
+    {
+        Storage::OverlayScope entry;
+        if (!entry.Capture(c)) return {false, false, "Backbuffer shader entry state unavailable"};
+        const auto& stages = s.library->backbufferStages[step.shader];
+        const auto& spec = s.library->plan->BackbufferShaders()[step.shader];
+        auto* target = s.target.Get(); auto* parameters = step.parameterView.Get(); auto* texture = step.kept.value.srv;
+        c->OMSetRenderTargets(0, nullptr, nullptr); c->OMSetRenderTargets(1, &target, nullptr); c->RSSetViewports(1, &s.viewport);
+        c->HSSetShader(nullptr, nullptr, 0); c->DSSetShader(nullptr, nullptr, 0); c->GSSetShader(nullptr, nullptr, 0); c->CSSetShader(nullptr, nullptr, 0);
+        c->VSSetShader(stages.vs.Get(), nullptr, 0); c->PSSetShader(stages.ps.Get(), nullptr, 0);
+        c->IASetInputLayout(nullptr); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        c->RSSetState(s.library->stripRaster.Get()); const FLOAT factors[4]{};
+        c->OMSetBlendState(s.library->stripBlend[0].Get(), factors, UINT_MAX);
+        c->VSSetShaderResources(IniParameterRegister, 1, &parameters); c->PSSetShaderResources(IniParameterRegister, 1, &parameters);
+        c->PSSetShaderResources(100, 1, &texture); c->Draw(spec.count, spec.first);
+        entry.Restore(c);
     }
     else if (step.op == ActionOp::BindOutput)
     {
@@ -597,9 +624,9 @@ NativeOverlayResult NativeOverlayPacket::Execute(ID3D11DeviceContext* c, UINT in
         c->IASetInputLayout(nullptr); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         c->RSSetState(s.library->raster.Get()); const FLOAT zero[4]{};
         c->OMSetBlendState(s.library->blend.Get(), zero, 0xffffffffu);
-        auto* parameters = s.statics->ParameterView(step.parameters);
+        auto* parameters = step.parameterView.Get();
         c->PSSetShaderResources(IniParameterRegister, 1, &parameters);
-        c->Draw(3, 0); // exact immutable snapshot at THIS command, never text's dynamic view
+        c->Draw(3, 0); // exact packet snapshot at this command
         auto* previousParameters = s.pixels[4].Get();
         c->PSSetShaderResources(IniParameterRegister, 1, &previousParameters);
         c->VSSetShader(s.vs.Get(), nullptr, 0); c->HSSetShader(s.hs.Get(), nullptr, 0);

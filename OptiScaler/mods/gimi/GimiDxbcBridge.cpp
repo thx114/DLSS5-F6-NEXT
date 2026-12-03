@@ -29,9 +29,7 @@ bool Container(const std::vector<std::uint8_t>& bytes)
         {
             ++code;
             if (length < 8 || (length & 3) || word(offset + 12) != length / 4) return false;
-            // Exact pixel/vertex 5.0 only. The assembler is shared, but the
-            // callers must prove their separate typed reader/signature ABI.
-            if (word(offset + 8) != 0x50 && word(offset + 8) != 0x10050) return false;
+            if (word(offset + 8) != 0x40 && word(offset + 8) != 0x41 && word(offset + 8) != 0x50 && word(offset + 8) != 0x10050) return false;
             const auto end = offset + 8 + length;
             for (std::size_t at = offset + 16; at < end;)
             {
@@ -108,11 +106,56 @@ struct CacheScope
     CacheScope() { gimi_dxbc_vendor::ResetInstructionCache(); }
     ~CacheScope() { gimi_dxbc_vendor::ResetInstructionCache(); }
 };
+bool SetPixelInputs(const std::vector<std::uint8_t>& original, const ShaderSignature& signature,
+                    std::vector<std::uint8_t>& seeded)
+{
+    const auto word = [&](std::size_t offset) { std::uint32_t value; std::memcpy(&value, original.data() + offset, 4); return value; };
+    const auto chunks = word(28);
+    unsigned input = chunks;
+    bool extended = false;
+    for (unsigned index = 0; index < chunks; ++index)
+    {
+        const auto at = word(32 + index * 4);
+        const bool extendedInput = !std::memcmp(original.data() + at, "ISG1", 4);
+        if (!extendedInput && std::memcmp(original.data() + at, "ISGN", 4)) continue;
+        if (input != chunks) return false;
+        input = index; extended = extendedInput;
+    }
+    if (input == chunks || signature.inputCount > signature.inputs.size()) return false;
+    const auto at = word(32 + input * 4), length = word(at + 4);
+    if (length < 8 || word(at + 12) != 8) return false;
+    const unsigned stride = extended ? 32u : 24u;
+    std::vector<std::uint8_t> payload(8 + stride * signature.inputCount);
+    auto put = [&](std::size_t offset, std::uint32_t value) { std::memcpy(payload.data() + offset, &value, 4); };
+    put(0, signature.inputCount); put(4, 8);
+    for (UINT index = 0; index < signature.inputCount; ++index)
+    {
+        const auto& parameter = signature.inputs[index];
+        auto field = 8 + index * stride;
+        if (!extended && (parameter.stream || parameter.precision != D3D_MIN_PRECISION_DEFAULT)) return false;
+        if (extended) { put(field, parameter.stream); field += 4; }
+        const auto name = parameter.semantic.data();
+        put(field, static_cast<std::uint32_t>(payload.size())); put(field + 4, parameter.semanticIndex);
+        put(field + 8, parameter.systemValue); put(field + 12, parameter.component); put(field + 16, parameter.registerIndex);
+        payload[field + 20] = parameter.mask; payload[field + 21] = parameter.readWriteMask;
+        if (extended) put(field + 24, parameter.precision);
+        payload.insert(payload.end(), name, name + std::strlen(name) + 1);
+    }
+    while (payload.size() & 3) payload.push_back(0);
+    const auto delta = std::int64_t(payload.size()) - length;
+    seeded = original; seeded.erase(seeded.begin() + at + 8, seeded.begin() + at + 8 + length);
+    seeded.insert(seeded.begin() + at + 8, payload.begin(), payload.end());
+    const auto set = [&](std::size_t offset, std::uint32_t value) { std::memcpy(seeded.data() + offset, &value, 4); };
+    set(at + 4, static_cast<std::uint32_t>(payload.size())); set(24, static_cast<std::uint32_t>(seeded.size()));
+    for (unsigned index = input + 1; index < chunks; ++index)
+        set(32 + index * 4, static_cast<std::uint32_t>(word(32 + index * 4) + delta));
+    return Container(seeded);
+}
 }
 bool Disassemble(const std::vector<std::uint8_t>& bytes, std::string& text, std::string& error)
 {
     text.clear();
-    if (!Container(bytes)) { error = "Unsupported/malformed PS5.0/VS5.0 DXBC container"; return false; }
+    if (!Container(bytes)) { error = "Unsupported or malformed DXBC container"; return false; }
     std::lock_guard<std::mutex> lock(toolMutex);
     try
     {
@@ -130,7 +173,8 @@ bool Disassemble(const std::vector<std::uint8_t>& bytes, std::string& text, std:
     catch (...) { error = "DXBC disassembly exception"; return false; }
 }
 static bool Assemble(const std::string& text, const std::vector<std::uint8_t>& original,
-                     const PixelTarget6Signature* target6, std::vector<std::uint8_t>& bytes, std::string& error)
+                     const PixelTarget6Signature* target6, const ShaderSignature* pixelInputs,
+                     std::vector<std::uint8_t>& bytes, std::string& error)
 {
     bytes.clear();
     if (!Container(original) || text.empty() || text.size() > 4u * 1024u * 1024u || text.find('\0') != std::string::npos)
@@ -153,8 +197,10 @@ static bool Assemble(const std::string& text, const std::vector<std::uint8_t>& o
         std::vector<std::uint8_t> seeded;
         if (target6 && !AddTarget6(original, *target6, seeded))
         { error = "Unsupported real PS output-signature container for Target6 extension"; return false; }
-        bytes = gimi_dxbc_vendor::assembler(&assembly, target6 ? seeded : original, nullptr);
-        if (!Container(bytes)) { error = "Assembler did not return a bounded PS5.0/VS5.0 DXBC"; bytes.clear(); return false; }
+        if (pixelInputs && !SetPixelInputs(original, *pixelInputs, seeded))
+        { error = "Unsupported PS input-signature container for coverage extension"; return false; }
+        bytes = gimi_dxbc_vendor::assembler(&assembly, target6 || pixelInputs ? seeded : original, nullptr);
+        if (!Container(bytes)) { error = "Assembler did not return a bounded DXBC container"; bytes.clear(); return false; }
         return true;
     }
     catch (const std::exception& exception) { error = exception.what(); bytes.clear(); return false; }
@@ -162,8 +208,49 @@ static bool Assemble(const std::string& text, const std::vector<std::uint8_t>& o
 }
 bool AssemblePreservingSignatures(const std::string& text, const std::vector<std::uint8_t>& original,
                                  std::vector<std::uint8_t>& bytes, std::string& error)
-{ return Assemble(text, original, nullptr, bytes, error); }
+{ return Assemble(text, original, nullptr, nullptr, bytes, error); }
+bool CameraFadeOnlyChange(const std::vector<std::uint8_t>& original, const std::vector<std::uint8_t>& replacement)
+{
+    if (!Container(original) || !Container(replacement)) return false;
+    using Range = std::pair<std::size_t, std::size_t>;
+    const auto word = [](const auto& bytes, std::size_t offset) {
+        std::uint32_t value; std::memcpy(&value, bytes.data() + offset, 4); return value;
+    };
+    const auto code = [&](const auto& bytes) -> Range {
+        for (unsigned index = 0; index < word(bytes, 28); ++index)
+        {
+            const auto offset = word(bytes, 32 + 4 * index);
+            if (!std::memcmp(bytes.data() + offset, "SHDR", 4) || !std::memcmp(bytes.data() + offset, "SHEX", 4))
+                return {offset + 16, offset + 8 + word(bytes, offset + 4)};
+        }
+        return {};
+    };
+    const auto length = [&](const auto& bytes, std::size_t offset) {
+        const auto token = word(bytes, offset);
+        return 4 * ((token & 0x7ff) == 0x35 ? word(bytes, offset + 4) : ((token >> 24) & 0x7f));
+    };
+    auto [before, oldEnd] = code(original);
+    auto [after, newEnd] = code(replacement);
+    if (!before || !after || word(original, before - 8) != word(replacement, after - 8)) return false;
+    while (before < oldEnd && after < newEnd)
+    {
+        const auto bytes = length(original, before);
+        if (bytes != length(replacement, after) || std::memcmp(original.data() + before, replacement.data() + after, bytes)) break;
+        before += bytes; after += bytes;
+    }
+    for (unsigned opcode : {0x0f, 0x1a, 0x38, 0x1a, 0x00, 0x31, 0x0d})
+    {
+        if (before >= oldEnd || (word(original, before) & 0x7ff) != opcode) return false;
+        before += length(original, before);
+    }
+    if (after >= newEnd || (word(replacement, after) & 0x7ff) != 0x36) return false;
+    after += length(replacement, after);
+    return oldEnd - before == newEnd - after && !std::memcmp(original.data() + before, replacement.data() + after, oldEnd - before);
+}
 bool AssemblePixelTarget6(const std::string& text, const std::vector<std::uint8_t>& original,
                          const PixelTarget6Signature& target6, std::vector<std::uint8_t>& bytes, std::string& error)
-{ return Assemble(text, original, &target6, bytes, error); }
+{ return Assemble(text, original, &target6, nullptr, bytes, error); }
+bool AssemblePixelCoverage(const std::string& text, const std::vector<std::uint8_t>& original,
+                          const ShaderSignature& inputs, std::vector<std::uint8_t>& bytes, std::string& error)
+{ return Assemble(text, original, nullptr, &inputs, bytes, error); }
 } }

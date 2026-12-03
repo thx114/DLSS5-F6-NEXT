@@ -7,6 +7,12 @@ runtime; RTX 20/30/40 requires ShortFuse's cross-generation 310.8 compatibility 
 preserves the model while supplying architecture-compatible GPU programs. See
 [`INSTALL-DLSSNR.md`](../../INSTALL-DLSSNR.md) for the pinned source, hashes, and security caveat.
 
+## Layer resolution
+
+With two or more NR passes, each layer has a **本层分辨率** slider (25–200% of the input width and height). **跟随默认** follows the NR core, including its automatic scale where supported. Drag to override; releasing applies the change once. Reset returns that layer to inheritance. Single-pass mode hides the control and uses the core scale without erasing a saved override. The INI keys are `[DlssNr] Pass1ResolutionPercent` through `Pass6ResolutionPercent`; `auto` or a missing key means inherit.
+
+Start with the first layer at the core resolution and lower one later layer. At 50% on both axes that layer processes roughly a quarter of the model pixels (subject to alignment). The shared picture keeps the highest active layer resolution. A lower layer needs two GPU transfers: resize its input, then return only the model's change to that shared picture. This preserves finer detail if the model makes no change. If every layer uses the same size, neither transfer runs. Native Vulkan mixed sizes require a tracked, non-simultaneous primary recording. A lower pixel count is not an FPS measurement; compare layer GPU times and total NR time at the same scene, placement and settings after warm-up.
+
 ## For maintainers: how to remove it
 
 There is no compile switch. There used to be one, `OPTI_DLSSNR`, and it was removed on purpose: once

@@ -1,6 +1,8 @@
 ﻿#include <pch.h>
 #include <inputs/taa/TaaSourceOutput.h>
+#include <inputs/taa/TaaSharedInputsDx11.h>
 #include <native/OpticalFgNrPolicy.h>
+#include <framegen/dlssg/StarRailF5DsPolicy.h>
 #include <integration/HoYoShade.h>
 #include <integration/HoYoShadeNaturalAssociation.h>
 #include <integration/HoYoShadeBridgeDepth.h>
@@ -9,12 +11,15 @@
 #include <runtime/GuideCapture.h>
 #include <runtime/GuideSourceMetadataNgx.h>
 #include <runtime/FenceCompletion.h>
+#include <runtime/GameIdentity.h>
+#include <runtime/GuideDiagnostics.h>
 #include "Dx11BridgeStateGuard.h"
 #include "BridgeResourceParameterGuard.h"
 #include "NgxDx12ResourceView.h"
 #include "NgxOptionalDx12Inputs.h"
 #include "CallerCpuTrace.h"
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
 #include <optional>
 #include <format>
 #if defined(F6_PRESENTATION_PROBE)
@@ -34,6 +39,76 @@
 
 static_assert(DX11WDX12_COMMAND_BUFFER_COUNT == RCAS_Dx12::RecordingSlotCount,
               "Bridge command lists and RCAS recording resources must have the same slot count");
+static_assert(DX11WDX12_COMMAND_BUFFER_COUNT == GpuTime_Dx12::RecordingSlotCount);
+
+bool IFeature_Dx11wDx12::UsesBridgeSrTiming() const
+{
+    static const bool genshin = GameRouting::IsGenshinExecutable(Util::ExePath().native());
+    return genshin && GetUpscalerType() == Upscaler::DLSS_on12;
+}
+
+bool IFeature_Dx11wDx12::IsCurrentBridgeSrSource(ID3D11DeviceContext* context) const
+{
+    const auto& state = State::Instance();
+    const auto call = GuideDiagnostics::CurrentEvaluation();
+    return context && Handle() && state.api == API::DX11 && state.currentFeature == this &&
+           call.api == FrameTrace::Api::D3D11 && call.feature == Handle()->Id &&
+           call.context == reinterpret_cast<uintptr_t>(context) && !taa::source_output::current && !taa::OwnsInput();
+}
+
+void IFeature_Dx11wDx12::ClearBridgeSrTiming() noexcept
+{
+    bridgeSrPending = {};
+    bridgeSrLastAttempt = 0;
+}
+
+void IFeature_Dx11wDx12::PollBridgeSrTiming(ID3D11DeviceContext* context, UINT64 completedFence)
+{
+    if (!bridgeSrTimestampFrequency || !dx12Feature) return;
+    if (completedFence == UINT64_MAX || !IsCurrentBridgeSrSource(context))
+    {
+        ClearBridgeSrTiming();
+        return;
+    }
+
+    const auto now = GetTickCount64();
+    for (;;)
+    {
+        std::optional<UINT> oldestSlot;
+        UINT64 oldestFence = UINT64_MAX;
+        for (UINT slot = 0; slot < DX11WDX12_COMMAND_BUFFER_COUNT; ++slot)
+        {
+            auto& pending = bridgeSrPending[slot];
+            if (!pending.fenceValue) continue;
+            if (pending.fenceValue != Dx12CommandAllocatorFenceValue[slot] || !pending.outputTick ||
+                now < pending.outputTick || now - pending.outputTick > PipelineTiming::BridgeSrFreshnessMs)
+                pending = {};
+            else if (pending.fenceValue <= completedFence && pending.fenceValue < oldestFence)
+            {
+                oldestSlot = slot;
+                oldestFence = pending.fenceValue;
+            }
+        }
+        if (!oldestSlot) break;
+
+        const auto outputTick = bridgeSrPending[*oldestSlot].outputTick;
+        bridgeSrPending[*oldestSlot] = {};
+        const auto ms = dx12Feature->ReadBridgeSrTime(*oldestSlot, completedFence, oldestFence, bridgeSrTimestampFrequency);
+        if (ms && *ms > 0.0 && *ms <= 5000.0)
+        {
+            if (!IsCurrentBridgeSrSource(context))
+            {
+                ClearBridgeSrTiming();
+                return;
+            }
+            PipelineTiming::PublishBridgeSr(Handle()->Id, *ms, outputTick);
+        }
+    }
+}
+
+// The observation lives on the source device and expires with it.
+static constexpr GUID StarRailMissingExposure =
+    {0xe1736590, 0x48d7, 0x4997, {0xa2,0xb3,0xdf,0xe3,0x4a,0xe7,0x58,0x32}};
 
 void IFeature_Dx11wDx12::ResourceBarrier(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource,
                                          D3D12_RESOURCE_STATES beforeState, D3D12_RESOURCE_STATES afterState)
@@ -202,6 +277,8 @@ void IFeature_Dx11wDx12::ReportInteropFenceFault(const char* phase,UINT slot,UIN
     auto* device=BridgeWorkDevice();
     const auto dx12=device?device->GetDeviceRemovedReason():E_POINTER;
     const auto dx11=Dx11Device?Dx11Device->GetDeviceRemovedReason():E_POINTER;
+    interopDeviceLost = interopDeviceLost || completed == UINT64_MAX ||
+        (device && FAILED(dx12)) || (Dx11Device && FAILED(dx11));
     auto& reported=FAILED(dx12)||FAILED(dx11)?interopDeviceFaultReported:interopFenceFaultReported;
     if(!reported.exchange(true,std::memory_order_relaxed))try {
         LOG_ERROR("F6 interop fence fault: pid={} phase={} provider_frame={} slot={} queue={} fence={} target={} "
@@ -249,57 +326,57 @@ void IFeature_Dx11wDx12::RetainRuntime() noexcept
 bool IFeature_Dx11wDx12::CreateD3D12Objects()
 {
     CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::CreateObjects, this, Handle() ? Handle()->Id : 0, _frameCount);
-    HRESULT result;
+    if (!BridgeWorkDevice() || Dx12Fence || Dx12FenceEvent) return false;
+    for (size_t slot = 0; slot < DX11WDX12_COMMAND_BUFFER_COUNT; ++slot)
+        if (Dx12CommandList[slot] || Dx12CommandAllocator[slot]) return false;
 
-    for (size_t i = 0; i < DX11WDX12_COMMAND_BUFFER_COUNT; i++)
+    using Microsoft::WRL::ComPtr;
+    std::array<ComPtr<ID3D12CommandAllocator>, DX11WDX12_COMMAND_BUFFER_COUNT> allocators;
+    std::array<ComPtr<ID3D12GraphicsCommandList>, DX11WDX12_COMMAND_BUFFER_COUNT> lists;
+    ComPtr<ID3D12Fence> fence;
+    for (size_t slot = 0; slot < lists.size(); ++slot)
     {
-        if (Dx12CommandAllocator[i] == nullptr)
+        HRESULT result = BridgeWorkDevice()->CreateCommandAllocator(Dx12CommandListType, IID_PPV_ARGS(&allocators[slot]));
+        if (FAILED(result) || !allocators[slot])
         {
-            result =
-                BridgeWorkDevice()->CreateCommandAllocator(Dx12CommandListType, IID_PPV_ARGS(&Dx12CommandAllocator[i]));
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateCommandAllocator error: {:X}", result);
-                return false;
-            }
-        }
-
-        if (Dx12CommandList[i] == nullptr && Dx12CommandAllocator[i] != nullptr)
-        {
-            // CreateCommandList
-            result = BridgeWorkDevice()->CreateCommandList(0, Dx12CommandListType, Dx12CommandAllocator[i], nullptr,
-                                                        IID_PPV_ARGS(&Dx12CommandList[i]));
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateCommandList error: {:X}", result);
-                return false;
-            }
-
-            Dx12CommandList[i]->Close();
-        }
-    }
-
-    if (Dx12Fence == nullptr)
-    {
-        result = BridgeWorkDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&Dx12Fence));
-
-        if (result != S_OK)
-        {
-            LOG_ERROR("CreateFence error: {0:X}", result);
+            LOG_ERROR("CreateCommandAllocator error: {:X}", result);
             return false;
         }
-
-        Dx12FenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-
-        if (Dx12FenceEvent == nullptr)
+        result = BridgeWorkDevice()->CreateCommandList(0, Dx12CommandListType, allocators[slot].Get(), nullptr,
+                                                       IID_PPV_ARGS(&lists[slot]));
+        if (FAILED(result) || !lists[slot])
         {
-            LOG_ERROR("CreateEvent error!");
+            LOG_ERROR("CreateCommandList error: {:X}", result);
+            return false;
+        }
+        result = lists[slot]->Close();
+        if (FAILED(result))
+        {
+            LOG_ERROR("Initial command-list Close failed: {:X}", result);
             return false;
         }
     }
 
+    const auto result = BridgeWorkDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (FAILED(result) || !fence)
+    {
+        LOG_ERROR("CreateFence error: {0:X}", result);
+        return false;
+    }
+    const HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (!event)
+    {
+        LOG_ERROR("CreateEvent error!");
+        return false;
+    }
+
+    for (size_t slot = 0; slot < lists.size(); ++slot)
+    {
+        Dx12CommandAllocator[slot] = allocators[slot].Detach();
+        Dx12CommandList[slot] = lists[slot].Detach();
+    }
+    Dx12Fence = fence.Detach();
+    Dx12FenceEvent = event;
     return true;
 }
 
@@ -317,6 +394,10 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
     if (lastFence != 0 && Dx12Fence != nullptr)
     {
         const auto completedBefore = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
+        LOG_INFO("Dx11wDx12 release state: handle={} releaseProvider={} queue={:X} fence={:X} lastFence={} completedBefore={} retiredPending={}",
+                 Handle() ? Handle()->Id : 0, releaseProvider, reinterpret_cast<uintptr_t>(Dx12CommandQueue),
+                 reinterpret_cast<uintptr_t>(Dx12Fence), lastFence, completedBefore,
+                 Dx11WithDx12::PendingRetiredAllocationCount());
         if (completedBefore == UINT64_MAX)
         {
             LOG_ERROR("Dx11wDx12 release fence returned UINT64_MAX; retaining bridge resources, fence {}", lastFence);
@@ -371,10 +452,10 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
     }
 
     recordingOwners->ForgetAll();
+    ClearBridgeSrTiming();
 
     // Final Genshin teardown must release the provider while its borrowed
     // device/queue and creation recordings are still owned by this wrapper.
-    // Context-only recreation keeps the provider and uses the default false.
     // All unproven-submission/fence exits above leave it available for retention.
     if (releaseProvider)
         dx12Feature.reset();
@@ -399,11 +480,27 @@ bool IFeature_Dx11wDx12::ReleaseSharedResources(bool releaseProvider)
     return true;
 }
 
-bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters)
+bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource,
+                                            const Dx11WithDx12::UpscalerContextUse& use)
 {
     HRESULT result;
 
     const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
+    const auto allocatorFenceValue = Dx12CommandAllocatorFenceValue[commandFrame];
+    const auto readAllocatorFence = [&] {
+        return HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,
+            [&]{return Dx12Fence->GetCompletedValue();}, HookCpuTiming::ResultKind::Fence);
+    };
+    auto completedBefore = readAllocatorFence();
+    auto completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
+    if (completionBefore == FramePipeline::FenceCompletion::Invalid)
+    {
+        if (bridgeSrSource) ClearBridgeSrTiming();
+        ReportInteropFenceFault("allocator-fence-invalid", commandFrame, allocatorFenceValue, completedBefore, WAIT_FAILED);
+        return false;
+    }
+    if (bridgeSrSource) PollBridgeSrTiming(bridgeSrSource, completedBefore);
+
     const auto resourceFrame = (UINT) (_frameCount % DX11_WITH_DX12_CACHED_FRAMES);
     const auto cacheFrameKey = Dx11WithDx12::NextUpscalerFrameId();
     Dx11WithDx12::SetUpscalerFrameIndex(resourceFrame);
@@ -427,13 +524,23 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
     CallerCpuTrace::Scope prepareCpu(CallerCpuTrace::Op::PrepareResources, this, Handle() ? Handle()->Id : 0, _frameCount, resourceFrame);
     const auto prepareResult = Dx11WithDx12::PrepareUpscalerResources(
         InParameters, mask, resourceFrame, cacheFrameKey, Config::Instance()->DontUseNTShared.value_or_default(),
-        reactiveRequired, true);
+        reactiveRequired, true, Handle() && taa::source_output::Authorized(Handle()->Id),
+        Handle() ? taa::source_output::BridgeInputs(Handle()->Id) : nullptr, &use);
     prepareCpu.Finish();
 
     if (!prepareResult.Success)
     {
         if (prepareResult.MissingExposure)
         {
+            if (GetUpscalerType() == Upscaler::DLSS_on12 && StarRailF5Ds::Executable())
+            {
+                if (Config::Instance()->AutoExposure.has_value()) return false;
+                const BOOL missing = TRUE;
+                if (FAILED(Device->SetPrivateData(StarRailMissingExposure, sizeof(missing), &missing))) return false;
+                requestedExposureRebuild = true;
+                State::Instance().changeBackend[Handle()->Id] = true;
+                return true;
+            }
             LOG_WARN("AutoExposure disabled but ExposureTexture does not exist, enabling auto exposure and changing "
                      "backend");
             State::Instance().autoExposure = true;
@@ -453,11 +560,21 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         return false;
     }
 
-    const auto allocatorFenceValue = Dx12CommandAllocatorFenceValue[commandFrame];
-    const auto completedBefore = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
-    const auto completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
-    if (completionBefore == FramePipeline::FenceCompletion::Invalid)
-    { ReportInteropFenceFault("allocator-fence-invalid",commandFrame,allocatorFenceValue,completedBefore,WAIT_FAILED);return false; }
+    if (completionBefore == FramePipeline::FenceCompletion::Pending)
+    {
+        completedBefore = readAllocatorFence();
+        completionBefore = FramePipeline::ObserveFence(completedBefore, allocatorFenceValue);
+        if (completionBefore == FramePipeline::FenceCompletion::Invalid)
+        {
+            if (bridgeSrSource) ClearBridgeSrTiming();
+            ReportInteropFenceFault("allocator-fence-invalid-before-arm", commandFrame, allocatorFenceValue,
+                                   completedBefore, WAIT_FAILED);
+            return false;
+        }
+        if (completionBefore == FramePipeline::FenceCompletion::Complete && bridgeSrSource)
+            PollBridgeSrTiming(bridgeSrSource, completedBefore);
+    }
+
     if (completionBefore == FramePipeline::FenceCompletion::Pending)
     {
         result = HookCpuTiming::Call(HookCpuTiming::Stage::FenceArmApi,[&]{return Dx12Fence->SetEventOnCompletion(allocatorFenceValue, Dx12FenceEvent);},HookCpuTiming::ResultKind::Hresult);
@@ -473,7 +590,8 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         const auto waitResult = HookCpuTiming::Call(HookCpuTiming::Stage::AllocatorCpuEventWait,[&]{return WaitForSingleObject(Dx12FenceEvent, 5000);},HookCpuTiming::ResultKind::Event);
         waitCpu.Stop();
         const auto waitMs = Util::MillisecondsNow() - waitStart;
-        const auto completedAfter = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,[&]{return Dx12Fence->GetCompletedValue();},HookCpuTiming::ResultKind::Fence);
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::Dx11wDx12AllocatorWait, waitMs);
+        const auto completedAfter = readAllocatorFence();
         waitCpu.Finish(waitResult, true);
 
         if (waitMs > 0.25)
@@ -486,6 +604,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
         if (waitResult != WAIT_OBJECT_0 ||
             FramePipeline::ObserveFence(completedAfter, allocatorFenceValue) != FramePipeline::FenceCompletion::Complete)
         {
+            if (bridgeSrSource && completedAfter == UINT64_MAX) ClearBridgeSrTiming();
             ReportInteropFenceFault("allocator-wait-not-complete",commandFrame,allocatorFenceValue,completedAfter,waitResult);
             if (waitResult == WAIT_TIMEOUT)
             {
@@ -500,6 +619,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
             }
             return false;
         }
+        if (bridgeSrSource) PollBridgeSrTiming(bridgeSrSource, completedAfter);
     }
 
     CallerCpuTrace::Scope resetCpu(CallerCpuTrace::Op::AllocatorReset, this, Handle() ? Handle()->Id : 0, _frameCount, commandFrame, allocatorFenceValue, completedBefore, false, true);
@@ -523,6 +643,7 @@ bool IFeature_Dx11wDx12::ProcessDx11Textures(const NVSDK_NGX_Parameter* InParame
 
     DlssNr::FinishedPictureResetCommandList(Dx12CommandList[commandFrame]);
     recordingOwners->Forget(commandFrame);
+    if (bridgeSrSource) bridgeSrPending[commandFrame] = {};
     LOG_DEBUG("Shared handles prepared and synchronized by Dx11WithDx12 cache, frameKey: {}", cacheFrameKey);
     return true;
 }
@@ -551,9 +672,6 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         Config::Instance()->MVResourceBarrier.set_volatile_value(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
-    Device = InDevice;
-    DeviceContext = InContext;
-
     if (!bridgeInitState.Begin())
     {
         LOG_ERROR("DX11 bridge initialization cannot retry on the same failed/submitted generation");
@@ -566,7 +684,7 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         LOG_ERROR("DX11 bridge init failure retention limit reached; restart required");
         return false;
     }
-    if (!BaseInit(Device, InContext, InParameters))
+    if (!BaseInit(InDevice, InContext, InParameters))
     {
         bridgeInitState.UnsubmittedFailure();
         ReleaseInitReservation(initRetention);
@@ -575,6 +693,16 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
     initRetention->device = BridgeWorkDevice();
     initRetention->queue = Dx12CommandQueue;
     SetInitParameters(InParameters);
+    if (dx12Feature && GetUpscalerType() == Upscaler::DLSS_on12 && StarRailF5Ds::Executable())
+    {
+        BOOL missing = FALSE;
+        UINT size = sizeof(missing);
+        const bool learned = SUCCEEDED(InDevice->GetPrivateData(StarRailMissingExposure, &size, &missing)) &&
+                             size == sizeof(missing) && missing;
+        const bool enabled = Config::Instance()->AutoExposure.value_or(
+            learned || ((GetFeatureFlags() & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0));
+        dx12Feature->SetBridgeAutoExposure(enabled);
+    }
 
     // The list has to be recording, and what is recorded on it has to run.
     //
@@ -619,6 +747,7 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
     }
     DlssNr::FinishedPictureResetCommandList(Dx12CommandList[0]);
     CallerCpuTrace::Scope providerInitCpu(CallerCpuTrace::Op::ProviderInit, this, Handle() ? Handle()->Id : 0, _frameCount);
+    dx12Feature->MarkBridgeOwned();
     const bool initialised = dx12Feature->Init(BridgeWorkDevice(), Dx12CommandList[0], InParameters);
     providerInitCpu.Finish();
     const HRESULT closed = Dx12CommandList[0]->Close();
@@ -674,15 +803,49 @@ bool IFeature_Dx11wDx12::Init(ID3D11Device* InDevice, ID3D11DeviceContext* InCon
         return false;
     }
     ReleaseInitReservation(initRetention);
+    if (UsesBridgeSrTiming() && dx12Feature->GetUpscalerType() == Upscaler::DLSS &&
+        Dx12CommandListType == D3D12_COMMAND_LIST_TYPE_DIRECT && Dx12CommandQueue->GetDesc().Type == Dx12CommandListType)
+    {
+        UINT64 frequency = 0;
+        if (SUCCEEDED(Dx12CommandQueue->GetTimestampFrequency(&frequency))) bridgeSrTimestampFrequency = frequency;
+    }
     SetInit(true);
     LOG_INFO("Init: creation fence {} completed; bridge initialized", signalled);
     return IsInited();
 }
 
-// Called only after authenticating the Genshin producer. No new input handoff
-// has been queued yet. The previous invocation already flushed its input signal;
-// its feature fence precedes D3D11 output retirement and depends on no new frame.
+bool IFeature_Dx11wDx12::BindImmediateContext(ID3D11DeviceContext* context, Dx11WithDx12::UpscalerContextUse& use)
+{
+    auto* nextContext = Dx11DeviceContext.Get();
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> queriedContext;
+    if (!nextContext || context != DeviceContext)
+    {
+        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&queriedContext))) || !queriedContext) return false;
+        if (!Dx11WithDx12::IsImmediateContextForDevice(context, Dx11Device)) return false;
+        nextContext = queriedContext.Get();
+    }
+    const bool changed = nextContext != Dx11DeviceContext.Get();
+    if (!Dx12Fence) return false;
+    UINT64 target = Dx12FenceValue;
+    for (const auto value : Dx12CommandAllocatorFenceValue) target = std::max(target, value);
+    if (changed)
+    {
+        const auto completed = HookCpuTiming::Call(HookCpuTiming::Stage::FenceQueryApi,
+            [&] { return Dx12Fence->GetCompletedValue(); }, HookCpuTiming::ResultKind::Fence);
+        if (FramePipeline::ObserveFence(completed, target) != FramePipeline::FenceCompletion::Complete) return false;
+    }
 
+    if (!Dx11WithDx12::BindUpscalerContext(Dx11Device, nextContext, BridgeWorkDevice(), Dx12CommandQueue, use,
+                                         changed ? nullptr : Dx12Fence, target))
+        return false;
+    if (changed)
+    {
+        ClearBridgeSrTiming();
+        Dx11DeviceContext = std::move(queriedContext);
+    }
+    DeviceContext = context;
+    return true;
+}
 
 bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NGX_Parameter* InParameters)
 {
@@ -694,28 +857,54 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                                           const interop::BeforeSrInput* beforeSr)
 {
     if (orderedOutput) *orderedOutput = nullptr;
-    HoYoShade::BeginBeforeSrSource(InDeviceContext, reinterpret_cast<uint64_t>(this));
+    // All instances translate into one shared cache. Refuse callbacks that
+    // re-enter Evaluate before they can change that cache or its command list.
+    static std::atomic_flag evaluating;
+    if (evaluating.test_and_set(std::memory_order_acquire)) return false;
+    struct EvaluateReservation {
+        std::atomic_flag& flag;
+        ~EvaluateReservation() { flag.clear(std::memory_order_release); }
+    } reservation{evaluating};
+    // Revoke the last successful observation even on the earliest failure.
+    currentInputMetadata.reset();
+    currentSourceNr = {};
+    if (interopDeviceLost) return false;
     const uint64_t nrSourceAttempt = nrSourceAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
+
+    if (!IsInited() || submissionUnfenced || !InParameters || !InDeviceContext)
+        return false;
+    CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::Evaluate, this, Handle() ? Handle()->Id : 0, _frameCount, UINT64_MAX, 0, 0, true);
+    Dx11WithDx12::UpscalerContextUse contextUse;
+    {
+        CallerCpuTrace::Scope bindCpu(CallerCpuTrace::Op::SrContextBind, this, Handle() ? Handle()->Id : 0, _frameCount);
+        if (!BindImmediateContext(InDeviceContext, contextUse)) return false;
+    }
+
+    // Key BeforeSR runtime ownership on the persistent DX12 bridge queue (not
+    // the ephemeral IFeature_Dx11wDx12* pointer) so games like StarRail that
+    // release and recreate identical DX11 NGX handles every few seconds do not
+    // tear down ReShade64 and recompile shaders on every transition.
+    const uint64_t beforeSrStream = reinterpret_cast<uint64_t>(
+        Dx12CommandQueue ? static_cast<void*>(Dx12CommandQueue) : static_cast<void*>(this));
+    HoYoShade::BeginBeforeSrSource(InDeviceContext, beforeSrStream);
     const bool preparedRasterGuides = Handle() && taa::source_output::PreparedRasterGuides(Handle()->Id);
     const bool sourceOutputNr = DlssNr::UsesSourceOutput() &&
         (!taa::source_output::Selected(taa::OwnsInput()) ||
          (Handle() && taa::source_output::Authorized(Handle()->Id)));
-    // Revoke the last successful observation even on the earliest failure.
-    currentInputMetadata.reset();
-    currentSourceNr = {};
     GuideSourceMetadata::Ptr evaluatedInputMetadata;
 
-    CallerCpuTrace::Scope callerCpuScope(CallerCpuTrace::Op::Evaluate, this, Handle() ? Handle()->Id : 0, _frameCount, UINT64_MAX, 0, 0, true);
     LOG_FUNC();
-
-    if (!IsInited() || submissionUnfenced || !InParameters || !InDeviceContext)
-        return false;
 
     // Cached SR features may never receive another Evaluate or Release. Close
     // only idle private recordings with their actual completed owner fence.
     const auto retired = RecordingOwners::Poll(recordingOwners.get(), DlssNr::RetireFinishedPictureRecording);
     if (retired) LOG_DEBUG("Closed {} completed idle DX11 bridge recordings", retired);
     RecordingOwners::Use recordingUse(*recordingOwners);
+
+    const bool usesBridgeSrTiming = UsesBridgeSrTiming();
+    auto* bridgeSrSource = usesBridgeSrTiming && orderedOutput && IsCurrentBridgeSrSource(InDeviceContext)
+        ? InDeviceContext : nullptr;
+    if (usesBridgeSrTiming && !bridgeSrSource) ClearBridgeSrTiming();
 
     // Real bridge owner, before BeforeSR admission and any SDK work.
     HoYoShade::RenderOwnerScope hoYoSettingsOwner;
@@ -730,41 +919,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     // recording reuse does not require a second D3D11 output Flush: the next
     // Lease input submit carries prior Wait/copy/retire commands as well.
 
-    ID3D11DeviceContext4* dc;
-    auto result = InDeviceContext->QueryInterface(IID_PPV_ARGS(&dc));
-
-    if (result != S_OK)
-    {
-        LOG_ERROR("QueryInterface error: {0:x}", result);
-        return false;
-    }
-
-    // Preserve the actual QI. The existing Context4 member is a borrowed
-    // pointer, so it must not become a persistent pointer-only QI cache.
-    const bool contextUnchanged = dc == Dx11DeviceContext;
-    if (dc != Dx11DeviceContext)
-    {
-        LOG_WARN("Dx11DeviceContext changed!");
-        if (!ReleaseSharedResources())
-        {
-            LOG_ERROR("Refusing Dx11 context switch while bridge GPU work is still unproven complete");
-            dc->Release();
-            return false;
-        }
-        Dx11DeviceContext = dc;
-
-        if (!CreateD3D12Objects())
-        {
-            LOG_ERROR("Failed to recreate Dx11wDx12 D3D12 objects after context change");
-            if (dc != nullptr)
-                dc->Release();
-            return false;
-        }
-    }
-
-    if (dc != nullptr)
-        dc->Release();
-
+    HRESULT result;
     const auto commandFrame = (UINT) (_frameCount % DX11WDX12_COMMAND_BUFFER_COUNT);
     const auto resourceFrame = (UINT) (_frameCount % DX11_WITH_DX12_CACHED_FRAMES);
     auto cmdList = Dx12CommandList[commandFrame];
@@ -806,6 +961,13 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     const bool hasRestoreParamDepth =
         getOriginalNgxResource(InParameters, NVSDK_NGX_Parameter_Depth, &restoreParamDepth);
     getOriginalNgxResource(InParameters, NVSDK_NGX_Parameter_ExposureTexture, &restoreParamExposure);
+    if (restoreParamExposure && GetUpscalerType() == Upscaler::DLSS_on12 && StarRailF5Ds::Executable())
+    {
+        BOOL missing = FALSE;
+        UINT size = sizeof(missing);
+        if (SUCCEEDED(Device->GetPrivateData(StarRailMissingExposure, &size, &missing)) && missing)
+            Device->SetPrivateData(StarRailMissingExposure, 0, nullptr);
+    }
     getOriginalNgxResource(InParameters, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, &restoreParamReactive);
 
     // Pure internal SR hands only a D3D12 command list to the provider. Its
@@ -814,8 +976,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     // owned by the synchronous producer. The game state is held outside them.
     // Do not unbind/rebind or snapshot all CS/OM slots a third time. Optional
     // consumers, unknown witnesses and external calls retain the complete guard.
-    std::unique_ptr<Dx11BridgeStateGuard> savedState;
-    savedState=std::make_unique<Dx11BridgeStateGuard>(InDeviceContext);
+    Dx11BridgeStateGuard savedState(InDeviceContext, Device->GetFeatureLevel());
     OptiBridge::ResourceParameterGuard<NVSDK_NGX_Parameter,ID3D11Resource,NVSDK_NGX_Result,6> restoreParameters(
         InParameters,
         {NVSDK_NGX_Parameter_Color,NVSDK_NGX_Parameter_Depth,NVSDK_NGX_Parameter_MotionVectors,
@@ -829,25 +990,67 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
     bool commandListRecording = false;
     bool commandListExecuted = false;
     bool commandListExecuteReturned = false;
+    bool returnedToDx11 = false;
+    taa::SharedInputsDx11* directTaa = nullptr;
     Dx11WithDx12::OutputCopy outputCopy;
     ID3D12Resource* recordedOutput = nullptr;
+    IFeature_Dx12::BridgeSrRecording bridgeSrRecording;
+    UINT64 bridgeSrSubmittedFence = 0;
+    HoYoShade::StageResult beforeSrFilter;
+    HoYoShade::ColorEndpoint beforeSrInput;
+    interop::SharedInputReadRef beforeSrRead;
+    bool beforeSrInvoked = false;
+    bool beforeSrTailKnown = false;
+    const auto quarantineBeforeSr = [&]() noexcept {
+        beforeSrRead->Quarantine();
+        beforeSrRead.reset();
+        SetSubmissionUnfenced(true);
+    };
+    const auto returnBeforeSr = [&]() noexcept {
+        if (!beforeSrRead) return;
+        if (!beforeSrInvoked) {
+            beforeSrRead->CancelUntouched();
+            beforeSrRead.reset();
+            return;
+        }
+        try {
+            if (beforeSrTailKnown && !submissionUnfenced &&
+                Dx11WithDx12::ReturnUpscalerInputReadToDx11(beforeSrRead)) {
+                beforeSrRead.reset();
+                return;
+            }
+        } catch (...) {} // A partial or failed handoff cannot release the cache.
+        quarantineBeforeSr();
+    };
+    const auto protectSharedInputs = [&]() noexcept {
+        returnBeforeSr();
+        if (directTaa && (submissionUnfenced || (commandListExecuted && !returnedToDx11))) {
+            directTaa->Quarantine();
+            Dx11WithDx12::BlockFgGuideWrites();
+        }
+    };
+    struct ReturnOnExit {
+        const decltype(protectSharedInputs)& finish;
+        ~ReturnOnExit() { finish(); }
+    } finishSharedInputs{protectSharedInputs};
     auto sourceNrResult = source_colour::Result::Unknown;
     try
     {
     do
     {
-        if (!ProcessDx11Textures(InParameters))
+        if (!ProcessDx11Textures(InParameters, bridgeSrSource, contextUse))
         {
-            LOG_ERROR("Can't process Dx11 textures!");
+            if (!interopDeviceLost) LOG_ERROR("Can't process Dx11 textures!");
             break;
         }
+        if (cache.DirectTaaInputs && Handle()) directTaa = taa::source_output::BridgeInputs(Handle()->Id);
 
         if (State::Instance().changeBackend[Handle()->Id])
         {
             break;
         }
 
-        outputCopy = { resourceFrame, Dx11WithDx12::GetLastPreparedUpscalerFrameId(), Dx11DeviceContext,
+        outputCopy = { resourceFrame, Dx11WithDx12::GetLastPreparedUpscalerFrameId(), Dx11DeviceContext.Get(),
                        Dx12CommandQueue, restoreParamOutput, dx11Out.SharedTexture, dx11Out.Dx12Resource };
         commandListRecording = true;
 
@@ -862,8 +1065,6 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                                   Config::Instance()->DisableReactiveMask.value_or(false));
 
         LOG_DEBUG("Dispatch!!");
-        HoYoShade::StageResult beforeSrFilter;
-        HoYoShade::ColorEndpoint beforeSrInput;
         IFeature_Dx12* beforeSrProvider = nullptr;
         bool beforeSrFlagsKnown = false;
         decltype(dx12Feature->GetFeatureFlags()) beforeSrFlags{};
@@ -917,12 +1118,12 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             Microsoft::WRL::ComPtr<ID3D11Device> sourceDevice;
             InDeviceContext->GetDevice(&sourceDevice);
             HoYoShade::NaturalAssociation::Source::Scope naturalSource(
-                HoYoShade::CaptureBridgeSource(sourceDevice.Get(), reinterpret_cast<uint64_t>(this)));
+                HoYoShade::CaptureBridgeSource(sourceDevice.Get(), beforeSrStream));
             HoYoShade::BindNaturalSource(naturalSource.Get());
             HoYoShade::ColorEndpoint endpoint;
             endpoint.stage = HoYoShade::Stage::BeforeSr; endpoint.color = hoyoColor; endpoint.queue = Dx12CommandQueue;
             endpoint.ready = {Dx12CommandQueue, Dx12Fence, producerValue};
-            endpoint.stream = reinterpret_cast<uint64_t>(this);
+            endpoint.stream = beforeSrStream;
             endpoint.generation = 1;
             endpoint.frame = Dx11WithDx12::GetLastPreparedUpscalerFrameId();
             readBeforeSrRegion(endpoint);
@@ -942,6 +1143,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             const auto sharedRead = Dx11WithDx12::AcquireUpscalerInputRead(Dx12CommandQueue, Dx12Fence, producerValue,
                 endpoint.stream, endpoint.generation, endpoint.frame);
             if (!sharedRead) break;
+            beforeSrRead = sharedRead;
             endpoint.inputOwner = sharedRead;
             unsigned depthX = 0, depthY = 0;
             InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, &depthX);
@@ -950,8 +1152,21 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                 sharedRead->sourceColor11.Get(), sharedRead->sourceDepth11.Get(), dx11Mv.SourceTexture,
                 dx11Color.SourceDesc.Format, hoyoColor->GetDesc().Format,
                 endpoint.width, endpoint.height, endpoint.colorX, endpoint.colorY, depthX, depthY};
-            const auto producerColor = HoYoShade::BindBeforeSrInput(endpoint, beforeSr, producerBinding);
+            const auto producerColor = HoYoShade::BindBeforeSrInput(endpoint, beforeSr, producerBinding,
+                HoYoShade::ManagedBeforeSrUnknownTransfer());
             const bool producerMatches = HoYoShade::MatchesBeforeSrInput(beforeSr, producerBinding);
+            const bool ngxInput = producerMatches && beforeSr->origin == interop::SrInputOrigin::Ngx;
+            const bool declaredDepth = producerMatches && !ngxInput;
+            const bool legacyDepth = (!beforeSr || !beforeSr->HasDeclaration()) &&
+                !endpoint.colorX && !endpoint.colorY && !depthX && !depthY;
+            if (declaredDepth || ((ngxInput || legacyDepth) && beforeSrFlagsKnown))
+            {
+                const bool reversed = declaredDepth ? (beforeSr->frame.flags & interop::k_sr_depth_inverted) != 0 :
+                    (beforeSrFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
+                const bool yFlipped = ngxInput && StarRailF5Ds::Executable() && Config::Instance()->StarRailInputDepthFlipY();
+                endpoint.depth = HoYoShade::Depth::FromBridge(sharedRead, restoreParamDepth, dx11Depth.Dx12Resource,
+                    endpoint.width, endpoint.height, reversed, yFlipped);
+            }
             // Bounded evidence only. The NGX parameter is a resource, not the
             // producer's SRV or transfer declaration. Correlate it to the bridge
             // observation by PID/thread/parameters/resource and the QPC interval.
@@ -986,39 +1201,48 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                          effectiveFlags.value_or(0), effectiveFlags.has_value(), static_cast<unsigned>(outputSpace.dxgiColorSpace),
                          outputSpace.valid, endpoint.sdr, endpoint.stream, endpoint.generation, endpoint.frame,
                          sharedRead->cacheFrame, endpoint.colorX, endpoint.colorY, endpoint.width, endpoint.height, depthX, depthY);
+                LOG_INFO("HoYoShade BeforeSR depth producer stream={} generation={} frame={} cache_frame={} origin={} "
+                         "ngx_depth=0x{:x} retained_dx11=0x{:x} sr_depth_dx12=0x{:x} retained_dx12=0x{:x} "
+                         "dx11_format={} dx11_extent={}x{} dx12_view={} admitted={} source_reversed={} source_y={} filter_y={}",
+                         endpoint.stream, endpoint.generation, endpoint.frame, sharedRead->cacheFrame,
+                         ngxInput ? "ngx" : declaredDepth ? "declared" : legacyDepth ? "legacy" : "unverified",
+                         reinterpret_cast<uintptr_t>(restoreParamDepth), reinterpret_cast<uintptr_t>(sharedRead->sourceDepth11.Get()),
+                         reinterpret_cast<uintptr_t>(dx11Depth.Dx12Resource), reinterpret_cast<uintptr_t>(sharedRead->depth.Get()),
+                         static_cast<unsigned>(dx11Depth.SourceDesc.Format), dx11Depth.SourceDesc.Width, dx11Depth.SourceDesc.Height,
+                         static_cast<unsigned>(endpoint.depth.typedFormat), endpoint.depth.directionKnown,
+                         endpoint.depth.reversed, endpoint.depth.yFlipped, Config::Instance()->HoYoShadeDepthFlipY.ObservedValue());
             }
-            if (producerMatches || ((!beforeSr || !beforeSr->HasDeclaration()) && beforeSrFlagsKnown &&
-                !endpoint.colorX && !endpoint.colorY && !depthX && !depthY))
-                endpoint.depth = HoYoShade::Depth::FromBridge(sharedRead, endpoint.width, endpoint.height,
-                    producerMatches ? (beforeSr->frame.flags & interop::k_sr_depth_inverted) != 0 :
-                        (beforeSrFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0);
+            beforeSrInvoked = true;
             const auto filtered = HoYoShade::RenderStage(endpoint);
             if (filtered.Uncertain()) {
                 // No SR consumer may read a color with uncertain barriers or
                 // an unsignalled owned batch. Keep this feature's transport.
-                sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                quarantineBeforeSr();
+                break;
             }
             if (filtered.Submitted()) {
-                // RenderStage submitted and restored THIS input on THIS queue.
-                // SR's later Execute therefore consumes the real copyback;
-                // CPU return alone is never interpreted as GPU completion.
+                // RenderStage ordered the restored input before SR on this
+                // consumer queue, via queue order or the effect batch's fence.
                 if (!filtered.completion.fence || !filtered.completion.value ||
                     filtered.completion.value == UINT64_MAX ||
                     filtered.completion.fence->GetCompletedValue() == UINT64_MAX ||
                     !sharedRead->BindCompletion(filtered.completion.fence.Get(), filtered.completion.value)) {
-                    sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                    quarantineBeforeSr();
+                    break;
                 }
-                if (
-                    (WithDx12::GetD3D12CommandQueue() != Dx12CommandQueue ||
-                     !Dx11WithDx12::SyncDx12ToDx11(Dx12CommandQueue)) || !sharedRead->ReturnedAfterGpuWait()) {
-                    // Even if provider evaluation later fails, the legacy
-                    // D3D11 cache/unknown readers must not race filter copyback.
-                    // Failed handoff keeps the actual owners until restart.
-                    sharedRead->Quarantine(); SetSubmissionUnfenced(true);  break;
+                beforeSrTailKnown = true;
+                if (!dx11Color.OwnsSharedTexture || !dx11Depth.OwnsSharedTexture || !dx11Mv.OwnsSharedTexture) {
+                    // Game-visible aliases can have DX11 users outside the cache.
+                    // Only private transport can defer the filter's handback.
+                    returnBeforeSr();
+                    if (submissionUnfenced) break;
                 }
                 beforeSrFilter = filtered;
                 beforeSrInput = endpoint;
-            } else sharedRead->CancelUntouched();
+            } else {
+                sharedRead->CancelUntouched();
+                beforeSrRead.reset();
+            }
         }
         const bool bridgeFinishedNr = !sourceOutputNr && (Config::Instance()->DlssNrFinishedPicture.value_or_default() &&
             !Config::Instance()->DlssNrRunBeforeSr.value_or_default() &&
@@ -1076,7 +1300,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
                 dx12Feature->GetFeatureFlags() != beforeSrFlags) return false;
             auto actual = beforeSrInput;
             actual.queue = Dx12CommandQueue;
-            actual.stream = reinterpret_cast<uint64_t>(this);
+            actual.stream = beforeSrStream;
             // Preserve this attempt's frozen source identity. Success counters
             // do not identify the bridge generation or failed Evaluate attempts.
             actual.color = nullptr;
@@ -1086,11 +1310,41 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             if (!beforeSrFilter.BeforeSrInputMatches(actual)) return false;
             return true;
         };
+        source_colour::BridgeSourceBindings sourceBindings{};
         const auto evaluateProvider = [&] {
             // Only the authenticated Genshin transport has acquired its
             // selected recording dependencies. Other routes retain their legacy entry.
             if (!beforeSrConsumerMatches()) {  return false; }
-            return HookCpuTiming::Call(HookCpuTiming::Stage::ProviderEvaluate,[&]{return dx12Feature->Evaluate(cmdList, InParameters, (sourceOutputNr || orderedOutput) ? &recordedOutput : nullptr);},HookCpuTiming::ResultKind::Boolean);
+            const auto policy = (sourceOutputNr || orderedOutput) ? IFeature_Dx12::OutputPolicy::RequireCompleteChain
+                                                                : IFeature_Dx12::OutputPolicy::Observe;
+            if (sourceOutputNr && Config::Instance()->DlssNrLegacyGenshinScene.ObservedValue() &&
+                dx12Feature->GetUpscalerType() != Upscaler::DLSSD && cmdList && Dx12CommandQueue &&
+                cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && Dx12CommandQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            {
+                const auto inputTexture = [&](const char* key) -> ID3D12Resource* {
+                    ID3D12Resource* texture = nullptr;
+                    if (InParameters->Get(key, &texture) != NVSDK_NGX_Result_Success &&
+                        InParameters->Get(key, reinterpret_cast<void**>(&texture)) != NVSDK_NGX_Result_Success) return nullptr;
+                    return texture;
+                };
+                sourceBindings = { nrSource.virtualContext, nrSource.ngxHandle, nrSource.virtualGeneration, nrSourceAttempt,
+                    cmdList, Dx12CommandQueue, inputTexture(NVSDK_NGX_Parameter_Output),
+                    inputTexture(NVSDK_NGX_Parameter_Depth), inputTexture(NVSDK_NGX_Parameter_MotionVectors) };
+            }
+            return HookCpuTiming::Call(HookCpuTiming::Stage::ProviderEvaluate, [&] {
+                if (!usesBridgeSrTiming) return dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput, policy);
+                if (bridgeSrTimestampFrequency && bridgeSrSource && Config::Instance()->ShowFps.value_or_default())
+                {
+                    const auto now = GetTickCount64();
+                    if (PipelineTiming::BridgeSrSampleDue(now, bridgeSrLastAttempt) && IsCurrentBridgeSrSource(bridgeSrSource))
+                    {
+                        bridgeSrRecording.slot = commandFrame;
+                        bridgeSrLastAttempt = now;
+                    }
+                }
+                return dx12Feature->EvaluateForBridgeSrTiming(cmdList, InParameters, &recordedOutput, policy,
+                                                              bridgeSrRecording);
+            }, HookCpuTiming::ResultKind::Boolean);
         };
         dx12EvalResult = evaluateProvider();
         providerEvaluateCpu.Finish();
@@ -1109,8 +1363,9 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
         if (sourceOutputNr && dx12EvalResult && recordedOutput && recordedOutput == outputCopy.source)
             sourceNrResult = DlssNr::EvaluateSourceOutput(cmdList, InParameters, recordedOutput, Dx12CommandQueue,
                 nrSourceAttempt, dx12Feature->GetUpscalerType() == Upscaler::DLSSD,
-                nrSource );
-        else if (!sourceOutputNr && !native::OpticalFgNrEnabled() && dx12EvalResult && Config::Instance()->DlssNrEnabled.value_or_default())
+                nrSource, sourceBindings.provider ? &sourceBindings : nullptr);
+        else if (!sourceOutputNr && !native::OpticalFgNrEnabled() && dx12EvalResult && recordedOutput &&
+                 recordedOutput == outputCopy.source && Config::Instance()->DlssNrEnabled.value_or_default())
         {
             if (!bridgeFinishedNr)
                 DlssNr::EvaluateAfterUpscale(cmdList, InParameters, Dx12CommandQueue,
@@ -1177,6 +1432,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             else
             {
                 Dx12CommandAllocatorFenceValue[commandFrame] = fenceValue;
+                if (bridgeSrRecording.resolved) bridgeSrSubmittedFence = fenceValue;
                 SetSubmissionUnfenced(false);
                 recordingOwners->Publish(commandFrame, cmdList, Dx12CommandAllocator[commandFrame],
                                          Dx12Fence, fenceValue);
@@ -1194,10 +1450,7 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
         if (!dx12EvalResult || !commandListExecuted)
             break;
 
-        // Optional source NR must not change ordinary SR delivery semantics.
-        // Only callers requesting an ordered output require audited write proof.
-        const bool canDeliver = parametersRestored &&
-            (!orderedOutput || (recordedOutput && recordedOutput == outputCopy.source));
+        const bool canDeliver = parametersRestored && recordedOutput && recordedOutput == outputCopy.source;
 #if defined(F6_PRESENTATION_PROBE)
         if (canDeliver && sourceOutputNr && recordedOutput && recordedOutput == outputCopy.source && F6PresentationProbe::observer)
         {
@@ -1214,13 +1467,44 @@ bool IFeature_Dx11wDx12::EvaluateWithOutput(ID3D11DeviceContext* InDeviceContext
             LOG_ERROR("Can't copy output texture back!");
             break;
         }
+        returnedToDx11 = true;
+        if (beforeSrRead) {
+            if (!beforeSrRead->ReturnedAfterGpuWait()) {
+                quarantineBeforeSr();
+                break;
+            }
+            beforeSrRead.reset();
+        }
         if (!canDeliver) break;
 
         DlssNr::FinishedPictureDx11BridgeOutputHandoff(Dx12CommandQueue, cmdList);evalResult = true;
         if (orderedOutput) *orderedOutput = restoreParamOutput;
+        if (beforeSrFilter.EffectsExecuted() && GetUpscalerType() == Upscaler::DLSS_on12)
+            HoYoShade::ReportBeforeSrDlssOutput(beforeSrFilter, beforeSrInput, recordedOutput,
+                Dx12CommandAllocatorFenceValue[commandFrame]);
 
     } while (false);
 
+    // Covers refusals and recording failures after the filter already submitted.
+    returnBeforeSr();
+    if (_frameCount < 3)
+    {
+        const UINT64 completedNow = Dx12Fence ? Dx12Fence->GetCompletedValue() : 0;
+        const UINT64 submittedTarget = (commandListExecuted && !submissionUnfenced)
+            ? Dx12CommandAllocatorFenceValue[commandFrame] : 0;
+        LOG_INFO("F6 bridge handle-switch frame: pid={} handle={} frame={} slot={} eval={} unfenced={} "
+                 "queue={:X} list={:X} fence={:X} fenceTarget={} completed={} "
+                 "render={}x{} depth={}x{} retiredPending={}",
+                 GetCurrentProcessId(), Handle() ? Handle()->Id : 0, _frameCount, commandFrame, evalResult, submissionUnfenced,
+                 reinterpret_cast<uintptr_t>(Dx12CommandQueue), reinterpret_cast<uintptr_t>(cmdList),
+                 reinterpret_cast<uintptr_t>(Dx12Fence), submittedTarget, completedNow,
+                 dx11Color.SourceDesc.Width, dx11Color.SourceDesc.Height,
+                 dx11Depth.SourceDesc.Width, dx11Depth.SourceDesc.Height,
+                 Dx11WithDx12::PendingRetiredAllocationCount());
+    }
+    if (evalResult && !submissionUnfenced && bridgeSrSubmittedFence && bridgeSrSubmittedFence != UINT64_MAX &&
+        IsCurrentBridgeSrSource(bridgeSrSource))
+        bridgeSrPending[commandFrame] = { bridgeSrSubmittedFence, GetTickCount64() };
     if (evalResult)
         _frameCount++;
     else Dx11WithDx12::ClearLastPreparedUpscalerFrameState();callerCpuScope.Result(evalResult);
@@ -1253,31 +1537,17 @@ bool IFeature_Dx11wDx12::BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* I
         return false;
     }
 
-    auto contextResult = InContext->QueryInterface(IID_PPV_ARGS(&Dx11DeviceContext));
-    if (contextResult != S_OK)
-    {
-        LOG_ERROR("QueryInterface ID3D11DeviceContext4 result: {0:x}", contextResult);
-        return false;
-    }
-    else
-    {
-        Dx11DeviceContext->Release();
-    }
-
+    Microsoft::WRL::ComPtr<ID3D11Device> contextDevice;
     if (!InDevice)
-        Dx11DeviceContext->GetDevice(&InDevice);
-
-    auto dx11DeviceResult = InDevice->QueryInterface(IID_PPV_ARGS(&Dx11Device));
-
-    if (dx11DeviceResult != S_OK)
     {
-        LOG_ERROR("QueryInterface ID3D11Device5 result: {0:x}", dx11DeviceResult);
-        return false;
+        InContext->GetDevice(&contextDevice);
+        InDevice = contextDevice.Get();
     }
-    else
-    {
-        Dx11Device->Release();
-    }
+    if (!Dx11WithDx12::IsImmediateContextForDevice(InContext, InDevice)) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device5> device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+    if (FAILED(InDevice->QueryInterface(IID_PPV_ARGS(&device))) || !device ||
+        FAILED(InContext->QueryInterface(IID_PPV_ARGS(&context))) || !context) return false;
 
     if (!WithDx12::PrepareD3D12ForD3D11(InDevice, D3D_FEATURE_LEVEL_11_0))
     {
@@ -1318,7 +1588,11 @@ bool IFeature_Dx11wDx12::BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* I
         return false;
     }
 
-    if (!Dx11WithDx12::Init(Dx11Device, Dx11DeviceContext)) return false;
+    if (!Dx11WithDx12::Init(device.Get(), context.Get(), BridgeWorkDevice(), Dx12CommandQueue)) return false;
+    Dx11Device = device.Get();
+    Dx11DeviceContext = std::move(context);
+    Device = InDevice;
+    DeviceContext = InContext;
 
     return true;
 }

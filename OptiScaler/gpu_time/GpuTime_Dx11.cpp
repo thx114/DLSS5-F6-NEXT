@@ -13,18 +13,39 @@ GpuTime_Dx11::GpuTime_Dx11(ID3D11Device* device)
     D3D11_QUERY_DESC timestampDesc = {};
     timestampDesc.Query = D3D11_QUERY_TIMESTAMP;
 
+    bool allCreated = true;
     for (int i = 0; i < QUERY_BUFFER_COUNT; i++)
     {
         if (FAILED(device->CreateQuery(&disjointDesc, &_disjointQueries[i])))
+        {
             LOG_ERROR("CreateQuery DISJOINT error at index {}", i);
+            allCreated = false;
+        }
 
         if (FAILED(device->CreateQuery(&timestampDesc, &_startQueries[i])))
+        {
             LOG_ERROR("CreateQuery START timestamp error at index {}", i);
+            allCreated = false;
+        }
 
         if (FAILED(device->CreateQuery(&timestampDesc, &_endQueries[i])))
+        {
             LOG_ERROR("CreateQuery END timestamp error at index {}", i);
+            allCreated = false;
+        }
 
         _trigger[i] = false;
+    }
+
+    if (!allCreated)
+    {
+        for (int i = 0; i < QUERY_BUFFER_COUNT; i++)
+        {
+            SAFE_RELEASE(_disjointQueries[i]);
+            SAFE_RELEASE(_startQueries[i]);
+            SAFE_RELEASE(_endQueries[i]);
+        }
+        return;
     }
 
     _init = true;
@@ -73,27 +94,38 @@ std::optional<double> GpuTime_Dx11::ReadGpuTime(ID3D11DeviceContext* context)
 
     if (_trigger[readIndex])
     {
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjointData;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjointData {};
+        constexpr UINT noFlush = D3D11_ASYNC_GETDATA_DONOTFLUSH;
 
-        if (context->GetData(_disjointQueries[readIndex], &disjointData, sizeof(disjointData), 0) == S_OK)
+        const HRESULT disjointHr =
+            context->GetData(_disjointQueries[readIndex], &disjointData, sizeof(disjointData), noFlush);
+        if (disjointHr == S_OK)
         {
             if (!disjointData.Disjoint && disjointData.Frequency > 0)
             {
                 UINT64 startTime = 0;
                 UINT64 endTime = 0;
 
-                if (context->GetData(_startQueries[readIndex], &startTime, sizeof(UINT64), 0) == S_OK &&
-                    context->GetData(_endQueries[readIndex], &endTime, sizeof(UINT64), 0) == S_OK)
+                if (context->GetData(_startQueries[readIndex], &startTime, sizeof(UINT64), noFlush) == S_OK &&
+                    context->GetData(_endQueries[readIndex], &endTime, sizeof(UINT64), noFlush) == S_OK)
                 {
                     if (endTime >= startTime)
                     {
-                        elapsedTimeMs = (endTime - startTime) / static_cast<double>(disjointData.Frequency) * 1000.0;
+                        elapsedTimeMs =
+                            (endTime - startTime) / static_cast<double>(disjointData.Frequency) * 1000.0;
                     }
+                    _trigger[readIndex] = false;
                 }
             }
+            else
+            {
+                _trigger[readIndex] = false;
+            }
         }
-
-        _trigger[readIndex] = false;
+        else if (FAILED(disjointHr))
+        {
+            _trigger[readIndex] = false;
+        }
     }
 
     _currentFrameIndex = (_currentFrameIndex + 1) % QUERY_BUFFER_COUNT;

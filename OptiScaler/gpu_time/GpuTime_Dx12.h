@@ -1,6 +1,7 @@
 #pragma once
 #include "SysUtils.h"
 #include <d3d12.h>
+#include <array>
 #include <optional>
 
 class GpuTime_Dx12
@@ -22,7 +23,14 @@ class GpuTime_Dx12
     void Start(ID3D12GraphicsCommandList* cmdList, std::optional<UINT> recordingSlot = std::nullopt);
     void End(ID3D12GraphicsCommandList* cmdList);
 
+    bool StartRecordingSlot(ID3D12GraphicsCommandList* cmdList, UINT slot);
+    void EndRecordingSlot(ID3D12GraphicsCommandList* cmdList, UINT slot);
+    std::optional<double> ReadCompletedRecordingSlot(UINT slot, UINT64 completedFence, UINT64 targetFence,
+                                                     UINT64 timestampFrequency);
     std::optional<double> ReadGpuTime(ID3D12CommandQueue* commandQueue);
+
+  private:
+    std::optional<double> ReadSlot(UINT slot, UINT64 timestampFrequency);
 };
 
 class ScopedGpuTime_Dx12

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "MiGame.h"
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -9,6 +11,7 @@
 
 namespace gimi
 {
+namespace runtime { struct Selection; }
 using Id = std::uint32_t;
 inline constexpr Id InvalidId = ~Id{0};
 
@@ -75,6 +78,11 @@ struct HostSetting
 struct HostImport
 {
     std::filesystem::path rootIni, userConfig;
+    runtime::Game targetGame = runtime::Game::Unknown;
+    bool AcceptsGame(runtime::Game game) const noexcept
+    {
+        return targetGame == runtime::Game::Unknown || targetGame == game;
+    }
     std::vector<HostSetting> settings;
     bool inputEnabled = true, disableAllInput = false, toggleInput = false;
     bool allowBufferResize = true;
@@ -87,7 +95,11 @@ struct Config
     std::vector<ConfigFile> files;
     std::vector<ConfigSection> sections;
     HostImport host;
+    std::vector<std::filesystem::path> selectedRoots;
+    std::filesystem::path externalModsRoot;
+    bool rocketCompatibility = false;
     const std::filesystem::path* RootFor(const std::filesystem::path& file) const;
+    bool IsSelectedPackage(const std::filesystem::path& origin) const;
 };
 
 struct LoadLimits
@@ -101,6 +113,7 @@ struct LoadLimits
     std::uint32_t lineBytes = 16384;
 };
 
+enum class HostGraphicsApi { Dx11, Dx12 };
 struct LoadRequest
 {
     std::filesystem::path root;
@@ -126,10 +139,18 @@ struct LoadRequest
     // With this set, even files[0] is an included MOD, not a second root INI.
     std::filesystem::path namespaceRoot;
     // Explicit absolute ORIGINAL d3dx.ini. Enables the native-host contract:
-    // root Constants + core includes + only this selected MOD, root exclusions,
+    // root Constants + core includes + only selected MODs, root exclusions,
     // authentic original namespaces, and last-stage read-only user-state import.
     // Not a library and never a recursive authorization for its whole Mods tree.
     std::filesystem::path hostRoot;
+    // Optional absolute container declared by the host's include_recursive.
+    // Authorizes only explicitly selected packages below it, never a full scan.
+    std::filesystem::path modsRoot;
+    std::vector<std::filesystem::path> packages;
+    HostGraphicsApi hostApi = HostGraphicsApi::Dx11;
+    bool externalScan = false;
+    bool bundledHost = false;
+    bool rocketCompatibility = false;
 };
 
 struct LoadResult
@@ -141,6 +162,19 @@ struct LoadResult
 
 // Load-time only. No provider, game, device, or proxy dependency.
 LoadResult LoadConfig(const LoadRequest& request);
+// Translate the persisted MI fields before either backend opens the package.
+// Returns a diagnostic on failure. The output is published only on success.
+const char* MakeSelectionLoadRequest(const runtime::Selection&, HostGraphicsApi, LoadRequest&, runtime::Game = runtime::Game::Unknown);
+std::filesystem::path RocketHostForMods(const std::filesystem::path& mods);
+bool IsExternalModEntry(const std::filesystem::path& path);
+bool IsExternalModIni(const std::filesystem::path& path);
+bool IsPlainModPath(const std::filesystem::path& path);
+std::filesystem::path RelativeBelow(const std::filesystem::path& root, const std::filesystem::path& path);
+bool IsExternalModRoot(const std::filesystem::path& path);
+std::filesystem::path NormalizeModDirectory(const std::filesystem::path& directory);
+std::vector<std::filesystem::path> DiscoverHostModDirectories(const std::filesystem::path& hostRoot,
+    const std::filesystem::path& modsRoot, runtime::Game game, HostGraphicsApi api);
+std::vector<std::filesystem::path> ParsePackagePaths(std::string_view value);
 std::string LowerAscii(std::string_view value);
 std::string Trim(std::string_view value);
 std::string PathUtf8(const std::filesystem::path& path);

@@ -1,5 +1,4 @@
 #include "GimiIdentity.h"
-#include <array>
 #include <algorithm>
 #include <climits>
 
@@ -7,20 +6,9 @@ namespace gimi
 {
 namespace
 {
-constexpr std::array<std::uint32_t, 256> CrcTable() noexcept
-{
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t i = 0; i < table.size(); ++i)
-    {
-        auto crc = i;
-        for (unsigned bit = 0; bit != 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0x82f63b78u : 0u);
-        table[i] = crc;
-    }
-    return table;
-}
-constexpr auto Table = CrcTable();
 D3D11_TEXTURE2D_DESC HashDescriptor(D3D11_TEXTURE2D_DESC desc, const HashPolicy& policy) noexcept
 {
+    // Before the source size is known, the original host hashes the raw dimensions.
     if (policy.normalizeResolution && policy.resolutionKnown && policy.screenWidth && policy.screenHeight)
     {
         const std::uint64_t w = policy.screenWidth, h = policy.screenHeight;
@@ -52,18 +40,30 @@ bool SameCopyShape(const ResourceIdentity& a, const ResourceIdentity& b) noexcep
         x.SampleDesc.Count == y.SampleDesc.Count && x.SampleDesc.Quality == y.SampleDesc.Quality;
 }
 } // namespace
+std::uint32_t AppendTextureDescriptor(std::uint32_t seed, const D3D11_TEXTURE2D_DESC& desc, const HashPolicy& policy) noexcept
+{
+    return TextureDescriptorHash(seed, desc, policy);
+}
+DXGI_FORMAT TextureHashLayout(DXGI_FORMAT format) noexcept
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_BC1_TYPELESS: return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS: return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS: return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC4_TYPELESS: return DXGI_FORMAT_BC4_UNORM;
+    case DXGI_FORMAT_BC5_TYPELESS: return DXGI_FORMAT_BC5_UNORM;
+    case DXGI_FORMAT_BC7_TYPELESS: return DXGI_FORMAT_BC7_UNORM;
+    default: return format;
+    }
+}
 ResourceIdentity ResourceIdentity::KnownNull() noexcept
 {
     ResourceIdentity result;
     result.knowledge = Knowledge::Null;
     return result;
-}
-std::uint32_t ResourceCrc32c(std::uint32_t seed, const void* bytes, std::size_t count) noexcept
-{
-    auto crc = ~seed;
-    const auto* data = static_cast<const std::uint8_t*>(bytes);
-    while (count--) crc = Table[(crc ^ *data++) & 0xff] ^ (crc >> 8);
-    return ~crc;
 }
 bool HashBuffer(const D3D11_BUFFER_DESC& desc, CpuImage initial, std::uint32_t& data, std::uint32_t& hash) noexcept
 {
@@ -79,11 +79,11 @@ bool HashTexture2D(const D3D11_TEXTURE2D_DESC& desc, CpuImage initial, const Has
 {
     data = hash = 0;
     SurfaceLayout surface;
+    const auto layout = TextureHashLayout(desc.Format);
     if (policy.textureVersion > 1 || policy.trackRegionHashes ||
-        (policy.normalizeResolution && (!policy.resolutionKnown || !policy.screenWidth || !policy.screenHeight)) ||
         !desc.MipLevels || desc.MipLevels > 15 || desc.ArraySize != 1 ||
         desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality ||
-        !FormatSurface(desc.Format, desc.Width, desc.Height, surface)) return false;
+        !FormatSurface(layout, desc.Width, desc.Height, surface)) return false;
     if (initial.data)
     {
         if (initial.rowPitch < surface.rowBytes) return false;
@@ -92,7 +92,7 @@ bool HashTexture2D(const D3D11_TEXTURE2D_DESC& desc, CpuImage initial, const Has
         // Reject overflow rather than emulate out-of-bounds legacy arithmetic.
         const auto oldLength = std::uint64_t(desc.Width) * desc.Height * desc.ArraySize;
         if (oldLength > UINT32_MAX || surface.bytes > INT_MAX) return false;
-        const bool compressed = FormatElementBytes(desc.Format) == 0;
+        const bool compressed = FormatElementBytes(layout) == 0;
         const std::uint64_t legacyLength = compressed ? surface.bytes : std::uint64_t(initial.rowPitch) * desc.Height;
         const bool contiguous = policy.textureVersion == 0 && oldLength <= legacyLength;
         if (contiguous)
@@ -166,6 +166,7 @@ bool IdentityRecord::CreateTexture2D(std::uint64_t object, std::uint64_t device,
     value_.creationHash = value_.upstreamHash;
     value_.creationHashKnown = value_.hashKnown;
     value_.contentKnown = value_.hashKnown && initial.data;
+    value_.stableTextureCreationHash = value_.contentKnown && !policy_.trackTextureUpdates;
     return value_.hashKnown;
 }
 void IdentityRecord::Destroy() noexcept

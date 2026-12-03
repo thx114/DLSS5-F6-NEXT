@@ -55,7 +55,7 @@ inline bool RawRasterAddressKnown(const DlssNrFrameInfo& f) {
 inline GuideDiagnostics::Snapshot Source(const DlssNrFrameInfo& f) {
     GuideDiagnostics::Snapshot s;
     s.rawSource=f.RawSourceMetadata;
-    s.source=f.SourceCaptureSerial; s.epoch=f.SourceCaptureEpoch; s.picture=f.SourceCaptureSerial;
+    s.source=f.SourceCaptureSerial; s.epoch=f.SceneGuideOwner[2]?f.SceneGuideOwner[2]:f.SourceCaptureEpoch; s.picture=f.SourceCaptureSerial;
     s.feature=f.SceneGuideOwner[0]?f.SceneGuideOwner[0]:f.SceneGuideOwner[1]; s.owner=f.SceneGuideOwner[1];
     s.providerFrame=f.SubmissionEpoch; s.tick=f.GuideObservationTick?f.GuideObservationTick:GuideDiagnostics::Now();
     s.stage=GuideDiagnostics::Stage::Received;

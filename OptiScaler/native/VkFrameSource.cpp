@@ -124,7 +124,7 @@ void VkFrameSource::NoteDevice(VkPhysicalDevice physical, VkDevice device, const
     }
 }
 
-bool VkFrameSource::DeviceOfQueue(VkQueue queue, VkDevice* device, VkPhysicalDevice* physical)
+bool VkFrameSource::DeviceOfQueue(VkQueue queue, VkDevice* device, VkPhysicalDevice* physical, uint32_t* family)
 {
     std::lock_guard lock(g_registryMutex);
     VkDeviceRegistry<VkDevice, VkPhysicalDevice, VkQueue>::Entry entry;
@@ -134,6 +134,7 @@ bool VkFrameSource::DeviceOfQueue(VkQueue queue, VkDevice* device, VkPhysicalDev
 
     *device = entry.device;
     *physical = entry.physical;
+    if (family) *family = entry.family;
     return true;
 }
 

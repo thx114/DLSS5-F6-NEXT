@@ -1,4 +1,5 @@
 @echo off
+setlocal DisableDelayedExpansion
 
 if "%~1"=="" (
     echo Usage: %~nx0 ShaderName
@@ -6,9 +7,10 @@ if "%~1"=="" (
 )
 
 set ShaderName=%1
+call "%~dp0resolve_dxc.bat" || exit /b 1
 
 echo Creating Dx12 CSO
-"%~dp0dxc.exe" -T cs_6_0 -E CSMain -O3 -Qstrip_debug -Qstrip_reflect "%ShaderName%.hlsl" -Fo "%ShaderName%_Shader.cso"
+"%DXC%" -T cs_6_0 -E CSMain -O3 -Qstrip_debug -Qstrip_reflect "%ShaderName%.hlsl" -Fo "%ShaderName%_Shader.cso" || exit /b 1
 
 echo Creating Dx12 Header
 python "%~dp0create_header.py" "%ShaderName%_Shader.cso" "%ShaderName%_Shader.h" %ShaderName%_cso

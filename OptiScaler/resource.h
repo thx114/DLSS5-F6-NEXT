@@ -5,6 +5,8 @@
 #ifdef _DEBUG
 #define VER_BUILD_DATE "Debug Build"
 #define VER_BUILD_COMMIT "Debug"
+#elif defined(F6_LIB_BUILD_VERSION)
+#include <f6_lib_build_version.h>
 #else
 #include "resource_build_date.h"
 #include "resource_build_commit.h"

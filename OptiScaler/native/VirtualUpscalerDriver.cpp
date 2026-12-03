@@ -442,8 +442,8 @@ bool VirtualUpscalerDriver::RunOptical(ID3D12GraphicsCommandList* cmd, const Nat
     static_cast<OpticalInputOwner*>(_feature.get())->Advance();
     State::Instance().currentFeature = _feature.get();
     State::Instance().detailedGpuTimes.clear(); // the optical owner has no SR timing rows
-    UpscalerInputsDx12::UpscaleStart(cmd, _params, _feature.get());
-    UpscalerInputsDx12::UpscaleEnd(cmd, _params, _feature.get());
+    const auto fgInputs = UpscalerInputsDx12::UpscaleStart(cmd, _params, _feature.get(), _feature->FrameCount());
+    UpscalerInputsDx12::UpscaleEnd(cmd, _params, _feature.get(), nullptr, fgInputs);
     if (++_evaluations % 300 == 1)
         LOG_INFO("Optical FG/NR: epoch {}, {}x{}, NR {}, realDepth {}, owner {}; game DLSS independent",
                  State::Instance().frameCount, desc.Width, desc.Height, nrRan, frame.depth != nullptr, kVirtualHandleId);
@@ -650,10 +650,6 @@ bool VirtualUpscalerDriver::Run(ID3D12GraphicsCommandList* cmd, const NativeFram
     DlssNr::EvaluateBeforeUpscale(cmd, _params, nullptr, 0, false, { 0, this, _nrSourceGeneration });
     _params->Set(NVSDK_NGX_Parameter_Depth, depth);
 
-    Transition(cmd, frame.motion, inMotion, fgMotion);
-    Transition(cmd, depth, inDepth, fgDepth);
-    Transition(cmd, _output, inOutput, fgOutput);
-
     // Back from a pause (the game called its own upscaler for a moment): frame generation's input changed, as when a
     // game switches features, which it takes as a short pause, not a new context
     if (_paused)
@@ -671,24 +667,16 @@ bool VirtualUpscalerDriver::Run(ID3D12GraphicsCommandList* cmd, const NativeFram
 
     state.currentFeature = _feature.get();
 
-    if (!zzzFgProducer)
-    {
-        UpscalerInputsDx12::UpscaleStart(cmd, _params, _feature.get());
-        UpscalerInputsDx12::UpscaleEnd(cmd, _params, _feature.get());
-    }
-
-    Transition(cmd, frame.motion, fgMotion, inMotion);
-    Transition(cmd, depth, fgDepth, inDepth);
-    Transition(cmd, _output, fgOutput, inOutput);
-
     bool evaluated = false;
+    ID3D12Resource* recordedOutput = nullptr;
+    const auto sourceFrame = _feature->FrameCount();
     {
         ScopedSkipHeapCapture skip {};
-        // NR and FG callbacks above must not silently redirect the actual SR
+        // Effects and NR must not silently redirect the actual SR
         // away from the exact filtered resource/region. The default route
         // incurs no additional parameter getter calls.
         if (!beforeSrFiltered || BeforeSrInputMatches(color, key))
-            evaluated = _feature->Evaluate(cmd, _params);
+            evaluated = _feature->Evaluate(cmd, _params, &recordedOutput) && recordedOutput == _output;
         else
         {
             _error = "BeforeSR consumer color or region changed after the owned filter";
@@ -701,24 +689,25 @@ bool VirtualUpscalerDriver::Run(ID3D12GraphicsCommandList* cmd, const NativeFram
     if (evaluated)
         DlssNr::EvaluateAfterUpscale(cmd, _params);
 
-    // Only ZZZ's own selected-SR producer changes: publish this actual source
-    // after successful SR, with its real depth. The neutral compatibility input
-    // stays confined to SR. Original Genshin/StarRail/optical routes are separate.
+    // ZZZ's FG source must use game depth, even if SR used compatibility depth.
     if (zzzFgProducer && (!evaluated || !frame.depth))
     {
         if (auto* own=dynamic_cast<DLSSG_Dx12*>(state.currentFG))
             own->RejectUpscalerGuideSource(!evaluated?"zzz-selected-sr-failed":"zzz-no-real-source-depth");
     }
-    if (zzzFgProducer && evaluated && frame.depth)
+    if (evaluated && (!zzzFgProducer || frame.depth))
     {
+        auto* inputDepth = zzzFgProducer ? frame.depth : depth;
+        _params->Set(NVSDK_NGX_Parameter_Depth,inputDepth);
         Transition(cmd,frame.motion,inMotion,fgMotion);
-        Transition(cmd,frame.depth,inDepth,fgDepth);
+        Transition(cmd,inputDepth,inDepth,fgDepth);
         Transition(cmd,_output,inOutput,fgOutput);
-        UpscalerInputsDx12::UpscaleStart(cmd,_params,_feature.get());
-        UpscalerInputsDx12::UpscaleEnd(cmd,_params,_feature.get());
+        const auto fgInputs = UpscalerInputsDx12::UpscaleStart(cmd, _params, _feature.get(), sourceFrame);
+        UpscalerInputsDx12::UpscaleEnd(cmd, _params, _feature.get(), recordedOutput, fgInputs);
         Transition(cmd,frame.motion,fgMotion,inMotion);
-        Transition(cmd,frame.depth,fgDepth,inDepth);
+        Transition(cmd,inputDepth,fgDepth,inDepth);
         Transition(cmd,_output,fgOutput,inOutput);
+        _params->Set(NVSDK_NGX_Parameter_Depth,frame.depth);
     }
 
     if (_evaluations < 8 || _evaluations % 300 == 0)

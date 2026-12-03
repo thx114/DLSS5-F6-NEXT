@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include <runtime/ModuleLifetime.h>
+#include <mods/textures/MiTextureStream.h>
 #include "Util.h"
 
 #include <upscalers/IFeature_Dx11.h>
@@ -12,6 +13,7 @@
 #include <upscalers/FeatureTransition.h>
 
 #include "NVNGX_DLSS.h"
+#include "Dx11FeatureSource.h"
 #include "NVNGX_Parameter.h"
 #include "proxies/NVNGX_Proxy.h"
 
@@ -30,8 +32,11 @@
 
 static ID3D11Device* D3D11Device = nullptr;
 static ID3D11Device* taaAttachedDevice = nullptr; // nonowning; the TAA session retains the actual device
-static ankerl::unordered_dense::map<unsigned int, ContextData<IFeature_Dx11>> Dx11Contexts;
-static int evalCounter = 0;
+struct Dx11FeatureContext : Dx11FeatureSource, ContextData<IFeature_Dx11>
+{
+    bool reportedCurrentOutput = false;
+};
+static ankerl::unordered_dense::map<unsigned int, Dx11FeatureContext> Dx11Contexts;
 static bool shutdown = false;
 static bool _skipInit = false;
 static wchar_t const** paths;
@@ -612,6 +617,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
                                              true))
         {
             LOG_ERROR("Can't create {} feature", UpscalerDisplayName(upscalerChoice));
+            Dx11Contexts.erase(handleId);
             return NVSDK_NGX_Result_Fail;
         }
     }
@@ -625,33 +631,31 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
                                              true))
         {
             LOG_ERROR("Can't create DLSSD feature");
+            Dx11Contexts.erase(handleId);
             return NVSDK_NGX_Result_Fail;
         }
+    }
+
+    auto& createdContext = Dx11Contexts.at(handleId);
+    InDevCtx->GetDevice(&createdContext.sourceDevice);
+    if (!createdContext.sourceDevice)
+    {
+        LOG_ERROR("Can't get Dx11Device from InDevCtx!");
+        Dx11Contexts.erase(handleId);
+        return NVSDK_NGX_Result_Fail;
     }
 
     // Register every successfully created handle immediately. A later menu Apply
     // must reach handles that have not issued their first Evaluate yet.
     State::Instance().changeBackend[handleId] = false;
     State::Instance().api = DX11;
-    auto deviceContext = Dx11Contexts[handleId].feature.get();
+    auto deviceContext = createdContext.feature.get();
     *OutHandle = deviceContext->Handle();
-
-    // Always get device from context to avoid issues with Dx11 w/Dx12
-    LOG_DEBUG("Get Dx11Device from InDevCtx!");
-    InDevCtx->GetDevice(&D3D11Device);
-    evalCounter = 0;
-
-    if (!D3D11Device)
-    {
-        LOG_ERROR("Can't get Dx11Device from InDevCtx!");
-        return NVSDK_NGX_Result_Fail;
-    }
-
-    D3D11Device->Release();
 
     State::Instance().autoExposure.reset();
 
-    if (deviceContext->ModuleLoaded() && FeatureProvider_Dx11::InitializeFeature(deviceContext,D3D11Device,InDevCtx,InParameters))
+    if (deviceContext->ModuleLoaded() && FeatureProvider_Dx11::InitializeFeature(
+            deviceContext, createdContext.sourceDevice.Get(), InDevCtx, InParameters))
     {
         State::Instance().currentFeature = deviceContext;
 
@@ -737,12 +741,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_GetFeatureRequirements(
     NVSDK_NGX_FeatureRequirement* OutSupported)
 {
     LOG_FUNC();
+    if (!FeatureDiscoveryInfo) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    NVSDK_NGX_FeatureRequirement ignored{};
+    if (!OutSupported) OutSupported = &ignored;
 
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling)
     {
-        if (OutSupported == nullptr)
-            OutSupported = new NVSDK_NGX_FeatureRequirement();
-
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         OutSupported->MinHWArchitecture = 0;
 
@@ -806,6 +810,7 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
                                     neo::ngx::F6EvalReceiptV1* receipt,
                                     const interop::BeforeSrInput* beforeSr = nullptr)
 {
+    mi::textures::Pause textureBindings(mi::textures::Enabled());
     const auto noOutput = [receipt](NVSDK_NGX_Result result) {
         if (receipt) receipt->status = neo::ngx::F6OutputStatus::no_output;
         return result;
@@ -850,33 +855,43 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
 
     GuideDiagnostics::EvaluationScope evaluateObservation(FrameTrace::Api::D3D11, handleId,
         reinterpret_cast<uint64_t>(InDevCtx));
-    evalCounter++;
-    if (Config::Instance()->SkipFirstFrames.has_value() && evalCounter < Config::Instance()->SkipFirstFrames.value())
+    auto existingContext = Dx11Contexts.find(handleId);
+    if (existingContext == Dx11Contexts.end())
     {
-
         evaluateObservation.Result(NVSDK_NGX_Result_Success);
         return noOutput(NVSDK_NGX_Result_Success);
     }
+    auto* activeContext = &existingContext->second;
 
     if (InCallback)
         LOG_INFO("callback exist");
 
     IFeature_Dx11* deviceContext = nullptr;
-    auto activeContext = &Dx11Contexts[handleId];
 
     if (state.changeBackend[handleId])
     {
-        auto successfulPhase = FeatureProvider_Dx11::ChangeFeature(D3D11Device, InDevCtx, handleId,
+        if (!activeContext->OwnsContext(InDevCtx))
+        {
+            evaluateObservation.Result(NVSDK_NGX_Result_Success);
+            return noOutput(NVSDK_NGX_Result_Success);
+        }
+        auto successfulPhase = FeatureProvider_Dx11::ChangeFeature(activeContext->sourceDevice.Get(), InDevCtx, handleId,
                                                                    InParameters, activeContext,
                                                                    true);
-
-        evalCounter = 0;
 
         if (activeContext->changeBackendCounter != 0 || !successfulPhase)
         {
             evaluateObservation.Result(NVSDK_NGX_Result_Success);
             return noOutput(NVSDK_NGX_Result_Success);
         }
+        activeContext->evaluationsSinceInit = 0;
+        activeContext->reportedCurrentOutput = false;
+    }
+
+    if (activeContext->SkipEvaluation(Config::Instance()->SkipFirstFrames.value_or(0)))
+    {
+        evaluateObservation.Result(NVSDK_NGX_Result_Success);
+        return noOutput(NVSDK_NGX_Result_Success);
     }
 
     if (activeContext->feature == nullptr) // prevent source api name flicker when dlssg is active
@@ -923,7 +938,17 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
         receipt->provider_frame = static_cast<uint64_t>(deviceContext->FrameCount());
         if (upscaleResult && orderedOutput &&
             reinterpret_cast<uintptr_t>(orderedOutput) == receipt->output)
+        {
             receipt->status = neo::ngx::F6OutputStatus::current_output_ordered;
+            if (!activeContext->reportedCurrentOutput)
+            {
+                LOG_INFO("DX11 first current output: handle={} backend={} render={}x{} display={}x{} request={}",
+                    handleId, UpscalerDisplayName(deviceContext->GetUpscalerType()), deviceContext->RenderWidth(),
+                    deviceContext->RenderHeight(), deviceContext->DisplayWidth(), deviceContext->DisplayHeight(),
+                    receipt->request_id);
+                activeContext->reportedCurrentOutput = true;
+            }
+        }
     }
 
 
@@ -932,8 +957,8 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
         true);
     const bool bridgeFallback = fallback == Upscaler::FSR22_on12;
 
-    // A failed ordinary bridge evaluation must not publish its cached guides as fresh.
-    if (upscaleResult &&
+    // NoOutput can still return success during a backend rebuild.
+    if (upscaleResult && orderedOutput &&
         State::Instance().activeFgInput == FGInput::Upscaler)
     {
         if (WithDx12::IsInited())
@@ -941,7 +966,7 @@ static NVSDK_NGX_Result EvaluateDx11(ID3D11DeviceContext* InDevCtx,
             auto cq = WithDx12::GetD3D12CommandQueue();
             auto device = WithDx12::GetD3D12Device();
 
-            UpscalerInputsDx11wDx12::Init(D3D11Device, InDevCtx, device, cq);
+            UpscalerInputsDx11wDx12::Init(activeContext->sourceDevice.Get(), InDevCtx, device, cq);
 
             UpscalerInputsDx11wDx12::UpscaleStart(InParameters, deviceContext);
             UpscalerInputsDx11wDx12::UpscaleEnd(InParameters, deviceContext);
@@ -1023,7 +1048,8 @@ NVSDK_NGX_Result EvaluateDx11Input(ID3D11DeviceContext* context, const NVSDK_NGX
 }
 } // namespace NgxInput
 
-extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CONV F6_NGX_D3D11_EvaluateFeatureV1(
+template<class Query>
+static NVSDK_NGX_Result EvaluateBridgeReceipt(Query&& query,
     ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle, NVSDK_NGX_Parameter* parameters,
     PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId, neo::ngx::F6EvalReceiptV1* receipt)
 {
@@ -1050,7 +1076,7 @@ extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CON
                 parameters->Get(name, reinterpret_cast<void**>(&resource));
             return resource;
         };
-        beforeSr = interop::QueryBeforeSrInput(_ReturnAddress(), context,
+        beforeSr = query(context,
             readResource(NVSDK_NGX_Parameter_Color), readResource(NVSDK_NGX_Parameter_Depth),
             readResource(NVSDK_NGX_Parameter_MotionVectors));
     }
@@ -1060,5 +1086,27 @@ extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CON
         static_cast<unsigned>(receipt->status), static_cast<unsigned>(result));
     return result;
 }
+
+extern "C" __declspec(dllexport) __declspec(noinline) NVSDK_NGX_Result NVSDK_CONV F6_NGX_D3D11_EvaluateFeatureV1(
+    ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle, NVSDK_NGX_Parameter* parameters,
+    PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId, neo::ngx::F6EvalReceiptV1* receipt)
+{
+    return EvaluateBridgeReceipt([caller = _ReturnAddress()](auto... resources) {
+        return interop::QueryBeforeSrInput(caller, resources...);
+    }, context, handle, parameters, callback, requestId, receipt);
+}
+
+#ifdef F6_HOSTED_NEO
+extern "C" HRESULT WINAPI Dx11FsrBridge_QueryBeforeSrFrameV1(ID3D11DeviceContext*, ID3D11Resource*,
+    ID3D11Resource*, neo::interop::BeforeSrFrameV1*) noexcept;
+NVSDK_NGX_Result NVSDK_CONV F6HostedEvaluate(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+    NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback, uint64_t requestId,
+    neo::ngx::F6EvalReceiptV1* receipt)
+{
+    return EvaluateBridgeReceipt([](auto... resources) {
+        return interop::ReadNeoBeforeSrInput(&Dx11FsrBridge_QueryBeforeSrFrameV1, resources...);
+    }, context, handle, parameters, callback, requestId, receipt);
+}
+#endif
 
 #pragma endregion

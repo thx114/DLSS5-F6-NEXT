@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "GimiCommands.h"
 #include <algorithm>
@@ -18,19 +18,20 @@ public:
     {
         Id program = InvalidId;
         bool packet = false;
+        bool privateOnly = false, computes = false;
         std::array<Target, TargetCapacity> targets{};
         unsigned targetCount = 0;
     };
-    struct Exact { std::uint64_t hash = 0; Root root; };
+    struct Exact { std::uint64_t hash = 0; std::vector<Root> roots; };
     struct Routes
     {
-        const Root* exact = nullptr;
+        const std::vector<Root>* exact = nullptr;
         const std::vector<Root>* model = nullptr;
     };
 private:
     struct Summary
     {
-        bool safe = true, packet = false, writes = false, queries = false;
+        bool safe = true, packet = false, writes = false, queries = false, privateOnly = true, computes = false;
         std::vector<Target> targets;
     };
     std::vector<std::uint8_t> programs_;
@@ -60,7 +61,7 @@ public:
             const auto& program = plan.Programs()[id];
             if (program.kind != ProgramKind::CommandList && program.kind != ProgramKind::TextureOverride &&
                 program.kind != ProgramKind::ShaderOverride && program.kind != ProgramKind::ShaderRegex &&
-                program.kind != ProgramKind::EmptyCustomShader) value.safe = false;
+                program.kind != ProgramKind::EmptyCustomShader && program.kind != ProgramKind::Compute) value.safe = false;
             for (unsigned phase = 0; phase != 2; ++phase)
                 for (const auto& command : program.commands[phase])
                 {
@@ -71,11 +72,20 @@ public:
                         // No speculative POST CB read before the real return.
                         value.writes = value.queries = true; if (phase) value.safe = false; break;
                     case CommandOp::BranchFalse: case CommandOp::Jump: break;
-                    case CommandOp::SetParameter: case CommandOp::UnbindVertexConstant:
-                        value.packet = true; break;
+                    case CommandOp::Compute:
+                        value.packet = value.writes = value.queries = value.computes = true;
+                        if (phase) value.safe = false;
+                        break;
+                    case CommandOp::SetParameter:
+                        value.packet = true;
+                        value.privateOnly &= program.kind == ProgramKind::Compute;
+                        break;
+                    case CommandOp::UnbindVertexConstant:
+                        value.packet = true; value.privateOnly = false; break;
                     case CommandOp::Check:
                     {
                         value.queries = true;
+                        value.privateOnly = false;
                         const auto target = command.sourceTarget;
                         if (phase || target.kind == TargetKind::This ||
                             (target.kind != TargetKind::PixelTexture && target.kind != TargetKind::VertexTexture &&
@@ -90,6 +100,7 @@ public:
                         {
                             const auto& callee = summaries[command.index];
                             value.packet |= callee.packet; value.writes |= callee.writes;
+                            value.privateOnly &= callee.privateOnly; value.computes |= callee.computes;
                             // POST must depend only on variables, TIME and the
                             // authentic outer draw arguments. Conservatively
                             // reject any callee with PRE queries from POST.
@@ -105,9 +116,16 @@ public:
                         if (expression == InvalidId) continue;
                         if (expression >= plan.Expressions().size()) { value.safe = false; continue; }
                         for (const auto& token : plan.Expressions()[expression].code)
-                            if (token.op == ExprOp::Parameter || token.op == ExprOp::Filter ||
-                                (token.op == ExprOp::NativeValue && token.index != static_cast<Id>(NativeValue::Time)))
-                                value.safe = false;
+                        {
+                            if (token.op == ExprOp::ResourceProperty || token.op == ExprOp::Filter)
+                            {
+                                value.packet = value.queries = true;
+                                if (phase || (token.op == ExprOp::Filter && token.target.kind != TargetKind::VertexShader &&
+                                    token.target.kind != TargetKind::PixelShader)) value.safe = false;
+                            }
+                            else if (token.op == ExprOp::ConstantIdentityTest || (token.op == ExprOp::Parameter && program.kind != ProgramKind::Compute) ||
+                                (token.op == ExprOp::NativeValue && token.index != static_cast<Id>(NativeValue::Time))) value.safe = false;
+                        }
                     }
                 }
             state[id] = 2;
@@ -131,33 +149,41 @@ public:
         resources_.erase(std::unique(resources_.begin(), resources_.end()), resources_.end());
         const auto makeRoot = [&](Id id) {
             Root root; root.program = id; root.packet = summaries[id].packet;
+            root.privateOnly = summaries[id].privateOnly;
+            root.computes = summaries[id].computes;
             root.targetCount = static_cast<unsigned>(summaries[id].targets.size());
             std::copy(summaries[id].targets.begin(), summaries[id].targets.end(), root.targets.begin());
             return root;
         };
-        for (const auto& spec : plan.Overrides())
-            if (spec.shader && (programs_[spec.program] & ObservePacketProgram) &&
-                (summaries[spec.program].writes || !summaries[spec.program].targets.empty()))
-                exact_.push_back({spec.hash, makeRoot(spec.program)});
-        // Exact shader merging is already unsupported by the original linker.
-        // Do not select a sibling merely because it is CPU-only.
-        for (std::size_t i = 1; i < plan.Overrides().size(); ++i)
-            if (plan.Overrides()[i].shader && plan.Overrides()[i - 1].shader &&
-                plan.Overrides()[i].hash == plan.Overrides()[i - 1].hash)
+        const auto& overrides = plan.Overrides();
+        std::size_t maximumExact = 0;
+        for (auto first = overrides.begin(); first != overrides.end(); )
+        {
+            if (!first->shader) { ++first; continue; }
+            const auto last = std::find_if(first + 1, overrides.end(), [&](const auto& rule) { return rule.hash != first->hash; });
+            // Never split a merged rule group just because only one sibling can
+            // run independently of the selected component.
+            if (std::all_of(first, last, [&](const auto& rule) { return summaries[rule.program].safe; }) &&
+                std::any_of(first, last, [&](const auto& rule) {
+                    return summaries[rule.program].writes || !summaries[rule.program].targets.empty();
+                }))
             {
-                failure = {DiagnosticCode::Unsupported, plan.Overrides()[i].source,
-                    "Independent raster observation requires unambiguous original ShaderOverride identity"};
-                return false;
+                Exact group{first->hash, {}};
+                group.roots.reserve(static_cast<std::size_t>(last - first));
+                for (auto rule = first; rule != last; ++rule) group.roots.push_back(makeRoot(rule->program));
+                maximumExact = (std::max)(maximumExact, group.roots.size());
+                exact_.push_back(std::move(group));
             }
+            first = last;
+        }
         for (const auto& group : plan.ShaderRegexGroups())
             if (!group.RequiresBytecode() && (programs_[group.program] & ObservePacketProgram) &&
                 !summaries[group.program].targets.empty() && !resources_.empty())
                 for (const auto model : group.models)
                     if (static_cast<unsigned>(model) < models_.size())
                         models_[static_cast<unsigned>(model)].push_back(makeRoot(group.program));
-        std::sort(exact_.begin(), exact_.end(), [](const auto& a, const auto& b) { return a.hash < b.hash; });
         for (const auto& model : models_)
-            if (model.size() + 1 > plan.Limits().matchesPerCheck || model.size() + 1 > 128)
+            if (model.size() + maximumExact > plan.Limits().matchesPerCheck || model.size() + maximumExact > 128)
             {
                 failure = {DiagnosticCode::Unsupported, {}, "Independent raster observation exceeds original root capacity"};
                 return false;
@@ -171,7 +197,7 @@ public:
         Routes out;
         const auto found = std::lower_bound(exact_.begin(), exact_.end(), hash,
             [](const Exact& value, std::uint64_t key) { return value.hash < key; });
-        if (found != exact_.end() && found->hash == hash) out.exact = &found->root;
+        if (found != exact_.end() && found->hash == hash) out.exact = &found->roots;
         if (static_cast<unsigned>(model) < models_.size()) out.model = &models_[static_cast<unsigned>(model)];
         return out;
     }

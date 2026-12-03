@@ -1,5 +1,6 @@
-#include "pch.h"
+﻿#include "pch.h"
 #include <atomic>
+#include <mods/textures/MiTextureStream.h>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include "menu_overlay_dx.h"
 #include "MenuHotpathContext.h"
 #include "PreviewOutputCache.h"
+#include "PresentQueue.h"
 #include <wrapped/wrapped_swapchain.h>
 
 #include <Util.h>
@@ -28,7 +30,7 @@
 // menu
 // DXGI allows up to 16 buffers; XeFG with many generated frames (6X) has more than 8
 static int const NUM_BACK_BUFFERS = 16;
-static int const SRV_HEAP_SIZE = 64;
+static int const SRV_HEAP_SIZE = 128;
 static bool _dx11Device = false;
 static bool _dx12Device = false;
 // Changes only when the existing owner actually initializes a backend.
@@ -794,29 +796,6 @@ static bool _d3d12Captured = false;
 // for showing
 static bool _showRenderImGuiDebugOnce = true;
 
-static IID streamlineRiid {};
-static bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
-{
-    if (streamlineRiid.Data1 == 0)
-    {
-        auto iidResult = IIDFromString(L"{ADEC44E2-61F0-45C3-AD9F-1B37379284FF}", &streamlineRiid);
-
-        if (iidResult != S_OK)
-            return false;
-    }
-
-    auto qResult = pObject->QueryInterface(streamlineRiid, (void**) ppRealObject);
-
-    if (qResult == S_OK && *ppRealObject != nullptr)
-    {
-        LOG_INFO("{} Streamline proxy found!", functionName);
-        (*ppRealObject)->Release();
-        return true;
-    }
-
-    return false;
-}
-
 static int GetCorrectDXGIFormat(int eCurrentFormat)
 {
     switch (eCurrentFormat)
@@ -882,8 +861,32 @@ static void CreateRenderTargetDx12(ID3D12Device* device, IDXGISwapChain* pSwapCh
     LOG_INFO("done!");
 }
 
+struct PhysicalUiReuseCache
+{
+    static constexpr ULONGLONG IntervalMs = 33; // ~30 Hz UI rebuild ceiling on 120-140 Hz FG physical outputs
+    bool Valid = false;
+    bool HadUi = false;
+    bool MenuVisible = false, FpsOverlay = false, NotificationDemand = false, OtherOverlayDemand = false;
+    uint64_t Generation = 0;
+    UINT Width = 0;
+    UINT Height = 0;
+    ULONGLONG LastBuildTick = 0;
+
+    void Invalidate() noexcept
+    {
+        Valid = false;
+        HadUi = false;
+        Generation = 0;
+        Width = 0;
+        Height = 0;
+        LastBuildTick = 0;
+    }
+};
+static PhysicalUiReuseCache g_physicalUiReuse {};
+
 static void CleanupRenderTargetDx12(bool clearQueue, bool allowDrain = false)
 {
+    g_physicalUiReuse.Invalidate();
     if ((!_dx12Device && g_overlayGpuCompletion.Device == nullptr) || State::Instance().isShuttingDown)
         return;
 
@@ -1086,6 +1089,7 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
                 }
 
                 MenuCpuSpan record(MenuCpuStage::Record);
+                mi::textures::Pause textureBindings(mi::textures::Enabled());
                 g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pd3dRenderTarget, NULL);
                 const bool written = RenderWithBackbufferReceipt(ImGui::GetDrawData(),
                     [](ImDrawData* data) { ImGui_ImplDX11_RenderDrawData(data); });
@@ -1273,11 +1277,46 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         // it running even when this output eventually exhausts the wait budget.
         // Shared texture updates retain their whole-generation completion gate.
         MenuCpuFrame cpu(MenuHotpaths::Backend::Dx12, device, g_outputMenuGeneration, physicalOutputMenu);
-        ImGui_ImplDX12_NewFrame();
-        bool drawUi;
+        const ULONGLONG uiNowTick = GetTickCount64();
+        auto hasPendingTextureUpdates = [](const ImDrawData* data) noexcept -> bool
         {
-            MenuCpuSpan span(MenuCpuStage::UiBuild);
-            drawUi = MenuOverlayBase::RenderMenu();
+            if (data == nullptr || data->Textures == nullptr)
+                return false;
+            for (const ImTextureData* texture : *data->Textures)
+                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
+                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
+                    return true;
+            return false;
+        };
+        const bool canReusePhysicalUi =
+            physicalOutputMenu && !MenuOverlayBase::IsVisible() && !g_menuTextureDrainPending &&
+            g_physicalUiReuse.Valid && g_physicalUiReuse.Generation == g_outputMenuGeneration &&
+            g_physicalUiReuse.Width == g_outputMenuDesc.BufferDesc.Width &&
+            g_physicalUiReuse.Height == g_outputMenuDesc.BufferDesc.Height &&
+            (uiNowTick - g_physicalUiReuse.LastBuildTick) < PhysicalUiReuseCache::IntervalMs;
+        ImDrawData* cachedDrawData = (canReusePhysicalUi && g_physicalUiReuse.HadUi) ? ImGui::GetDrawData() : nullptr;
+        const bool candidateReuse =
+            canReusePhysicalUi &&
+            (!g_physicalUiReuse.HadUi ||
+             (cachedDrawData != nullptr && cachedDrawData->Valid && !hasPendingTextureUpdates(cachedDrawData)));
+        bool drawUi = false;
+        const bool reusePhysicalUi = candidateReuse && !MenuOverlayBase::SamplePhysicalInput();
+        if (reusePhysicalUi)
+        {
+            MenuOverlayBase::RecordPhysicalFrameTiming();
+            drawUi = g_physicalUiReuse.HadUi;
+            cpu.MenuVisible = g_physicalUiReuse.MenuVisible;
+            cpu.FpsOverlay = g_physicalUiReuse.FpsOverlay;
+            cpu.NotificationDemand = g_physicalUiReuse.NotificationDemand;
+            cpu.OtherOverlayDemand = g_physicalUiReuse.OtherOverlayDemand;
+        }
+        else
+        {
+            ImGui_ImplDX12_NewFrame();
+            {
+                MenuCpuSpan span(MenuCpuStage::UiBuild);
+                drawUi = MenuOverlayBase::RenderMenu(candidateReuse);
+            }
         }
         // Close the replay lifetime of completed preview reads even after Off
         // or a mode change. Without this, a hidden menu could pin all three
@@ -1307,6 +1346,26 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         if (hasPreview) g_menuPreviewOutput.NeedsRefresh(previewSnapshot);
         const bool previewDemand = hasPreview || g_menuPreviewOutput.HasImage();
         GuideCapture::ObservePreviewOutput(sealedPreviewOutput,hasPreview,g_menuPreviewOutput.HasImage());
+        if (!reusePhysicalUi)
+        {
+            if (physicalOutputMenu && !MenuOverlayBase::IsVisible())
+            {
+                g_physicalUiReuse.Valid = true;
+                g_physicalUiReuse.HadUi = drawUi;
+                g_physicalUiReuse.MenuVisible = cpu.MenuVisible;
+                g_physicalUiReuse.FpsOverlay = cpu.FpsOverlay;
+                g_physicalUiReuse.NotificationDemand = cpu.NotificationDemand;
+                g_physicalUiReuse.OtherOverlayDemand = cpu.OtherOverlayDemand;
+                g_physicalUiReuse.Generation = g_outputMenuGeneration;
+                g_physicalUiReuse.Width = g_outputMenuDesc.BufferDesc.Width;
+                g_physicalUiReuse.Height = g_outputMenuDesc.BufferDesc.Height;
+                g_physicalUiReuse.LastBuildTick = uiNowTick;
+            }
+            else
+            {
+                g_physicalUiReuse.Invalidate();
+            }
+        }
         if (!drawUi && !previewDemand)
         {
             cpu.NoUi = true;
@@ -1314,18 +1373,13 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
             pSwapChain->Release();
             return;
         }
-        if (drawUi)
+        if (drawUi && !reusePhysicalUi)
         {
             MenuCpuSpan span(MenuCpuStage::ImGuiRender);
             ImGui::Render();
         }
         ImDrawData* drawData = drawUi ? ImGui::GetDrawData() : nullptr;
-        bool sharedTexturesNeedUpdate = false;
-        if (drawData != nullptr && drawData->Textures != nullptr)
-            for (ImTextureData* texture : *drawData->Textures)
-                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
-                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
-                    sharedTexturesNeedUpdate = true;
+        const bool sharedTexturesNeedUpdate = !reusePhysicalUi && hasPendingTextureUpdates(drawData);
         if (sharedTexturesNeedUpdate)
         {
             if (!g_overlayGpuCompletion.CanRetire())
@@ -1338,8 +1392,10 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
                 return;
             }
             for (ImTextureData* texture : *drawData->Textures)
-                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates ||
-                    (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS))
+                if (texture->Status == ImTextureStatus_WantDestroy && texture->UnusedFrames >= NUM_BACK_BUFFERS)
+                    ImGui_ImplDX12_UpdateTexture(texture);
+            for (ImTextureData* texture : *drawData->Textures)
+                if (texture->Status == ImTextureStatus_WantCreate || texture->Status == ImTextureStatus_WantUpdates)
                     ImGui_ImplDX12_UpdateTexture(texture);
         }
         if (!previewDemand && !HasBackbufferDraws(drawData))
@@ -1414,8 +1470,9 @@ static void RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, bool physicalOutpu
         if (previewReaderRecorded) g_menuPreviewReaders[frameSlot] = true;
         list->SetDescriptorHeaps(1, &g_pd3dSrvDescHeap);
         bool slotAccepted = true;
-        const bool uiWritten = drawUi && RenderWithBackbufferReceipt(drawData, [&](ImDrawData* data)
-        { slotAccepted = ImGui_ImplDX12_RenderDrawDataForSlot(data, list, frameSlot); });
+        bool uiWritten = false;
+        if (drawUi && drawData)
+            slotAccepted = ImGui_ImplDX12_RenderDrawDataForSlot(drawData, list, frameSlot, &uiWritten);
         const bool written = previewDrawn || uiWritten;
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -1526,6 +1583,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
     if (pSwapChain == nullptr || pDevice == nullptr || (Flags & DXGI_PRESENT_TEST) != 0)
         return;
+    ComPtr<ID3D11Device> queriedDevice;
+    pDevice->QueryInterface(IID_PPV_ARGS(&queriedDevice));
     struct PreviewProgressOnPresent { ~PreviewProgressOnPresent(){LogGuidePreviewProgress();} } previewProgressOnPresent;
     // Capture route permission before any menu callbacks can edit the FG
     // request. A selected FG source remains excluded even when requested Off;
@@ -1534,7 +1593,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     // D3D12's finder closes its frame with the native input step (NativeMotionDx12::OnPresent / OnFGPresent). Under
     // Dx11wDx12SC the D3D11 finder's frame is closed by NativeMotionDx11::OnFGPresent instead: frame generation's present
     // still reaches here, and a second close in the same frame sees no draws and resets every candidate's warm-up.
-    if (State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
+    if (queriedDevice && State::Instance().swapchainInteropApi == SwapchainInteropApi::None)
         GenericDepthDx11::OnPresent(pSwapChain);
 
     if (!Config::Instance()->OverlayMenu.value_or_default())
@@ -1543,12 +1602,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Normally this step runs inside RenderImGui_DX11, as part of the overlay's own device capture; with the
         // overlay off that capture never happens, so grab the device just for this call -- it does nothing unless
         // native input (no frame generation) is actually on.
-        ID3D11Device* device = nullptr;
-        if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
-        {
-            NativeMotionDx11::OnPresent(pSwapChain, device);
-            device->Release();
-        }
+        if (queriedDevice)
+            NativeMotionDx11::OnPresent(pSwapChain, queriedDevice.Get());
 
         MenuOverlayBase::Present();
         return;
@@ -1647,9 +1702,16 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (g_overlayCleanupPending.load(std::memory_order_acquire))
             return;
     }
+    auto resolvedQueue = queriedDevice ? ComPtr<ID3D12CommandQueue>{} : MenuPresent::ResolveQueue(pDevice);
+    IUnknown* selectedQueue = resolvedQueue ? static_cast<IUnknown*>(resolvedQueue.Get()) : pDevice;
+    if (!queriedDevice && !resolvedQueue)
+    {
+        g_presentResult->Decision = "backend-device-unavailable";
+        return;
+    }
     // Identity is checked before initiating drains, queue changes or window
     // teardown. A foreign child cannot itself request generation retirement.
-    if (!OutputMenuGenerationMatches(pSwapChain, pDevice, false))
+    if (!OutputMenuGenerationMatches(pSwapChain, selectedQueue, false))
     {
         // Only an authenticated native-only fallback may retire its own retained
         // child menu generation. Ordinary parent Presents keep the child's owner.
@@ -1661,9 +1723,6 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             return;
         }
     auto completion = g_overlayGpuCompletion.Poll();
-    IUnknown* selectedQueue = pDevice;
-    if (!CheckForRealObject(__FUNCTION__, pDevice, &selectedQueue))
-        selectedQueue = pDevice;
     // Both ordinary and physical-FG outputs use independent frame slots. Only
     // shared resource/lifecycle changes require whole-generation quiescence.
     if (completion == OverlayGpuCompletion::State::Removed)
@@ -1705,20 +1764,19 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     ID3D12Device* device12 = nullptr;
 
     // try to obtain directx objects and find the path
-    if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+    if (queriedDevice)
     {
+        device = queriedDevice.Detach();
         if (!_dx11Device)
             LOG_DEBUG("D3D11Device captured");
 
     }
-    else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
+    else if (resolvedQueue)
     {
+        resolvedQueue.CopyTo(&cq);
         if (!_dx12Device)
             LOG_DEBUG("D3D12CommandQueue captured");
 
-        IUnknown* selectedQueue = nullptr;
-        if (!CheckForRealObject(__FUNCTION__, pDevice, &selectedQueue))
-            selectedQueue = pDevice;
         if (g_overlayGpuCompletion.Queue != nullptr && g_overlayGpuCompletion.Queue != selectedQueue)
             CleanupRenderTargetDx12(true); // Old completion was proved above; never transplant its fence.
         if (g_overlayCleanupPending.load(std::memory_order_acquire))
@@ -1728,7 +1786,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             return;
         }
 
-        if (((ID3D12CommandQueue*) selectedQueue)->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
+        if (cq->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
         {
             if (!_dx12Device)
                 LOG_DEBUG("D3D12Device captured");
@@ -1746,7 +1804,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         return;
     }
     const bool backendChanged = incomingDx11 ? _dx12Device : _dx11Device;
-    if (backendChanged && _dx11Device)
+    if ((backendChanged || MenuOverlayBase::Handle() != hWnd) && _dx11Device)
     {
         // Retire the actual outgoing renderer before destroying its ImGui context.
         if (MenuOverlayBase::IsInited() && ImGui::GetIO().BackendRendererUserData)
@@ -1842,7 +1900,7 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         g_presentResult->Decision = "backend-not-initialized";
         return;
     }
-    if (_dx12Device && !OutputMenuGenerationMatches(pSwapChain, pDevice, true))
+    if (_dx12Device && !OutputMenuGenerationMatches(pSwapChain, selectedQueue, true))
     {
         SAFE_RELEASE(cq);
         SAFE_RELEASE(device);

@@ -1,6 +1,6 @@
 #requires -Version 7.0
 <#
-Release x64 build. Outputs and the UTF-8 MSBuild log stay under build/.
+Public Release x64 build. Builds OptiScaler.dll, without the optional private MOD component.
   pwsh -NoProfile -File ./build.ps1
   pwsh -NoProfile -File ./build.ps1 -Clean -Jobs 8
 This entry builds the DLL; deployment and release packaging are separate actions.
@@ -11,7 +11,9 @@ param(
     [switch]$Relink,
     [ValidateRange(1, 64)]
     [int]$Jobs = [Math]::Min(8, [Environment]::ProcessorCount),
-    [string]$IntermediateRoot
+    [string]$IntermediateRoot,
+    [string]$OutputDirectory,
+    [string]$MSBuildPath = 'D:/VS2022BuildTools/MSBuild/Current/Bin/amd64/MSBuild.exe'
 )
 
 Set-StrictMode -Version Latest
@@ -25,10 +27,11 @@ if (![string]::IsNullOrWhiteSpace($IntermediateRoot)) {
     $intermediate = Join-Path ([IO.Path]::GetFullPath($IntermediateRoot)) 'standard'
 }
 $objDir = Join-Path $intermediate 'obj'
-$outDir = Join-Path $build 'out'
+$outDir = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $build 'out' }
 $tempDir = Join-Path $intermediate 'temp'
+$versionDir = Join-Path $intermediate 'version'
 $log = Join-Path $build 'msbuild.log'
-$msbuild = 'D:/VS2022BuildTools/MSBuild/Current/Bin/amd64/MSBuild.exe'
+$msbuild = $MSBuildPath
 $project = Join-Path $root 'OptiScaler/OptiScaler.vcxproj'
 $artifact = Join-Path $outDir 'OptiScaler.dll'
 
@@ -38,7 +41,7 @@ foreach ($required in @($project, (Join-Path $root 'external'), $msbuild)) {
 
 if ($Clean) {
     # These are the selected absolute intermediate folders and build output.
-    foreach ($directory in @($objDir, $outDir, $tempDir)) {
+    foreach ($directory in @($objDir, $tempDir)) {
         if (Test-Path -LiteralPath $directory) {
             $item = Get-Item -LiteralPath $directory -Force
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -48,9 +51,16 @@ if ($Clean) {
         }
     }
 }
-foreach ($directory in @($objDir, $outDir, $tempDir)) {
+foreach ($directory in @($build, $objDir, $outDir, $tempDir, $versionDir)) {
     $null = [IO.Directory]::CreateDirectory($directory)
 }
+$commit = & git -C $root rev-parse --short=8 HEAD 2>$null
+if ($LASTEXITCODE -ne 0) { $commit = 'public' }
+$date = [DateTime]::UtcNow.ToString('yyyyMMdd_HHmmss')
+[IO.File]::WriteAllLines((Join-Path $versionDir 'f6_lib_build_version.h'), @(
+    "#define VER_BUILD_DATE `"$date`"",
+    "#define VER_BUILD_COMMIT `"$commit`""
+), [Text.Encoding]::ASCII)
 
 $savedEnvironment = @{}
 foreach ($name in @('TEMP', 'TMP', '_CL_', 'VSLANG')) {
@@ -72,7 +82,9 @@ try {
         '/nologo', '/t:Build', '/p:Configuration=Release', '/p:Platform=x64',
         '/m:1', '/verbosity:minimal',
         "/p:SolutionDir=$root/", "/p:IntDir=$objDir/", "/p:OutDir=$outDir/",
-        '/p:PostBuildEventUseInBuild=false',
+        '/p:F6LibRelease=true', "/p:TargetPath=$artifact", "/p:F6VersionInclude=$versionDir",
+        "/p:F6LinkThreads=$([Math]::Min(8, $Jobs))",
+        '/p:PreBuildEventUseInBuild=false', '/p:PostBuildEventUseInBuild=false',
         '/fileLogger', "/fileLoggerParameters:LogFile=$log;Verbosity=normal;Encoding=UTF-8"
     )
     if ($Relink) { $buildArguments += '/p:Link_MinimalRebuildFromTracking=false' }

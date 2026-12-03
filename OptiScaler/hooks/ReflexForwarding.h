@@ -5,6 +5,21 @@
 #include <cstddef>
 #include <utility>
 
+namespace reflex
+{
+// Preserve the enclosing caller identity across nested native/driver callbacks.
+class OwnCallScope final
+{
+    bool& flag_;
+    const bool previous_;
+public:
+    explicit OwnCallScope(bool& flag) noexcept : flag_(flag), previous_(std::exchange(flag, true)) {}
+    OwnCallScope(const OwnCallScope&) = delete;
+    OwnCallScope& operator=(const OwnCallScope&) = delete;
+    ~OwnCallScope() { flag_ = previous_; }
+};
+}
+
 namespace reflex::forwarding
 {
 // Only recursion on the calling thread bypasses SL. Independent game/SDK

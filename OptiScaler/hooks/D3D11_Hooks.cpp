@@ -4,6 +4,10 @@
 #include "D3D11On12FactoryRoutes.h"
 #include "SwapchainCreateRule.h"
 
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
+
 #include <Util.h>
 #include <Config.h>
 
@@ -61,14 +65,14 @@ static HRESULT hkD3D11On12CreateDevice(IUnknown* pDevice, UINT Flags, const D3D_
                                        UINT FeatureLevels, IUnknown* const* ppCommandQueues, UINT NumQueues,
                                        UINT NodeMask, ID3D11Device** ppDevice, ID3D11DeviceContext** ppImmediateContext,
                                        D3D_FEATURE_LEVEL* pChosenFeatureLevel);
-static void HookToDeviceLocal(ID3D11Device* device);
+static void HookToDeviceLocal(ID3D11Device* device, gimi::runtime::CaptureSource source);
 struct D3D11FactoryDomain {
     template<class... Args> static void Returned(HRESULT result,Args... args) {
-        if ((!gimi::runtime::Enabled() && !taa::NeedsHooks()) || FAILED(result)) return;
+        if ((!gimi::runtime::CaptureEnabled() && !taa::NeedsHooks()) || FAILED(result)) return;
         const auto arguments=std::tuple<Args...>(args...);
         constexpr size_t deviceIndex=sizeof...(Args)==12 ? 9 : 7;
         auto** device=std::get<deviceIndex>(arguments);
-        if (device && *device) HookToDeviceLocal(*device);
+        if (device && *device) HookToDeviceLocal(*device, gimi::runtime::CaptureSource::DeviceCreation);
     }
 };
 static HookOwnership::RoutedHook<&hkD3D11CreateDevice, SIZE_MAX, D3D11FactoryDomain> o_D3D11CreateDevice;
@@ -88,36 +92,37 @@ using PFN_ModCreateBuffer = rewrite_signature<decltype(&ID3D11Device::CreateBuff
 using PFN_ModCreateTexture = rewrite_signature<decltype(&ID3D11Device::CreateTexture2D)>::type;
 using PFN_ModCreateView = rewrite_signature<decltype(&ID3D11Device::CreateShaderResourceView)>::type;
 using PFN_ModCreateLayout = rewrite_signature<decltype(&ID3D11Device::CreateInputLayout)>::type;
-static PFN_ModCreateBuffer o_ModCreateBuffer=nullptr;
-static PFN_ModCreateTexture o_ModCreateTexture=nullptr;
-static PFN_ModCreateView o_ModCreateView=nullptr;
-static PFN_ModCreateLayout o_ModCreateLayout=nullptr;
+static HookOwnership::MethodHooks<PFN_ModCreateBuffer> bufferHooks;
+static HookOwnership::MethodHooks<PFN_ModCreateTexture> textureHooks;
+static HookOwnership::MethodHooks<PFN_ModCreateView> viewHooks;
+static HookOwnership::MethodHooks<PFN_ModCreateLayout> layoutHooks;
 using PFN_ModCreateUnordered = rewrite_signature<decltype(&ID3D11Device::CreateUnorderedAccessView)>::type;
 using PFN_ModCreateGeometry = rewrite_signature<decltype(&ID3D11Device::CreateGeometryShader)>::type;
 using PFN_ModCreateGeometrySO = rewrite_signature<decltype(&ID3D11Device::CreateGeometryShaderWithStreamOutput)>::type;
-static PFN_ModCreateUnordered o_ModCreateUnordered=nullptr;
-static PFN_ModCreateGeometry o_ModCreateGeometry=nullptr;
-static PFN_ModCreateGeometrySO o_ModCreateGeometrySO=nullptr;
-static HookOwnership::Own::Slot ownModUnordered,ownModGeometry,ownModGeometrySO;
-static HookOwnership::Own::Slot ownModBuffer,ownModTexture,ownModView,ownModLayout;
-static std::array<PVOID,7> modCreationTargets{};
-static std::atomic_bool modCreationsCommitted{false};
-static bool ModCreationEnabled(ID3D11Device* device)noexcept
+static HookOwnership::MethodHooks<PFN_ModCreateUnordered> unorderedHooks;
+static HookOwnership::MethodHooks<PFN_ModCreateGeometry> geometryHooks;
+static HookOwnership::MethodHooks<PFN_ModCreateGeometrySO> geometrySoHooks;
+static thread_local unsigned layoutCreationDepth = 0;
+struct ShaderCreationScope {
+    unsigned& depth;
+    bool outer;
+    explicit ShaderCreationScope(unsigned& value) : depth(value), outer(value++ == 0) {}
+    ~ShaderCreationScope() { --depth; }
+};
+static bool GimiCreationCovered(PVOID* table) noexcept
 {
-    if(!gimi::runtime::Enabled() || GenericDepthDx11::ModInternal())return false;
-    // Creation-time only; never weaken the exact target coverage published at
-    // installation to a transaction-committed flag on the next creation call.
-    const auto table=*reinterpret_cast<PVOID**>(device);
-    const bool complete=modCreationsCommitted.load(std::memory_order_acquire) &&
-        modCreationTargets==std::array<PVOID,7>{table[3],table[5],table[7],table[8],table[11],table[13],table[14]} &&
-        pixelHooks.Covers(table[15]) && vertexHooks.Covers(table[12]) &&
-        ownModBuffer.live && ownModBuffer.entry==table[3] && ownModBuffer.transaction==(PVOID)o_ModCreateBuffer &&
-        ownModTexture.live && ownModTexture.entry==table[5] && ownModTexture.transaction==(PVOID)o_ModCreateTexture &&
-        ownModView.live && ownModView.entry==table[7] && ownModView.transaction==(PVOID)o_ModCreateView &&
-        ownModUnordered.live && ownModUnordered.entry==table[8] && ownModUnordered.transaction==(PVOID)o_ModCreateUnordered &&
-        ownModLayout.live && ownModLayout.entry==table[11] && ownModLayout.transaction==(PVOID)o_ModCreateLayout &&
-        ownModGeometry.live && ownModGeometry.entry==table[13] && ownModGeometry.transaction==(PVOID)o_ModCreateGeometry &&
-        ownModGeometrySO.live && ownModGeometrySO.entry==table[14] && ownModGeometrySO.transaction==(PVOID)o_ModCreateGeometrySO;
+    std::lock_guard publication(HookOwnership::Own::PublicationMutex);
+    return pixelHooks.Covers(table[15]) && vertexHooks.Covers(table[12]) &&
+        bufferHooks.Covers(table[3]) && textureHooks.Covers(table[5]) &&
+        viewHooks.Covers(table[7]) && unorderedHooks.Covers(table[8]) &&
+        layoutHooks.Covers(table[11]) && geometryHooks.Covers(table[13]) && geometrySoHooks.Covers(table[14]);
+}
+static bool ModCreationEnabled(ID3D11Device* device, bool textures = false)noexcept
+{
+    if(!(textures ? gimi::runtime::CaptureEnabled() : gimi::runtime::Enabled()) || GenericDepthDx11::ModInternal() || mi::textures::Internal())return false;
+    // Coverage belongs to the actual implementations of this device. A second
+    // device/proxy must neither replace another route nor revoke its coverage.
+    const bool complete=GimiCreationCovered(*reinterpret_cast<PVOID**>(device));
     gimi::runtime::CreationCoverage(device,complete);
     return complete;
 }
@@ -129,13 +134,21 @@ static void RememberTaaGeometry(ID3D11Device* device,ID3D11Buffer* buffer,
     // Swapchain creation can change the immediate context implementation after
     // device initialization. Cover its writes before admitting these new bytes.
     if(!GenericDepthDx11::EnsureTaaWriteCoverage(device))return;
-    taa::constants::Observe(buffer);taa::constants::Initialized(buffer,data);
+    // The innermost covered implementation sees the bytes actually passed to
+    // the driver. A forwarding wrapper must not overwrite that observation
+    // with its original input, or read it using a resized buffer's extent.
+    D3D11_BUFFER_DESC actual{};buffer->GetDesc(&actual);
+    if(actual.ByteWidth!=desc->ByteWidth)return;
+    if(taa::constants::Find(buffer))return;
+    if(!taa::constants::Observe(buffer))return;
+    taa::constants::Initialized(buffer,data);
 }
-static HRESULT hkModCreateBuffer(ID3D11Device* device,const D3D11_BUFFER_DESC* desc,
+template<size_t Index> static HRESULT hkModCreateBuffer(ID3D11Device* device,const D3D11_BUFFER_DESC* desc,
     const D3D11_SUBRESOURCE_DATA* data,ID3D11Buffer** out)
 {
+    auto call = bufferHooks.Acquire(Index);
     if(!gimi::runtime::Enabled() || GenericDepthDx11::ModInternal()){
-        const auto hr=o_ModCreateBuffer(device,desc,data,out);
+        const auto hr=call.Get()(device,desc,data,out);
         if(SUCCEEDED(hr)&&out&&*out)RememberTaaGeometry(device,*out,desc,data);
         return hr;
     }
@@ -144,94 +157,121 @@ static HRESULT hkModCreateBuffer(ID3D11Device* device,const D3D11_BUFFER_DESC* d
     if(mod)gimi::runtime::PrepareBufferCreation(device,desc,data,edit);
     const auto* actualDesc=edit.changed ? &edit.effective : desc;
     const auto* actualData=edit.changed && data ? &edit.initial : data;
-    const auto hr=o_ModCreateBuffer(device,actualDesc,actualData,out);
+    const auto hr=call.Get()(device,actualDesc,actualData,out);
     if(SUCCEEDED(hr)&&out&&*out)RememberTaaGeometry(device,*out,actualDesc,actualData);
     if(SUCCEEDED(hr) && out && *out && mod)
         gimi::runtime::BufferCreated(device,*out,actualDesc,actualData,edit.qualified ? &edit : nullptr);
     return hr;
 }
-static HRESULT hkModCreateTexture(ID3D11Device* device,const D3D11_TEXTURE2D_DESC* desc,
+template<size_t Index> static HRESULT hkModCreateTexture(ID3D11Device* device,const D3D11_TEXTURE2D_DESC* desc,
     const D3D11_SUBRESOURCE_DATA* data,ID3D11Texture2D** out)
 {
-    const auto hr=o_ModCreateTexture(device,desc,data,out);
-    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))gimi::runtime::TextureCreated(device,*out,desc,data);
+    auto call = textureHooks.Acquire(Index);
+    const auto hr=call.Get()(device,desc,data,out);
+    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device,true))gimi::runtime::TextureCreated(device,*out,desc,data);
     return hr;
 }
-static HRESULT hkModCreateView(ID3D11Device* device,ID3D11Resource* resource,
+template<size_t Index> static HRESULT hkModCreateView(ID3D11Device* device,ID3D11Resource* resource,
     const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,ID3D11ShaderResourceView** out)
 {
-    const auto hr=o_ModCreateView(device,resource,desc,out);
-    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))gimi::runtime::ViewCreated(device,resource,*out);
+    auto call = viewHooks.Acquire(Index);
+    const auto hr=call.Get()(device,resource,desc,out);
+    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device,true))gimi::runtime::ViewCreated(device,resource,*out);
     return hr;
 }
-static HRESULT hkModCreateLayout(ID3D11Device* device,const D3D11_INPUT_ELEMENT_DESC* elements,UINT count,
+template<size_t Index> static HRESULT hkModCreateLayout(ID3D11Device* device,const D3D11_INPUT_ELEMENT_DESC* elements,UINT count,
     const void* bytes,SIZE_T size,ID3D11InputLayout** out)
 {
-    const auto hr=o_ModCreateLayout(device,elements,count,bytes,size,out);
-    if(SUCCEEDED(hr)&&out&&*out&&!GenericDepthDx11::ModInternal())taa::fullscreen::Remember(*out,elements,count);
-    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))gimi::runtime::LayoutCreated(device,*out,elements,count);
+    ShaderCreationScope scope(layoutCreationDepth);
+    auto call = layoutHooks.Acquire(Index);
+    const auto hr=call.Get()(device,elements,count,bytes,size,out);
+    if(scope.outer&&SUCCEEDED(hr)&&out&&*out&&!GenericDepthDx11::ModInternal())taa::fullscreen::Remember(*out,elements,count);
+    if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))gimi::runtime::LayoutCreated(device,*out,elements,count,bytes,size);
     return hr;
 }
-static HRESULT hkModCreateUnordered(ID3D11Device* device,ID3D11Resource* resource,
+template<size_t Index> static HRESULT hkModCreateUnordered(ID3D11Device* device,ID3D11Resource* resource,
     const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,ID3D11UnorderedAccessView** out)
 {
     const bool mod=out && ModCreationEnabled(device);
     D3D11_UNORDERED_ACCESS_VIEW_DESC effective{};bool changed=false;
     if(mod)gimi::runtime::PrepareUnorderedView(device,resource,desc,effective,changed);
-    const auto hr=o_ModCreateUnordered(device,resource,changed ? &effective : desc,out);
-    if(SUCCEEDED(hr) && out && *out && mod)gimi::runtime::UnorderedViewCreated(device,resource,*out);
-    return hr;
+    auto call = unorderedHooks.Acquire(Index);
+    return call.Get()(device,resource,changed ? &effective : desc,out);
 }
-static HRESULT hkModCreateGeometry(ID3D11Device* device,const void* bytes,SIZE_T size,
+template<size_t Index> static HRESULT hkModCreateGeometry(ID3D11Device* device,const void* bytes,SIZE_T size,
     ID3D11ClassLinkage* linkage,ID3D11GeometryShader** out)
 {
-    const auto hr=o_ModCreateGeometry(device,bytes,size,linkage,out);
+    auto call = geometryHooks.Acquire(Index);
+    const auto hr=call.Get()(device,bytes,size,linkage,out);
     if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))
         gimi::runtime::GeometryShaderCreated(device,*out,bytes,size,linkage,nullptr,0,nullptr,0,0,false);
     return hr;
 }
-static HRESULT hkModCreateGeometrySO(ID3D11Device* device,const void* bytes,SIZE_T size,
+template<size_t Index> static HRESULT hkModCreateGeometrySO(ID3D11Device* device,const void* bytes,SIZE_T size,
     const D3D11_SO_DECLARATION_ENTRY* entries,UINT count,const UINT* strides,UINT strideCount,
     UINT rasterized,ID3D11ClassLinkage* linkage,ID3D11GeometryShader** out)
 {
-    const auto hr=o_ModCreateGeometrySO(device,bytes,size,entries,count,strides,strideCount,rasterized,linkage,out);
+    auto call = geometrySoHooks.Acquire(Index);
+    const auto hr=call.Get()(device,bytes,size,entries,count,strides,strideCount,rasterized,linkage,out);
     if(SUCCEEDED(hr) && out && *out && ModCreationEnabled(device))
         gimi::runtime::GeometryShaderCreated(device,*out,bytes,size,linkage,entries,count,strides,strideCount,rasterized,true);
     return hr;
 }
 static LONG EnsureShaderHooks(ID3D11Device* device) noexcept;
+static LONG FinishCreationBatch(HookOwnership::Own::Batch& hooks, ID3D11Device* device,
+                                const char* group, const char* method, PVOID entry) noexcept
+{
+    const auto result = hooks.Commit();
+    if (result != NO_ERROR)
+        LOG_WARN("D3D11 creation hook refused group={} phase={} method={} win32=0x{:X} abort_attempted={} abort_result={} device={} entry={}",
+            group, hooks.PhaseName(), method, result, hooks.AbortResult() != ERROR_IO_PENDING,
+            hooks.AbortResult(), static_cast<void*>(device), entry);
+    return result;
+}
 LONG D3D11Hooks::InstallGimiCreationHooks(ID3D11Device* device) noexcept
 {
     std::lock_guard lifecycle(hookLifecycle);
-    if(!gimi::runtime::Enabled() || !device || GenericDepthDx11::ModInternal())return ERROR_INVALID_OPERATION;
+    if(!gimi::runtime::CaptureEnabled() || !device || GenericDepthDx11::ModInternal())return ERROR_INVALID_OPERATION;
     const auto table=*reinterpret_cast<PVOID**>(device);
+    if(GimiCreationCovered(table))return NO_ERROR;
     const auto shaderResult=EnsureShaderHooks(device);
     if(shaderResult!=NO_ERROR)return shaderResult;
     if(!pixelHooks.Covers(table[15]) || !vertexHooks.Covers(table[12]))return ERROR_NOT_SUPPORTED;
-    const std::array<PVOID,7> targets{table[3],table[5],table[7],table[8],table[11],table[13],table[14]};
+    static const auto textureThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateTexture, sizeof...(I)>{&hkModCreateTexture<I>...};
+    }(std::make_index_sequence<decltype(textureHooks)::capacity>{});
+    static const auto viewThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateView, sizeof...(I)>{&hkModCreateView<I>...};
+    }(std::make_index_sequence<decltype(viewHooks)::capacity>{});
+    static const auto unorderedThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateUnordered, sizeof...(I)>{&hkModCreateUnordered<I>...};
+    }(std::make_index_sequence<decltype(unorderedHooks)::capacity>{});
+    static const auto geometryThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateGeometry, sizeof...(I)>{&hkModCreateGeometry<I>...};
+    }(std::make_index_sequence<decltype(geometryHooks)::capacity>{});
+    static const auto geometrySoThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateGeometrySO, sizeof...(I)>{&hkModCreateGeometrySO<I>...};
+    }(std::make_index_sequence<decltype(geometrySoHooks)::capacity>{});
     HookOwnership::Own::Batch hooks;
-    HookOwnership::AddMethod(hooks,ownModBuffer,&(PVOID&)o_ModCreateBuffer,table,3,(PVOID)hkModCreateBuffer);
-    HookOwnership::AddMethod(hooks,ownModTexture,&(PVOID&)o_ModCreateTexture,table,5,(PVOID)hkModCreateTexture);
-    HookOwnership::AddMethod(hooks,ownModView,&(PVOID&)o_ModCreateView,table,7,(PVOID)hkModCreateView);
-    HookOwnership::AddMethod(hooks,ownModLayout,&(PVOID&)o_ModCreateLayout,table,11,(PVOID)hkModCreateLayout);
-    HookOwnership::AddMethod(hooks,ownModUnordered,&(PVOID&)o_ModCreateUnordered,table,8,(PVOID)hkModCreateUnordered);
-    HookOwnership::AddMethod(hooks,ownModGeometry,&(PVOID&)o_ModCreateGeometry,table,13,(PVOID)hkModCreateGeometry);
-    HookOwnership::AddMethod(hooks,ownModGeometrySO,&(PVOID&)o_ModCreateGeometrySO,table,14,(PVOID)hkModCreateGeometrySO);
-    const auto result=hooks.Commit();
+    const char* method = "transaction";
+    PVOID entry = nullptr;
+    const auto add = [&](auto& routes, unsigned index, const auto& thunks, const char* name) {
+        if (hooks.Error() != NO_ERROR) return;
+        if (routes.Add(hooks, table[index], thunks) != NO_ERROR) { method = name; entry = table[index]; }
+    };
+    add(textureHooks, 5, textureThunks, "CreateTexture2D");
+    add(viewHooks, 7, viewThunks, "CreateShaderResourceView");
+    add(unorderedHooks, 8, unorderedThunks, "CreateUnorderedAccessView");
+    add(geometryHooks, 13, geometryThunks, "CreateGeometryShader");
+    add(geometrySoHooks, 14, geometrySoThunks, "CreateGeometryShaderWithStreamOutput");
+    const auto result=FinishCreationBatch(hooks, device, "gimi", method, entry);
     if(result!=NO_ERROR)return result;
-    modCreationTargets=targets;modCreationsCommitted.store(true,std::memory_order_release);
-    return NO_ERROR;
+    return GimiCreationCovered(*reinterpret_cast<PVOID**>(device)) ? NO_ERROR : ERROR_NOT_SUPPORTED;
 }
 static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC* pSamplerDesc,
                                     ID3D11SamplerState** ppSamplerState);
 
 static thread_local unsigned pixelCreationDepth = 0, vertexCreationDepth = 0, computeCreationDepth = 0;
-struct ShaderCreationScope {
-    unsigned& depth;
-    bool outer;
-    explicit ShaderCreationScope(unsigned& value) : depth(value), outer(value++ == 0) {}
-    ~ShaderCreationScope() { --depth; }
-};
 template<size_t Index> static HRESULT hkCreatePixelShader(ID3D11Device* device,const void* bytes,SIZE_T size,
                                   ID3D11ClassLinkage* linkage,ID3D11PixelShader** shader)
 {
@@ -268,6 +308,8 @@ template<size_t Index> static HRESULT hkVisibleCreateComputeShader(ID3D11Device*
         DrawObservationDx11::RememberShader(*shader,DrawObservationDx11::ShaderByteHash(bytes,size),size);
         taa::RememberShader(*shader,bytes,size);
     }
+    if (SUCCEEDED(result) && shader && *shader && ModCreationEnabled(device))
+        gimi::runtime::ComputeShaderCreated(device, *shader, bytes, size, linkage != nullptr);
     return result;
 }
 
@@ -285,18 +327,25 @@ static LONG EnsureShaderHooks(ID3D11Device* device) noexcept
     static const auto computeThunks = []<size_t... I>(std::index_sequence<I...>) {
         return std::array<PFN_CreateComputeShader, sizeof...(I)>{&hkVisibleCreateComputeShader<I>...};
     }(std::make_index_sequence<decltype(computeHooks)::capacity>{});
+    static const auto bufferThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateBuffer, sizeof...(I)>{&hkModCreateBuffer<I>...};
+    }(std::make_index_sequence<decltype(bufferHooks)::capacity>{});
+    static const auto layoutThunks = []<size_t... I>(std::index_sequence<I...>) {
+        return std::array<PFN_ModCreateLayout, sizeof...(I)>{&hkModCreateLayout<I>...};
+    }(std::make_index_sequence<decltype(layoutHooks)::capacity>{});
     HookOwnership::Own::Batch hooks;
-    const auto pixel = pixelHooks.Add(hooks, table[15], pixelThunks);
-    const auto vertex = pixel == NO_ERROR ? vertexHooks.Add(hooks, table[12], vertexThunks) : pixel;
-    if (vertex != NO_ERROR) return vertex;
-    const auto compute=computeHooks.Add(hooks,table[18],computeThunks);
-    if (compute!=NO_ERROR) return compute;
-    HookOwnership::AddMethod(hooks,ownModBuffer,&(PVOID&)o_ModCreateBuffer,table,3,(PVOID)hkModCreateBuffer);
-    HookOwnership::AddMethod(hooks,ownModLayout,&(PVOID&)o_ModCreateLayout,table,11,(PVOID)hkModCreateLayout);
-    const auto result=hooks.Commit();
-    if (result != NO_ERROR) LOG_WARN("D3D11 shader hook transaction refused hr=0x{:X} device={} pixel={} vertex={}",
-        result, static_cast<void*>(device), table[15], table[12]);
-    return result;
+    const char* method = "transaction";
+    PVOID entry = nullptr;
+    const auto add = [&](auto& routes, unsigned index, const auto& thunks, const char* name) {
+        if (hooks.Error() != NO_ERROR) return;
+        if (routes.Add(hooks, table[index], thunks) != NO_ERROR) { method = name; entry = table[index]; }
+    };
+    add(pixelHooks, 15, pixelThunks, "CreatePixelShader");
+    add(vertexHooks, 12, vertexThunks, "CreateVertexShader");
+    add(computeHooks, 18, computeThunks, "CreateComputeShader");
+    add(bufferHooks, 3, bufferThunks, "CreateBuffer");
+    add(layoutHooks, 11, layoutThunks, "CreateInputLayout");
+    return FinishCreationBatch(hooks, device, "observation", method, entry);
 }
 static ULONG hkD3D11DeviceRelease(IUnknown* device)
 {
@@ -359,7 +408,7 @@ static inline D3D11_FILTER UpgradeToAF(D3D11_FILTER f)
     return D3D11_FILTER_ANISOTROPIC;
 }
 
-static void HookToDeviceLocal(ID3D11Device* device)
+static void HookToDeviceLocal(ID3D11Device* device, gimi::runtime::CaptureSource source)
 {
     std::lock_guard lifecycle(hookLifecycle);
     if (!device) return;
@@ -375,7 +424,7 @@ static void HookToDeviceLocal(ID3D11Device* device)
         const auto result = hooks.Commit();
         if (result != NO_ERROR) LOG_ERROR("Failed to hook ID3D11Device: {:X}", result);
     }
-    GenericDepthDx11::BindModRuntime(device);
+    GenericDepthDx11::BindModRuntime(device, source);
 }
 static HRESULT hkD3D11On12CreateDevice(IUnknown* pDevice, UINT Flags, const D3D_FEATURE_LEVEL* pFeatureLevels,
                                        UINT FeatureLevels, IUnknown* const* ppCommandQueues, UINT NumQueues,
@@ -426,10 +475,10 @@ static HRESULT hkD3D11On12CreateDevice(IUnknown* pDevice, UINT Flags, const D3D_
                                          ppImmediateContext, pChosenFeatureLevel);
     }
 
-    if (result == S_OK && ppDevice && *ppDevice != nullptr && !rtss && (gimi::runtime::Enabled() || State::Instance().currentD3D12Device == nullptr))
+    if (result == S_OK && ppDevice && *ppDevice != nullptr && !rtss && (gimi::runtime::CaptureEnabled() || State::Instance().currentD3D12Device == nullptr))
     {
         LOG_INFO("Device captured, D3D11Device: {0:X}", (UINT64) *ppDevice);
-        HookToDeviceLocal(*ppDevice);
+        HookToDeviceLocal(*ppDevice, gimi::runtime::CaptureSource::DeviceCreation);
     }
 
     if (result == S_OK && ppDevice && *ppDevice != nullptr)
@@ -526,12 +575,16 @@ static HRESULT hkD3D11CreateDevice(IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE Drive
             SDKVersion,ppDevice,pFeatureLevel,ppImmediateContext);
     }
 
+#ifdef F6_HOSTED_NEO
+    if (SUCCEEDED(result)) F6Neo::OnDevice(ppDevice ? *ppDevice : nullptr, ppImmediateContext ? *ppImmediateContext : nullptr, nullptr);
+#endif
 
 
-    if (result == S_OK && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::Enabled() || State::Instance().currentD3D12Device == nullptr))
+
+    if (result == S_OK && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::CaptureEnabled() || State::Instance().currentD3D12Device == nullptr))
     {
         LOG_INFO("Device captured");
-        HookToDeviceLocal(*ppDevice);
+        HookToDeviceLocal(*ppDevice, gimi::runtime::CaptureSource::DeviceCreation);
     }
 
     LOG_FUNC_RESULT(result);
@@ -669,10 +722,14 @@ static HRESULT hkD3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIVE
         ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
     }
 
-    if (SUCCEEDED(result) && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::Enabled() || State::Instance().currentD3D12Device == nullptr))
+#ifdef F6_HOSTED_NEO
+    if (SUCCEEDED(result)) F6Neo::OnDevice(ppDevice ? *ppDevice : nullptr, ppImmediateContext ? *ppImmediateContext : nullptr, ppSwapChain ? *ppSwapChain : nullptr);
+#endif
+
+    if (SUCCEEDED(result) && ppDevice != nullptr && *ppDevice != nullptr && (gimi::runtime::CaptureEnabled() || State::Instance().currentD3D12Device == nullptr))
     {
         LOG_INFO("Device captured");
-        HookToDeviceLocal(*ppDevice);
+        HookToDeviceLocal(*ppDevice, gimi::runtime::CaptureSource::DeviceCreation);
     }
 
     if (SwapchainCreate::Created(result, ppSwapChain) && pSwapChainDesc != nullptr &&
@@ -783,7 +840,7 @@ static HRESULT hkCreateSamplerState(ID3D11Device* This, const D3D11_SAMPLER_DESC
     return o_CreateSamplerState(This, &newDesc, ppSamplerState);
 }
 
-void D3D11Hooks::HookToDevice(ID3D11Device* device) { HookToDeviceLocal(device); }
+void D3D11Hooks::HookToDevice(ID3D11Device* device) { HookToDeviceLocal(device, gimi::runtime::CaptureSource::DeviceAdoption); }
 
 bool D3D11Hooks::Hook(HMODULE module)
 {
@@ -806,15 +863,15 @@ void D3D11Hooks::Unhook()
     std::lock_guard lifecycle(hookLifecycle);
     GenericDepthDx11::RevokeModStreamOutputCoverage();
     gimi::runtime::StopAccepting();
-    std::vector<HookOwnership::Own::Slot*> slots{
-        &ownDeviceRelease, &ownDeviceSampler,
-        &ownModBuffer, &ownModTexture, &ownModView, &ownModLayout,
-        &ownModUnordered, &ownModGeometry, &ownModGeometrySO};
+    std::vector<HookOwnership::Own::Slot*> slots{&ownDeviceRelease, &ownDeviceSampler};
     o_D3D11CreateDevice.AppendSlots(slots);
     o_D3D11CreateDeviceAndSwapChain.AppendSlots(slots);
     o_D3D11On12CreateDevice.AppendSlots(slots);
     D3D11On12FactoryRoutes::routes.AppendSlots(slots);
     pixelHooks.AppendSlots(slots); vertexHooks.AppendSlots(slots); computeHooks.AppendSlots(slots);
+    bufferHooks.AppendSlots(slots); textureHooks.AppendSlots(slots); viewHooks.AppendSlots(slots);
+    layoutHooks.AppendSlots(slots); unorderedHooks.AppendSlots(slots);
+    geometryHooks.AppendSlots(slots); geometrySoHooks.AppendSlots(slots);
     const auto result = HookOwnership::Own::DetachAll(std::span<HookOwnership::Own::Slot* const>(slots));
     if (result != NO_ERROR)
     {
@@ -823,24 +880,15 @@ void D3D11Hooks::Unhook()
     }
     o_D3D11DeviceRelease = nullptr;
     o_CreateSamplerState = nullptr;
-    o_ModCreateBuffer = nullptr;
-    o_ModCreateTexture = nullptr;
-    o_ModCreateView = nullptr;
-    o_ModCreateLayout = nullptr;
-    o_ModCreateUnordered = nullptr;
-    o_ModCreateGeometry = nullptr;
-    o_ModCreateGeometrySO = nullptr;
-    modCreationsCommitted = false;
-    modCreationTargets = {};
 }
 
-static_assert(std::is_same_v<decltype(&hkModCreateBuffer), PFN_ModCreateBuffer>);
-static_assert(std::is_same_v<decltype(&hkModCreateTexture), PFN_ModCreateTexture>);
-static_assert(std::is_same_v<decltype(&hkModCreateView), PFN_ModCreateView>);
-static_assert(std::is_same_v<decltype(&hkModCreateLayout), PFN_ModCreateLayout>);
-static_assert(std::is_same_v<decltype(&hkModCreateUnordered), PFN_ModCreateUnordered>);
-static_assert(std::is_same_v<decltype(&hkModCreateGeometry), PFN_ModCreateGeometry>);
-static_assert(std::is_same_v<decltype(&hkModCreateGeometrySO), PFN_ModCreateGeometrySO>);
+static_assert(std::is_same_v<decltype(&hkModCreateBuffer<0>), PFN_ModCreateBuffer>);
+static_assert(std::is_same_v<decltype(&hkModCreateTexture<0>), PFN_ModCreateTexture>);
+static_assert(std::is_same_v<decltype(&hkModCreateView<0>), PFN_ModCreateView>);
+static_assert(std::is_same_v<decltype(&hkModCreateLayout<0>), PFN_ModCreateLayout>);
+static_assert(std::is_same_v<decltype(&hkModCreateUnordered<0>), PFN_ModCreateUnordered>);
+static_assert(std::is_same_v<decltype(&hkModCreateGeometry<0>), PFN_ModCreateGeometry>);
+static_assert(std::is_same_v<decltype(&hkModCreateGeometrySO<0>), PFN_ModCreateGeometrySO>);
 static_assert(std::is_same_v<decltype(&hkCreatePixelShader<0>), PFN_CreatePixelShader>);
 static_assert(std::is_same_v<decltype(&hkVisibleCreateVertexShader<0>), PFN_CreateVertexShader>);
 static_assert(std::is_same_v<decltype(&hkVisibleCreateComputeShader<0>), PFN_CreateComputeShader>);

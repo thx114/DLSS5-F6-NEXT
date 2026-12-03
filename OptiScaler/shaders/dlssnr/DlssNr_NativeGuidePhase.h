@@ -11,7 +11,7 @@ struct Inputs
     bool nativeRoute = false, freshColorFallback = false;
     bool baseIdentity = false, currentDepth = false, routeConvention = false;
     bool metadataKnown = false, flagsKnown = false, jitterKnown = false, motionJitterKnown = false;
-    bool motionJittered = false, motionLowResolution = false;
+    bool motionJittered = false, motionJitterCancelled = false, motionLowResolution = false;
     bool depthRowsFlip = false, motionRowsFlip = false, vectorYNegated = false;
     bool normalizedTexturesReady = false;
     uint32_t renderWidth = 0, renderHeight = 0;
@@ -35,7 +35,8 @@ inline Contract Resolve(const Inputs& f)
     if (!f.routeConvention) return reject("canonical-route-convention");
     if (!f.metadataKnown || !f.flagsKnown) return reject("unknown-metadata-or-flags");
     if (!f.jitterKnown || !f.motionJitterKnown) return reject("unknown-jitter");
-    if (f.motionJittered) return reject("jittered-motion-unsupported");
+    if (f.motionJittered && (!f.motionJitterCancelled || !f.normalizedTexturesReady))
+        return reject("jittered-motion-unsupported");
     if (!f.motionLowResolution) return reject("non-low-resolution-motion");
     if (!f.renderWidth || !f.renderHeight ||
         f.depthWidth != f.renderWidth || f.depthHeight != f.renderHeight ||
@@ -52,10 +53,11 @@ inline Contract Resolve(const Inputs& f)
         return reject("vector-decoding-contract");
     c.motionX = c.depthX = f.jitterX / f.renderWidth;
     c.motionY = c.depthY = f.jitterY / f.renderHeight;
-    // Declared nonjittered MV: row extraction never changes vector components,
-    // and the independent decoded sign must not change a canonical sample phase.
+    // Declared nonjittered MV (or cancelled jitter after NormalizeGuides): row extraction
+    // never changes vector components, and the independent decoded sign must not change a canonical sample phase.
     c.verified = std::isfinite(c.motionX) && std::isfinite(c.motionY);
-    c.reason = c.verified ? "canonical-ngx-after-row-normalization" : "nonfinite-derived-phase";
+    c.reason = !c.verified ? "nonfinite-derived-phase"
+        : (f.motionJittered ? "canonical-ngx-after-jitter-cancellation" : "canonical-ngx-after-row-normalization");
     return c;
 }
 }

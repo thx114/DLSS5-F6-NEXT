@@ -23,6 +23,30 @@ class Scope final
 
 inline bool Active() noexcept { return active; }
 
+class DescriptorMirror final
+{
+  public:
+    DescriptorMirror() noexcept : previous_(std::exchange(current_, this)) {}
+    ~DescriptorMirror() { current_ = previous_; }
+    DescriptorMirror(const DescriptorMirror&) = delete;
+    DescriptorMirror& operator=(const DescriptorMirror&) = delete;
+
+    static bool Active() noexcept { return current_ != nullptr; }
+    static void ObserveHeapBypass(const void* description) noexcept
+    {
+        if (current_ && description && description == current_->description_) current_->heapBypassed_ = true;
+    }
+    void BeginHeapCreation(const void* description) noexcept { description_ = description; heapBypassed_ = false; }
+    bool EndHeapCreation() noexcept { description_ = nullptr; return heapBypassed_; }
+
+  private:
+    inline static thread_local DescriptorMirror* current_ = nullptr;
+    Scope scope_;
+    DescriptorMirror* previous_;
+    const void* description_ = nullptr;
+    bool heapBypassed_ = false;
+};
+
 template <class F> decltype(auto) Invoke(F&& operation)
 {
     Scope scope;

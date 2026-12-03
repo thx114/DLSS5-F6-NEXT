@@ -28,7 +28,31 @@ enum DlssNrMode : uint32_t
     DlssNrMode_UnitExposure = 7,   // constant exposure for the private DLSS feature
     DlssNrMode_ClampProxy = 12, // a pass's raw answer -> the same value saturated back into the proxy's valid range, before it becomes the next pass's input
     DlssNrMode_LayerLook = 14, // ordered layer-local edit in encoded proxy space
+    DlssNrMode_HistoryScene = 15, // original + resolved colour -> fixed scene-log history pair
+    DlssNrMode_HistoryCompose = 16, // fixed-domain residual correction -> current resolved colour
+    DlssNrMode_HistoryComposeInPlace = 17,
+    DlssNrMode_LightCompose = 18,
+    DlssNrMode_LightComposeInPlace = 19,
+    DlssNrMode_LightVisibilitySeed = 20,
+    DlssNrMode_LightVisibilityInspect = 21,
+    DlssNrMode_LayerInput = 22,
+    DlssNrMode_LayerReturn = 23,
     DlssNrMode_AutoExposure = 13 // the 64x64 meter's tile means -> one exposure value, 1x1
+};
+
+enum DlssNrLayerLookFlag : uint32_t
+{
+    DlssNrLayerLook_ProtectUi = 1u,
+    DlssNrLayerLook_Feedback = 2u,
+    DlssNrLayerLook_FeedbackHalf = 4u,
+};
+
+// Shared with the gSkinProtection scalar in dlssnr.hlsl.
+enum DlssNrSkinProtectionMode : uint32_t
+{
+    DlssNrSkinProtection_Off = 0u,
+    DlssNrSkinProtection_Classic = 1u,
+    DlssNrSkinProtection_Faithful = 2u,
 };
 
 // The meter's grid. 64 x 64 tiles over the whole frame, whatever its size.
@@ -144,7 +168,7 @@ struct alignas(256) DlssNrConstants
     // preExposure * trim, so the live white point is ExposurePreMul / exposure. Mirrored in the cbuffer.
     uint32_t UseGameExposure;
     float ExposurePreMul;
-    // Optional colour-based final-composition mask. Not the runtime's semantic mask.
+    // DlssNrSkinProtectionMode; applied to final composition, independently of the model mask.
     uint32_t SkinProtection;
     uint32_t ShowSkinMask;
     float SkinDetail;
@@ -206,7 +230,7 @@ struct alignas(256) DlssNrConstants
     // today's behaviour -- the boundary hands the next pass the full restored answer. Lower values
     // keep every pass closer to what the model was actually trained to receive (a frame that has
     // not already been through this same model), rather than compounding further off-distribution
-    // with each pass. Only read at DlssNrMode_ClampProxy; a single-pass configuration never reaches
+    // with each pass. Read at the interpass clamp, including when fused into layer Look; a single-pass configuration never reaches
     // this branch. Trailing scalar, mirrored in the shader cbuffer.
     float PassFeedback;
 
@@ -243,14 +267,35 @@ struct alignas(256) DlssNrConstants
     float LookDetailRadius;
     float LookHalo;
     float LookHaloBrightSide;
-    // Mode 14 only. Nonzero is legal only with a real same-frame UI mask at t4.
-    uint32_t LayerLookUiMask;
+    uint32_t LayerLookFlags;
+    struct SceneDepthMapping
+    {
+        uint32_t baseX, baseY, width, height;
+        float phaseX, phaseY;
+        uint32_t inverted;
+        float tolerance;
+    } sceneDepth;
+    struct SceneMotionMapping
+    {
+        uint32_t baseX, baseY;
+        float phaseX, phaseY;
+    } sceneMotion;
+    float SceneMotionTolerance;
+    float SceneRasterOffsetUvX, SceneRasterOffsetUvY;
+    float SkinTargetR, SkinTargetG, SkinTargetB, SkinTargetRange;
+    uint32_t SkinTargetExtra[3];
 };
+static_assert(offsetof(DlssNrConstants, sceneDepth) == 312);
+static_assert(offsetof(DlssNrConstants, SceneMotionTolerance) == 360);
+static_assert(offsetof(DlssNrConstants, SceneRasterOffsetUvY) == 368);
+static_assert(offsetof(DlssNrConstants, SkinTargetR) == 372);
+static_assert(offsetof(DlssNrConstants, SkinTargetRange) == 384);
+static_assert(offsetof(DlssNrConstants, SkinTargetExtra) == 388);
 static_assert(sizeof(DlssNrConstants) == 512);
 static_assert(offsetof(DlssNrConstants, LookMode) == 240);
 static_assert(offsetof(DlssNrConstants, LookHalo) == 300);
 static_assert(offsetof(DlssNrConstants, LookHaloBrightSide) == 304);
-static_assert(offsetof(DlssNrConstants, LayerLookUiMask) == 308);
+static_assert(offsetof(DlssNrConstants, LayerLookFlags) == 308);
 
 // The reduce dispatch (DlssNrMode_AutoExposure) has no use for the Trim fields, so the meter's choice rides in them: the
 // percentile meter is ExposureTrimAnchorCount == 1, ExposureTrimAnchorExposure0 its low percent and

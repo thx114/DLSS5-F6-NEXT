@@ -1,9 +1,13 @@
 #include "pch.h"
+#include <runtime/HookCpuTiming.h>
+#include <runtime/PrivateGraphicsScope.h>
 
 #include <dlssnr/DlssNr_ExposureScan.h>
 #include <dlssnr/DlssNr.h>
 #include <integration/HoYoShade.h>
+#include <integration/HoYoShadeExternalState.h>
 #include <framegen/dlssg/DLSSG_Dx12.h>
+#include <hooks/FG_Hooks.h>
 
 #include "ResTrack_dx12.h"
 
@@ -18,6 +22,7 @@
 #include <future>
 
 #include <d3dcommon.h>
+#include <intrin.h>
 #include <detours/detours.h>
 #include <magic_enum_utility.hpp>
 #include <include/d3dx/d3dx12.h>
@@ -119,6 +124,7 @@ static HRESULT STDMETHODCALLTYPE hkLateReset(ID3D12GraphicsCommandList* cmd, ID3
     {
         if (auto* fg=dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG); fg && fg->TracksNativeGuides())
             fg->NativeGuidesReset(cmd);
+        HoYoShade::ExternalState::ResetNative(cmd,pipeline);
         DlssNr::FinishedPictureResetCommandList(cmd);
     }
     return result;
@@ -143,6 +149,8 @@ static void DetachLateReset()
 }
 
 static PFN_ExecuteCommandLists o_ExecuteCommandLists = nullptr;
+static std::atomic<PVOID> executeEntry = nullptr;
+static std::atomic<bool> executeTracking = false;
 
 static PFN_OMSetRenderTargets o_OMSetRenderTargets = nullptr;
 static PFN_SetGraphicsRootDescriptorTable o_SetGraphicsRootDescriptorTable = nullptr;
@@ -455,6 +463,7 @@ static bool IsDescriptorEnabled(ResourceType type)
 
 bool ResTrack_Dx12::IsHudFixActive()
 {
+    if (PrivateGraphics::Active()) return false;
     if (!Config::Instance()->FGEnabled.value_or_default() || !Config::Instance()->FGHUDFix.value_or_default())
     {
         LOG_TRACK(
@@ -567,6 +576,7 @@ void ResTrack_Dx12::hkCreateShaderResourceView(ID3D12Device* This, ID3D12Resourc
     }
 
     o_CreateShaderResourceView(This, pResource, pDesc, DestDescriptor);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -619,9 +629,11 @@ void ResTrack_Dx12::hkCreateUnorderedAccessView(ID3D12Device* This, ID3D12Resour
     // Every unordered access view the game makes passes through here, which is the one place a
     // buffer shaped like an exposure can be spotted without knowing anything about the game. Silent
     // and cheap for everything that does not match, and inert unless the scan is switched on.
-    DlssNr::ExposureScan::NoteUav(pResource, pDesc);
+    const bool mirror = PrivateGraphics::DescriptorMirror::Active();
+    if (!mirror) DlssNr::ExposureScan::NoteUav(pResource, pDesc);
 
     o_CreateUnorderedAccessView(This, pResource, pCounterResource, pDesc, DestDescriptor);
+    if (mirror) return;
 
     ResourceInfo resInfo {};
     if (pResource == nullptr || !CheckResource(pResource, &resInfo))
@@ -657,15 +669,57 @@ void ResTrack_Dx12::hkExecuteCommandLists(ID3D12CommandQueue* This, UINT NumComm
                                           ID3D12CommandList* const* ppCommandLists)
 {
     // Before the submit: the frame's first one is where the game's simulation ends and its render submit starts
-    native::lowlatency::OnFirstSubmit(This);
-    auto* fg=dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
-    const auto fgExecution=fg && fg->TracksNativeGuides() ?
-        fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
-    const auto previewReceipt=DlssNr::FinishedPictureSubmitting(This,NumCommandLists,ppCommandLists);
-    o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists);
+    auto* const caller = NumCommandLists && ppCommandLists && ppCommandLists[0] ? _ReturnAddress() : nullptr;
+    using namespace HookCpuTiming;
+    HookScope timing(Hook::ExecuteCommandLists);
+    const bool measure = timing.Active();
+    {
+        Scope notices(Stage::ExecuteSourceNotices, measure);
+        native::lowlatency::OnFirstSubmit(This, caller);
+        FGHooks::ObserveDlssgSourceSubmit(This, caller);
+    }
+    const bool tracked = executeTracking.load(std::memory_order_relaxed);
+    timing.ExecuteTracked(tracked);
+    const auto execute = [&] { timing.Original([&] { o_ExecuteCommandLists(This, NumCommandLists, ppCommandLists); }); };
+    if (!tracked)
+    {
+        execute();
+        return;
+    }
+    DLSSG_Dx12* fg = nullptr;
+    const auto fgExecution = [&] {
+        Scope guides(Stage::ExecuteGuideBefore, measure);
+        fg = dynamic_cast<DLSSG_Dx12*>(State::Instance().currentFG);
+        const auto receipt = fg && fg->TracksNativeGuides() ?
+            fg->NativeGuidesSubmitting(This, NumCommandLists, ppCommandLists) : 0;
+        guides.Returned(receipt != 0, ResultKind::Boolean);
+        return receipt;
+    }();
+    const auto previewReceipt = [&] {
+        Scope preview(Stage::ExecutePreviewBefore, measure);
+        auto receipt = DlssNr::FinishedPictureSubmitting(This, NumCommandLists, ppCommandLists);
+        if (preview.Sampled())
+            preview.Returned(std::any_of(receipt.preview.begin(), receipt.preview.end(),
+                                        [](uint64_t token) { return token != 0; }), ResultKind::Boolean);
+        return receipt;
+    }();
+    auto effects = HoYoShade::ExternalBatch::Submissions().Begin(This, NumCommandLists, ppCommandLists);
+    {
+        struct FinishSubmission {
+            HoYoShade::ExternalBatch::Submission& submission;
+            ID3D12CommandQueue* submittedQueue = nullptr;
+            ~FinishSubmission() { if (submission) submission.Submitted(submittedQueue); }
+        } finish{effects};
+        execute();
+        finish.submittedQueue = This;
+    }
     if (fgExecution && State::Instance().currentFG==fg)
+    {
+        Scope guides(Stage::ExecuteGuideAfter, measure);
         fg->NativeGuidesSubmitted(This, NumCommandLists, ppCommandLists, fgExecution);
+    }
     HoYoShade::NotifyNativeSubmit(This, NumCommandLists, ppCommandLists);
+    Scope preview(Stage::ExecutePreviewAfter, measure);
     DlssNr::FinishedPictureSubmitted(This, NumCommandLists, ppCommandLists,previewReceipt);
 }
 
@@ -716,6 +770,12 @@ HRESULT ResTrack_Dx12::hkCreateDescriptorHeap(ID3D12Device* This, D3D12_DESCRIPT
 {
     auto result = o_CreateDescriptorHeap(This, pDescriptorHeapDesc, riid, ppvHeap);
 
+    if (PrivateGraphics::Active())
+    {
+        if (result == S_OK && ppvHeap && *ppvHeap)
+            PrivateGraphics::DescriptorMirror::ObserveHeapBypass(pDescriptorHeapDesc);
+        return result;
+    }
     if (State::Instance().skipHeapCapture)
         return result;
 
@@ -743,9 +803,16 @@ HRESULT ResTrack_Dx12::hkCreateDescriptorHeap(ID3D12Device* This, D3D12_DESCRIPT
         auto increment = This->GetDescriptorHandleIncrementSize(pDescriptorHeapDesc->Type);
         auto numDescriptors = pDescriptorHeapDesc->NumDescriptors;
         auto cpuStart = (SIZE_T) (heap->GetCPUDescriptorHandleForHeapStart().ptr);
-        auto cpuEnd = cpuStart + (increment * numDescriptors);
-        auto gpuStart = (SIZE_T) (heap->GetGPUDescriptorHandleForHeapStart().ptr);
-        auto gpuEnd = gpuStart + (increment * numDescriptors);
+        const auto rangeSize = static_cast<SIZE_T>(increment) * numDescriptors;
+        auto cpuEnd = cpuStart + rangeSize;
+        SIZE_T gpuStart = 0;
+        SIZE_T gpuEnd = 0;
+        if (pDescriptorHeapDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+        {
+            gpuStart = static_cast<SIZE_T>(heap->GetGPUDescriptorHandleForHeapStart().ptr);
+            if (gpuStart != 0)
+                gpuEnd = gpuStart + rangeSize;
+        }
         auto type = (UINT) pDescriptorHeapDesc->Type;
 
         LOG_TRACE("Heap: {:X}, Heap type: {}, Cpu: {}-{}, Gpu: {}-{}, Desc count: {}", (size_t) *ppvHeap, type,
@@ -788,8 +855,8 @@ HRESULT ResTrack_Dx12::hkCreateDescriptorHeap(ID3D12Device* This, D3D12_DESCRIPT
         if (ppvHeap != nullptr && *ppvHeap != nullptr)
         {
             auto heap = (ID3D12DescriptorHeap*) (*ppvHeap);
-            LOG_TRACE("Skipping, Heap type: {}, Cpu: {}, Gpu: {}", (UINT) pDescriptorHeapDesc->Type,
-                      heap->GetCPUDescriptorHandleForHeapStart().ptr, heap->GetGPUDescriptorHandleForHeapStart().ptr);
+            LOG_TRACE("Skipping, Heap type: {}, Cpu: {}", (UINT) pDescriptorHeapDesc->Type,
+                      heap->GetCPUDescriptorHandleForHeapStart().ptr);
         }
     }
 
@@ -804,6 +871,7 @@ void ResTrack_Dx12::hkCopyDescriptors(ID3D12Device* This, UINT NumDestDescriptor
 {
     o_CopyDescriptors(This, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
                       NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     // Early exit conditions - consistent validation
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
@@ -930,6 +998,7 @@ void ResTrack_Dx12::hkCopyDescriptorsSimple(ID3D12Device* This, UINT NumDescript
 {
     o_CopyDescriptorsSimple(This, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart,
                             DescriptorHeapsType);
+    if (PrivateGraphics::DescriptorMirror::Active()) return;
 
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
@@ -1649,6 +1718,7 @@ bool ResTrack_Dx12::ProcessComputeBindings(ID3D12GraphicsCommandList* commandLis
 void ResTrack_Dx12::hkSetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList* This, UINT RootParameterIndex,
                                                      D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
+    if (PrivateGraphics::Active()) return o_SetGraphicsRootDescriptorTable(This, RootParameterIndex, BaseDescriptor);
     bool persistentBinding = false;
     if (This != MenuOverlayDx::MenuCommandList() && !Hudfix_Dx12::SkipHudlessChecks())
     {
@@ -1786,6 +1856,8 @@ void ResTrack_Dx12::hkOMSetRenderTargets(ID3D12GraphicsCommandList* This, UINT N
                                          BOOL RTsSingleHandleToDescriptorRange,
                                          D3D12_CPU_DESCRIPTOR_HANDLE* pDepthStencilDescriptor)
 {
+    if (PrivateGraphics::Active()) return o_OMSetRenderTargets(This, NumRenderTargetDescriptors, pRenderTargetDescriptors,
+                                                               RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor);
     bool persistentBinding = false;
     if (This != MenuOverlayDx::MenuCommandList() && !Hudfix_Dx12::SkipHudlessChecks())
     {
@@ -1936,6 +2008,7 @@ void ResTrack_Dx12::hkOMSetRenderTargets(ID3D12GraphicsCommandList* This, UINT N
 void ResTrack_Dx12::hkSetComputeRootDescriptorTable(ID3D12GraphicsCommandList* This, UINT RootParameterIndex,
                                                     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
+    if (PrivateGraphics::Active()) return o_SetComputeRootDescriptorTable(This, RootParameterIndex, BaseDescriptor);
     bool persistentBinding = false;
     if (This != MenuOverlayDx::MenuCommandList() && !Hudfix_Dx12::SkipHudlessChecks())
     {
@@ -2082,7 +2155,7 @@ HRESULT ResTrack_Dx12::hkReset(ID3D12GraphicsCommandList* This, ID3D12CommandAll
 void ResTrack_Dx12::hkClearState(ID3D12GraphicsCommandList* This, ID3D12PipelineState* pPipelineState)
 {
     o_ClearState(This, pPipelineState);
-    ResetBindingState(This);
+    if (!PrivateGraphics::Active()) ResetBindingState(This);
 }
 
 #pragma region Shader finalizer hooks
@@ -2528,13 +2601,13 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
     }
 }
 
-void ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
+bool ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
 {
     static std::mutex hookMutex;
     std::lock_guard<std::mutex> lock(hookMutex);
     HookToQueue(device);
     if (o_LateReset)
-        return;
+        return o_ExecuteCommandLists != nullptr;
     ID3D12CommandAllocator* allocator = nullptr;
     ID3D12GraphicsCommandList* cmd = nullptr;
     if (SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))))
@@ -2542,17 +2615,22 @@ void ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
         if (SUCCEEDED(
                 device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&cmd))))
         {
-            ID3D12GraphicsCommandList* real = nullptr;
-            if (!CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real))
-                real = cmd;
-
-            o_LateReset = (PFN_LateReset) (*(void***) real)[10];
-            DetourTransactionBegin();
-            DetourUpdateThread(GetCurrentThread());
-            DetourAttach(&(PVOID&) o_LateReset, hkLateReset);
-
-            if (DetourTransactionCommit() != NO_ERROR)
-                o_LateReset = nullptr;
+            auto real = HoYoShade::ExternalIdentity::Resolve<ID3D12GraphicsCommandList>(cmd);
+            if (!real)
+            {
+                cmd->Close();
+                cmd->Release();
+                allocator->Release();
+                return false;
+            }
+            o_LateReset = (PFN_LateReset) (*(void***) real.Get())[10];
+            LONG result = DetourTransactionBegin();
+            if (result==NO_ERROR) {
+                result=DetourUpdateThread(GetCurrentThread());
+                if(result==NO_ERROR) result=DetourAttach(&(PVOID&) o_LateReset, hkLateReset);
+                if(result==NO_ERROR) result=DetourTransactionCommit(); else DetourTransactionAbort();
+            }
+            if (result != NO_ERROR) o_LateReset = nullptr;
             else
                 lateResetOnTop = true;
             cmd->Close();
@@ -2560,48 +2638,62 @@ void ResTrack_Dx12::HookLateNrQueue(ID3D12Device* device)
         }
         allocator->Release();
     }
+    return o_ExecuteCommandLists && o_LateReset;
 }
 
 void ResTrack_Dx12::HookToQueue(ID3D12Device* InDevice)
 {
-    if (o_ExecuteCommandLists != nullptr)
+    if (executeEntry.load(std::memory_order_acquire))
+    {
+        executeTracking.store(true, std::memory_order_relaxed);
         return;
-
-    ID3D12CommandQueue* queue = nullptr;
+    }
+    if (!InDevice) return;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC queueDesc = {};
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
     queueDesc.NodeMask = 0;
     queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
 
-    auto hr = InDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue));
-
-    if (hr == S_OK)
+    if (SUCCEEDED(InDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))))
     {
-        ID3D12CommandQueue* realQueue = nullptr;
-        if (!CheckForRealObject(__FUNCTION__, queue, (IUnknown**) &realQueue))
-            realQueue = queue;
-
-        // Get the vtable pointer
-        PVOID* pVTable = *(PVOID**) realQueue;
-
-        o_ExecuteCommandLists = (PFN_ExecuteCommandLists) pVTable[10];
-
-        DetourTransactionBegin();
-        DetourUpdateThread(GetCurrentThread());
-
-        if (o_ExecuteCommandLists != nullptr)
-            DetourAttach(&(PVOID&) o_ExecuteCommandLists, hkExecuteCommandLists);
-
-        auto detourResult = DetourTransactionCommit();
-        if (detourResult != NO_ERROR)
-        {
-            LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
-            o_ExecuteCommandLists = nullptr;
-        }
-
-        queue->Release();
+        const auto realQueue = HoYoShade::ExternalIdentity::Resolve<ID3D12CommandQueue>(queue.Get());
+        if (HookSourceQueue(realQueue.Get())) executeTracking.store(true, std::memory_order_relaxed);
     }
+}
+
+bool native::lowlatency::ObserveSourceQueue(ID3D12CommandQueue* queue)
+{
+    return queue && WantsSourceFirstSubmit() && ResTrack_Dx12::HookSourceQueue(queue);
+}
+
+bool ResTrack_Dx12::HookSourceQueue(ID3D12CommandQueue* queue)
+{
+    if (!queue) return false;
+    auto entry = (*reinterpret_cast<PVOID**>(queue))[10];
+    if (auto installed = executeEntry.load(std::memory_order_acquire)) return installed == entry;
+    static std::mutex installMutex;
+    std::scoped_lock lock(installMutex);
+    if (auto installed = executeEntry.load(std::memory_order_relaxed)) return installed == entry;
+
+    o_ExecuteCommandLists = reinterpret_cast<PFN_ExecuteCommandLists>(entry);
+    LONG detourResult = DetourTransactionBegin();
+    if (detourResult == NO_ERROR)
+    {
+        detourResult = DetourUpdateThread(GetCurrentThread());
+        if (detourResult == NO_ERROR) detourResult = DetourAttach(reinterpret_cast<PVOID*>(&o_ExecuteCommandLists), hkExecuteCommandLists);
+        if (detourResult == NO_ERROR) detourResult = DetourTransactionCommit();
+        else DetourTransactionAbort();
+    }
+    if (detourResult == NO_ERROR)
+    {
+        executeEntry.store(entry, std::memory_order_release);
+        return true;
+    }
+    LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
+    o_ExecuteCommandLists = nullptr;
+    return false;
 }
 
 void ResTrack_Dx12::HookDevice(ID3D12Device* device)
@@ -2710,6 +2802,7 @@ void ResTrack_Dx12::HookDevice(ID3D12Device* device)
 
 void ResTrack_Dx12::ReleaseDeviceHooks()
 {
+    HoYoShade::ExternalState::Unhook();
     LOG_DEBUG("");
 
     if (lateResetOnTop)
@@ -2794,6 +2887,7 @@ void ResTrack_Dx12::ReleaseDeviceHooks()
 
 void ResTrack_Dx12::ReleaseHooks()
 {
+    HoYoShade::ExternalState::Unhook();
     LOG_DEBUG("");
 
     if (lateResetOnTop)

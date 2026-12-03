@@ -355,6 +355,12 @@ void NVNGX_Parameters::Reset()
     LOG_DEBUG("End");
 }
 
+void NVNGX_Parameters::Erase(const char* key)
+{
+    const std::lock_guard<std::mutex> lock(m_mutex);
+    m_values.erase(key);
+}
+
 std::vector<std::string> NVNGX_Parameters::enumerate() const
 {
     std::vector<std::string> keys;

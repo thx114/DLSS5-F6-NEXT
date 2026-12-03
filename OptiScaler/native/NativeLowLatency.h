@@ -22,6 +22,8 @@
 #include <Unknwn.h>
 #include <vulkan/vulkan.h>
 
+struct ID3D12CommandQueue;
+
 namespace native::lowlatency
 {
 // The game's Present: before the real Present (RENDERSUBMIT_END, PRESENT_START) and after it returns (PRESENT_END,
@@ -42,7 +44,56 @@ void OnPresentEndVulkan(VkDevice device);
 
 // The frame's first queue submit (D3D12) or first draw (D3D11): any thread, one relaxed load when we do not run.
 // `queue`: the D3D12 queue submitted to; only the game's queue counts. nullptr (D3D11) always counts.
-void OnFirstSubmit(const void* queue = nullptr);
+void OnFirstSubmit(const void* queue = nullptr, void* caller = nullptr,
+                   IUnknown* drawDevice = nullptr, IUnknown* drawDeviceAlias = nullptr);
+void OnFirstSourceDraw(void* caller, IUnknown* drawDevice, IUnknown* drawDeviceAlias);
+bool WantsSourceFirstSubmit();
+bool ObserveSourceQueue(ID3D12CommandQueue* queue);
+
+class SourceReflexPresent final
+{
+    Api api_ = Api::D3D;
+    void* device_ = nullptr;
+    const void* source_ = nullptr;
+    const void* submitQueue_ = nullptr;
+    uint64_t frame_ = 0;
+    uint64_t simulationStart_ = 0;
+    uint64_t simulationEnd_ = 0;
+    uint64_t presentStart_ = 0;
+    bool owns_ = false;
+    bool began_ = false;
+    bool completed_ = false;
+    bool bridge_ = false;
+
+    void Begin(Api api, void* device, bool providerReleased, const void* source, const void* submitQueue,
+               bool bridge = false);
+
+public:
+    SourceReflexPresent() = default;
+    ~SourceReflexPresent();
+    SourceReflexPresent(const SourceReflexPresent&) = delete;
+    SourceReflexPresent& operator=(const SourceReflexPresent&) = delete;
+    void Begin(IUnknown* device, bool providerReleased = true, const void* source = nullptr,
+               const void* submitQueue = nullptr);
+    void BeginDx11Bridge(IUnknown* sourceDevice, const void* source);
+    void BeginVulkan(VkDevice device, bool providerReleased = true, const void* source = nullptr);
+    void Complete(bool presented);
+    bool ReadyForPace() const { return completed_; }
+    void Pace();
+};
+
+struct SourceCpuTiming
+{
+    uint64_t frame = 0;
+    const void* device = nullptr;
+    Api api = Api::D3D;
+    bool bridge = false;
+    uint64_t simulationStart = 0, simulationEnd = 0, presentStart = 0, presentEnd = 0;
+};
+
+SourceCpuTiming ReadSourceCpuTiming();
+
+bool BlocksGameReflex();
 
 // The game's device is being released for good: nothing of ours may use it again.
 void OnDeviceReleased(IUnknown* device);
@@ -53,8 +104,10 @@ struct Status
     Decision decision = Decision::NoF5Low;
     const char* path = ""; // plain words for the method in use, empty unless decision is Run
     bool hasLatency = false;
-    float latencyMs = 0.0f; // the game's simulation start to the end of the GPU work, from GetLatency
-    bool latencyEstimated = false; // fakenvapi's report (no GPU times): latencyMs runs to the present's end instead
+    float latencyMs = 0.0f;
+    bool latencyEstimated = false;
+    bool sourcePresentOnly = false;
+    bool boost = false;
     CapOwner capOwner = CapOwner::NotOurs;
     bool xellIdle = false; // XeLL on an NVIDIA/AMD GPU with no XeFG generating frames: it does nothing
     bool forXefgOnly = false; // runs for XeFG's XeLL alone (Auto, no Optical F5Low mode)

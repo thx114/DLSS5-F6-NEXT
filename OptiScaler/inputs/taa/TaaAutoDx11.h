@@ -118,6 +118,9 @@ inline Resolution Resolve(ID3D11DeviceContext* context,Stage stage,const analysi
     for(const auto& recipe:shader.recipes) {
         auto p=recipe.profile;const auto& color=textures[p.colorSlot];const auto& history=textures[recipe.historySlot];const auto& motion=textures[p.motionSlot];
         if(!color.texture||!history.texture||!motion.texture||!Color(color.view.Format)||!Color(history.view.Format)) {out.reason="Temporal textures are not bound";continue;}
+        if(recipe.colorView!=DXGI_FORMAT_UNKNOWN&&color.view.Format!=recipe.colorView) {
+            out.reason="Identified scene-radiance input requires its captured floating view";continue;
+        }
         out.width=color.desc.Width;out.height=color.desc.Height;
         if(motion.desc.Width!=out.width||motion.desc.Height!=out.height) {out.reason="Motion does not match the current color extent";continue;}
         if(recipe.validatedProjection&&color.texture==history.texture){out.reason="Temporal history aliases current color";continue;}

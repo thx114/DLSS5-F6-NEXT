@@ -357,7 +357,7 @@ bool ValidateTargetWindowLocked()
     return true;
 }
 
-bool ValidateInputWindowLocked()
+static bool ValidateInputWindowLocked()
 {
     if (_state.InputHwnd == nullptr)
         return false;
@@ -487,12 +487,9 @@ bool InstallWindowSubclass(HWND hwnd)
     return true;
 }
 
-void ValidateWindowSubclassLocked()
+void ValidateInputWindowAndSubclassLocked()
 {
-    if (!_state.UseWndProcSubclass || !_state.WndProcSubclassed)
-        return;
-
-    if (!ValidateInputWindowLocked())
+    if (!ValidateInputWindowLocked() || !_state.UseWndProcSubclass || !_state.WndProcSubclassed)
         return;
 
     WNDPROC currentWndProc = nullptr;

@@ -144,8 +144,9 @@ bool DhMotionField(float2 centreMotion, float2 neighbourMotion[4], float motionJ
 
 // Independent stabilization must validate motion even if long detail is off or
 // expired. Successful long-detail validation reuses its existing vector reads.
-bool DhCurrentMotionField(uint2 p, float2 centreMotion)
+bool DhCurrentMotionField(uint2 p, float2 centreMotion, out float confidence)
 {
+    confidence = 0.0;
     float2 neighbourMotion[4] = {float2(0, 0), float2(0, 0), float2(0, 0), float2(0, 0)};
     float motionJump = 0.0;
     [unroll] for (uint i = 0u; i < 4u; ++i)
@@ -154,7 +155,6 @@ bool DhCurrentMotionField(uint2 p, float2 centreMotion)
         if (!DhMotion((float2(q) + 0.5) / float2(workWidth, workHeight), neighbourMotion[i])) return false;
         motionJump = max(motionJump, length((neighbourMotion[i] - centreMotion) * float2(workWidth, workHeight)));
     }
-    float confidence;
     return DhMotionField(centreMotion, neighbourMotion, motionJump, confidence);
 }
 
@@ -257,7 +257,7 @@ bool DhHistory(float2 uv, float z, out float3 residual, out float3 fingerprint,
     int2 base;
     float2 f;
     DhFootprint(uv, base, f);
-    const float tolerance = max(depthTolerance, 1e-6);
+    const float tolerance = clamp(depthTolerance, 1e-6, 0.05);
     // Filtering original residuals also filters their original fingerprints.
     // Use the OLDEST contributor's age: fractional motion may join valid births
     // of different ages, but can never rejuvenate one by averaging with a seed.
@@ -278,11 +278,8 @@ bool DhHistory(float2 uv, float z, out float3 residual, out float3 fingerprint,
         if (!DhFinite4(context) || context.a < 0.0 || context.a > 1.0)
             return false;
         const float relative = abs(z - context.a) / max(max(z, context.a), 1e-6);
-        if (tolerance < 1.0)
-        {
-            if (relative >= tolerance) { rejection = 9u; return false; }
-            depthConfidence = min(depthConfidence, 1.0 - smoothstep(0.5 * tolerance, tolerance, relative));
-        }
+        if (relative >= tolerance) { rejection = 9u; return false; }
+        depthConfidence = min(depthConfidence, 1.0 - smoothstep(0.5 * tolerance, tolerance, relative));
         residual += w * sample.rgb;
         fingerprint += w * context.rgb;
     }
@@ -303,6 +300,7 @@ struct DhResult
     float weight;
     uint reason;
     bool motionVerified;
+    float motionConfidence;
 };
 
 DhResult DhEvaluateDetail(uint2 p)
@@ -354,6 +352,7 @@ DhResult DhEvaluateDetail(uint2 p)
     if (!DhStructure(p, previousUv, mv, colourConfidence, amplitude, rawCrossContrast, motionConfidence,
                      result.residualVariance, result.reason)) return result;
     result.motionVerified = true;
+    result.motionConfidence = motionConfidence;
     // The signed residual mean AND its original fingerprint travel together;
     // comparing the long ancestry with last frame's raw
     // colour instead would allow gradual drift to keep an unrelated old edit.
@@ -426,16 +425,16 @@ DhResult DhEvaluate(uint2 p)
     const float2 previousUv = WorkUv(p) + mv + float2(feedbackRasterOffsetUvX, feedbackRasterOffsetUvY);
     if (!DhFinite2(previousUv) || any(previousUv < 0.0) || any(previousUv >= 1.0))
         { result.reason = 6u; return result; }
-    if (!result.motionVerified && !DhCurrentMotionField(p, mv))
+    if (!result.motionVerified && !DhCurrentMotionField(p, mv, result.motionConfidence))
         { result.reason = 5u; return result; }
     int2 base; float2 fraction;
     DhFootprint(previousUv, base, fraction);
     float3 old = 0.0, oldRaw = 0.0, oldFast = 0.0;
     float oldLag = 0.0, depthTrust = 1.0, oldSecondMoment = 0.0;
-    const float tolerance = max(depthTolerance, 1e-6);
-    // Every contributing tap must independently name this surface. Reject
-    // before interpolation; neither matching RGB nor the user's floor can
-    // authorize even one cross-surface tap in a fractional footprint.
+    float surfaceMass = 0.0;
+    const float tolerance = clamp(depthTolerance, 1e-6, 0.05);
+    // Ignore a farther layer behind a thin foreground; a nearer occluder
+    // invalidates the whole footprint for newly exposed background.
     [unroll] for (uint i = 0u; i < 4u; ++i)
     {
         const float w = DhTapWeight(i, fraction);
@@ -452,17 +451,21 @@ DhResult DhEvaluate(uint2 p)
             !DhFinite4(context) || context.a < 0.0 || context.a > 1.0)
             { result.reason = 7u; return result; }
         const float relative = abs(z - context.a) / max(max(z, context.a), 1e-6);
-        if (depthTolerance < 1.0)
+        if (relative >= tolerance)
         {
-            if (relative >= tolerance) { result.reason = 9u; return result; }
-            depthTrust = min(depthTrust, 1.0 - smoothstep(0.5 * tolerance, tolerance, relative));
+            if (context.a < z) continue;
+            result.reason = 9u; return result;
         }
+        surfaceMass += w;
+        depthTrust = min(depthTrust, 1.0 - smoothstep(0.5 * tolerance, tolerance, relative));
         old += w * saved.rgb;
         oldFast += w * fastResidual;
         oldRaw += w * adjacentRaw;
         oldSecondMoment += w * secondMoment;
         oldLag = max(oldLag, saved.a);
     }
+    if (surfaceMass < 0.25) { result.reason = 9u; return result; }
+    old /= surfaceMass; oldFast /= surfaceMass; oldRaw /= surfaceMass; oldSecondMoment /= surfaceMass;
     if (!DhFinite3(old) || !DhFinite3(oldRaw) || !DhFinite(oldLag + feedbackDeltaSeconds)) return result;
     // Raw scene changes are kept current. Only the NR edit is filtered. A
     // current-appearance gate limits silhouettes/cuts. The floor controls soft
@@ -475,7 +478,7 @@ DhResult DhEvaluate(uint2 p)
     }
     const bool reliable = result.reason != 5u && result.reason != 10u && depthTrust > 0.0;
     const float guideTrust = reliable ? depthTrust : 0.0;
-    const float trust = lerp(saturate(feedbackStabilityFloor), 1.0, guideTrust);
+    const float trust = result.motionConfidence * lerp(saturate(feedbackStabilityFloor), 1.0, guideTrust);
     float weight = min(0.9999, exp(-feedbackDeltaSeconds / feedbackStabilitySeconds)) * trust * appearance;
     const float warmupWeight = (oldLag + 0.5 * feedbackDeltaSeconds) /
                                max(oldLag + feedbackDeltaSeconds, 1e-6);
@@ -496,7 +499,8 @@ DhResult DhEvaluate(uint2 p)
     const float3 difference = old - fastMean;
     const float3 rectified = fastMean + difference * min(1.0, envelope / max(DhPeak(abs(difference)), 1e-6));
     const float3 slowMean = lerp(current, rectified, weight);
-    const float longWeight = result.weight * appearance;
+    const float longWeight = result.weight * appearance *
+        (1.0 - smoothstep(feedbackStabilityClamp, 2.0 * feedbackStabilityClamp, sqrt(variance)));
     const float combinedWeight = min(max(weight, longWeight), warmupWeight);
     const float3 longPrior = result.weight > 0.0 ?
         current + (result.answer.rgb - fresh.rgb) / result.weight : current;
@@ -505,7 +509,8 @@ DhResult DhEvaluate(uint2 p)
     const float3 answer = raw.rgb + stable;
     if (!DhFinite3(stable) || !DhFinite3(answer)) return result;
     result.stabilized = float4(slowMean, weight * (oldLag + feedbackDeltaSeconds));
-    result.detail.rgb = fastMean;
+    if (result.weight > 0.0 || feedbackDurationSeconds <= 0.0 || feedbackStrength <= 0.0)
+        result.detail.rgb = fastMean;
     result.sourceSecondMoment = secondMoment;
     result.stabilityWeight = combinedWeight;
     result.answer = float4(answer, fresh.a);

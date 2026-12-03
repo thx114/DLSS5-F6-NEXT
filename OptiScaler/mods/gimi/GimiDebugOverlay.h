@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GimiPlan.h"
+#include <d3d11.h>
 #include <wrl/client.h>
 
 namespace gimi
@@ -14,9 +15,9 @@ class DebugOverlayLibrary final
 {
 public:
     std::shared_ptr<const Plan> plan;
-    std::vector<DebugOverlayStages> stages, mouseStages;
-    Microsoft::WRL::ComPtr<ID3D11RasterizerState> mouseRaster;
-    std::array<Microsoft::WRL::ComPtr<ID3D11BlendState>, 2> mouseBlend;
+    std::vector<DebugOverlayStages> stages, mouseStages, backbufferStages;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> stripRaster;
+    std::array<Microsoft::WRL::ComPtr<ID3D11BlendState>, 2> stripBlend;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend;
     // No sampler or depth override: original CustomShader inherits both.

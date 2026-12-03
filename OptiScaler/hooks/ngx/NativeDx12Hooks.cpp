@@ -228,6 +228,19 @@ struct Api
     static Result SelectedCreate(ID3D12GraphicsCommandList* command, Feature feature, NVSDK_NGX_Parameter* params,
                                  Handle** out)
     { return SelectedCall(selected.D3D12_CreateFeature, command, feature, params, out); }
+    static std::optional<int> ReadSrFlags(Feature f, const NVSDK_NGX_Parameter* params)
+    {
+        int flags=0;
+        if ((f==NVSDK_NGX_Feature_SuperSampling || f==NVSDK_NGX_Feature_RayReconstruction) && params &&
+            params->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&flags)==NVSDK_NGX_Result_Success) return flags;
+        return {};
+    }
+    static void FilterSrInput(ID3D12GraphicsCommandList* list,const NVSDK_NGX_Parameter* params,const Handle* handle,
+                              Feature feature,std::optional<int> flags)
+    {
+        if (feature==NVSDK_NGX_Feature_SuperSampling || feature==NVSDK_NGX_Feature_RayReconstruction)
+            NgxInput::FilterExternalSrInput(list,params,reinterpret_cast<uintptr_t>(handle),flags);
+    }
     static Result NativeEvaluate(ID3D12GraphicsCommandList* command, const Handle* handle,
                                  const NVSDK_NGX_Parameter* params, PFN_NVSDK_NGX_ProgressCallback callback)
     { return NativeCall(native.D3D12_EvaluateFeature, command, handle, params, callback); }

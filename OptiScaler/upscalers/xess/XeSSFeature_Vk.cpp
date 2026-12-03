@@ -244,14 +244,14 @@ bool XeSSFeature_Vk::InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter
     return true;
 }
 
-bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
 
     if (!IsInited() || !_xessContext || !ModuleLoaded())
     {
         LOG_ERROR("Not inited!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     if (State::Instance().xessDebug)
@@ -298,7 +298,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
     else
     {
         LOG_ERROR("Color not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramVelocity = nullptr;
@@ -311,7 +311,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
     else
     {
         LOG_ERROR("MotionVectors not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     NVSDK_NGX_Resource_VK* paramOutput = nullptr;
@@ -324,7 +324,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
     else
     {
         LOG_ERROR("Output not exist!!");
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     if (LowResMV())
@@ -339,7 +339,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
         else
         {
             LOG_ERROR("Depth not exist!!");
-            return false;
+            return FeatureEvaluation::Failed;
         }
     }
 
@@ -357,7 +357,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
             LOG_WARN("AutoExposure disabled but ExposureTexture is not exist, it may cause problems!!");
             State::Instance().autoExposure = true;
             State::Instance().changeBackend[_handle->Id] = true;
-            return true;
+            return FeatureEvaluation::NoOutput;
         }
     }
     else
@@ -381,7 +381,7 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
         if (xessResult != XESS_RESULT_SUCCESS)
         {
             LOG_ERROR("xessSetVelocityScale: {0}", ResultToString(xessResult));
-            return false;
+            return FeatureEvaluation::Failed;
         }
     }
     else
@@ -406,10 +406,10 @@ bool XeSSFeature_Vk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Par
     if (xessResult != XESS_RESULT_SUCCESS)
     {
         LOG_ERROR("xessVKExecute error: {0}", ResultToString(xessResult));
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
-    return true;
+    return FeatureEvaluation::OutputRecorded;
 }
 
 XeSSFeature_Vk::XeSSFeature_Vk(unsigned int handleId, NVSDK_NGX_Parameter* InParameters)

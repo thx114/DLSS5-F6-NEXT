@@ -208,7 +208,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChain(IDXGIFactory* realFactory, Wrap
 
             if (FGSCResult == S_OK)
             {
-                State::Instance().currentSwapchainDesc = localDesc;
+                DxgiFactoryHooks::PublishNativeFgSwapchain(*ppSwapChain, static_cast<ID3D12CommandQueue*>(real), &localDesc);
                 return FGSCResult;
             }
         }
@@ -583,7 +583,7 @@ HRESULT DxgiFactoryWrappedCalls::CreateSwapChainForHwnd(IDXGIFactory2* realFacto
 
             if (FGSCResult == S_OK)
             {
-                ((IDXGISwapChain*) *ppSwapChain)->GetDesc(&State::Instance().currentSwapchainDesc);
+                DxgiFactoryHooks::PublishNativeFgSwapchain(*ppSwapChain, static_cast<ID3D12CommandQueue*>(real));
                 return FGSCResult;
             }
         }

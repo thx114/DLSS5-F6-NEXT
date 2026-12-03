@@ -109,6 +109,11 @@ cbuffer Params : register(b0)
     float feedbackStabilitySeconds;
     float feedbackStabilityFloor;
     float feedbackStabilityClamp;
+    uint reconstruction;
+    float reconstructionStrength;
+    float reconstructionSpatial;
+    float reconstructionResponse;
+    float reconstructionFinalStabilityMix;
 #endif
 };
 
@@ -132,7 +137,7 @@ DR_BINDING(7) DR_ANY_FORMAT RWTexture2D<float4> u1 : register(u1);
 // Independent history commits all three outputs in one dispatch. Legacy and
 // Vulkan modes retain their two-output contract.
 RWTexture2D<float4> u2 : register(u2);
-Texture2D<float4> t6 : register(t6); // independent filtered NR residual / mean lag
+Texture2D<float4> t6 : register(t6); // legacy stability OR reconstruction illumination RGB/warmup count
 RWTexture2D<float4> u3 : register(u3);
 Texture2D<float4> t7 : register(t7); // adjacent raw colour paired with t6, not the birth fingerprint
 RWTexture2D<float4> u4 : register(u4);
@@ -1277,6 +1282,17 @@ void Compose(uint2 q)
 
 #ifndef VK_MODE
 #include "dlssnr_detail_history.hlsli"
+#include "dlssnr_reconstruction.hlsli"
+#endif
+
+#ifdef NR_TURN_SUPPRESSION
+#include "dlssnr_scene_residual.hlsli"
+[numthreads(8, 8, 1)]
+void ReconstructionMain(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID)
+{
+    if (reconstruction == 3u) NrCompactScene(id.xy, thread.xy, mode == 25);
+    else NrReconstruct(id.xy, thread.xy, mode == 25);
+}
 #endif
 
 [numthreads(8, 8, 1)]
@@ -1299,6 +1315,13 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         return;
     }
 
+#ifndef VK_MODE
+    if ((mode == 24 || mode == 25) && reconstruction != 0u)
+    {
+        NrReconstruct(p, groupThreadId.xy, mode == 25);
+        return;
+    }
+#endif
     if (p.x >= workWidth || p.y >= workHeight)
         return;
     if (mode == 0)

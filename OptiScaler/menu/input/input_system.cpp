@@ -1,6 +1,8 @@
 #include "pch.h"
+#include "input_health_log.h"
 #include "input_system_internal.h"
 #include <StartupExceptionEvidence.h>
+#include <runtime/HookCpuTiming.h>
 
 #include <include/imgui/imgui.h>
 #include <include/imgui/imgui_internal.h>
@@ -200,6 +202,7 @@ void LogHwndIdentityLocked(const char* label, HWND hwnd)
 
 void LogInputHealthSnapshotLocked(const char* origin)
 {
+    static HealthLogLimiter healthLog;
     static std::uint64_t frameIndex = 0;
     static HWND lastTargetHwnd = nullptr;
     static HWND lastInputHwnd = nullptr;
@@ -207,6 +210,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
     static bool lastFocused = false;
     static bool lastMenuVisible = false;
     static bool lastWndProcSubclassed = false;
+    static bool lastHooksInstalled = false;
     static bool lastExternalTargetProcess = false;
     static bool lastHasExplicitInputHwnd = false;
     static bool lastPolledInputActive = false;
@@ -223,38 +227,41 @@ void LogInputHealthSnapshotLocked(const char* origin)
 
     frameIndex++;
 
-    HWND foregroundHwnd = GetForegroundWindow();
-    DWORD foregroundProcessId = 0;
-    DWORD foregroundThreadId = 0;
-
-    if (foregroundHwnd != nullptr)
-        foregroundThreadId = GetWindowThreadProcessId(foregroundHwnd, &foregroundProcessId);
+    const bool debugEnabled = spdlog::should_log(spdlog::level::debug);
+    const HWND foregroundHwnd = debugEnabled ? GetForegroundWindow() : nullptr;
 
     RefreshInputAcquisitionModeLocked();
 
-    const bool stateChanged =
-        lastTargetHwnd != _state.TargetHwnd || lastInputHwnd != _state.InputHwnd ||
-        lastForegroundHwnd != foregroundHwnd || lastFocused != _state.Focused ||
-        lastMenuVisible != _state.MenuVisible || lastWndProcSubclassed != _state.WndProcSubclassed ||
-        lastExternalTargetProcess != _state.ExternalTargetProcess ||
-        lastHasExplicitInputHwnd != _state.HasExplicitInputHwnd || lastPolledInputActive != _state.PolledInputActive ||
-        lastExternalVirtualMouseActive != _state.ExternalVirtualMouseActive ||
-        lastExternalVirtualMouseAuthoritative != _state.ExternalVirtualMouseAuthoritative ||
-        lastExternalLowLevelMouseHookInstalled != _state.ExternalLowLevelMouseHookInstalled ||
-        lastExternalRawInputSinkRegistered != _state.ExternalRawInputSinkRegistered ||
-        lastAcquisitionMode != _state.AcquisitionMode || lastTargetProcessId != _state.TargetProcessId ||
-        lastInputProcessId != _state.InputProcessId;
+    const bool importantChanged = debugEnabled &&
+        (lastTargetHwnd != _state.TargetHwnd || lastInputHwnd != _state.InputHwnd ||
+         lastForegroundHwnd != foregroundHwnd || lastFocused != _state.Focused ||
+         lastMenuVisible != _state.MenuVisible || lastWndProcSubclassed != _state.WndProcSubclassed ||
+         lastHooksInstalled != _state.HooksInstalled || lastExternalTargetProcess != _state.ExternalTargetProcess ||
+         lastHasExplicitInputHwnd != _state.HasExplicitInputHwnd ||
+         lastExternalVirtualMouseActive != _state.ExternalVirtualMouseActive ||
+         lastExternalVirtualMouseAuthoritative != _state.ExternalVirtualMouseAuthoritative ||
+         lastExternalLowLevelMouseHookInstalled != _state.ExternalLowLevelMouseHookInstalled ||
+         lastExternalRawInputSinkRegistered != _state.ExternalRawInputSinkRegistered ||
+         lastTargetProcessId != _state.TargetProcessId || lastInputProcessId != _state.InputProcessId);
+    const bool modeOrPollChanged = lastAcquisitionMode != _state.AcquisitionMode ||
+                                   lastPolledInputActive != _state.PolledInputActive;
 
 #if OPTIINPUT_VERBOSE_LOGGING
-    const bool shouldLogHealth =
-        stateChanged || (frameIndex % 120) == 0 || (_state.MenuVisible && (frameIndex % 30) == 0);
+    const bool heartbeat = (frameIndex % 120) == 0 || (_state.MenuVisible && (frameIndex % 30) == 0);
 #else
-    const bool shouldLogHealth = stateChanged || (frameIndex % 600) == 0;
+    const bool heartbeat = (frameIndex % 600) == 0;
 #endif
+    const auto health = healthLog.Observe(debugEnabled, debugEnabled ? GetTickCount64() : 0, importantChanged,
+                                          modeOrPollChanged, heartbeat);
 
-    if (shouldLogHealth)
+    if (health.emit)
     {
 #if OPTIINPUT_VERBOSE_LOGGING
+        DWORD foregroundProcessId = 0;
+        const DWORD foregroundThreadId = foregroundHwnd != nullptr
+            ? GetWindowThreadProcessId(foregroundHwnd, &foregroundProcessId) : 0;
+
+        HookCpuTiming::Scope logCpu(HookCpuTiming::Stage::InputHealthDebugLog);
         LOG_DEBUG(
             "{} health frame:{} mode:{} target:{} targetPid:{} input:{} inputPid:{} explicitInput:{} externalTarget:{} "
             "foreground:{} foregroundPid:{} foregroundTid:{} focused:{} menu:{} subclassed:{} hooks:{} recvWnd:{} "
@@ -274,7 +281,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
             "hidCreate:{} hidReadBlock:{} hidReadPass:{} hidIoctlBlock:{} hidIoctlPass:{} "
             "xinput:{} xGetState:{} xGetStateEx:{} xKeystroke:{} xSetState:{} xGetStateBlock:{} xKeyBlock:{} "
             "dinput:{} dinputLegacy:{} di8:{} diCreateA:{} diCreateW:{} diCreateEx:{} diDevA:{} diDevW:{} "
-            "diState:{} diData:{} diKeyboard:{} diMouse:{} diOther:{} diStateBlock:{} diDataBlock:{}",
+            "diState:{} diData:{} diKeyboard:{} diMouse:{} diOther:{} diStateBlock:{} diDataBlock:{} foldedModePoll:{}",
             origin != nullptr ? origin : "?", frameIndex, AcquisitionModeName(_state.AcquisitionMode),
             static_cast<void*>(_state.TargetHwnd), _state.TargetProcessId, static_cast<void*>(_state.InputHwnd),
             _state.InputProcessId, YesNo(_state.HasExplicitInputHwnd), YesNo(_state.ExternalTargetProcess),
@@ -319,11 +326,12 @@ void LogInputHealthSnapshotLocked(const char* origin)
             YesNo(_state.DirectInputGetDeviceStateHookInstalled), YesNo(_state.DirectInputGetDeviceDataHookInstalled),
             YesNo(_state.DirectInputKeyboardDeviceSeen), YesNo(_state.DirectInputMouseDeviceSeen),
             YesNo(_state.DirectInputOtherDeviceSeen), _state.DirectInputGetDeviceStateBlockedCount,
-            _state.DirectInputGetDeviceDataBlockedCount);
+            _state.DirectInputGetDeviceDataBlockedCount, health.foldedModePollChanges);
 #else
+        HookCpuTiming::Scope logCpu(HookCpuTiming::Stage::InputHealthDebugLog);
         LOG_DEBUG("{} health frame:{} mode:{} target:{} input:{} focused:{} menu:{} subclassed:{} hooks:{} "
                   "recvWnd:{} recvQueue:{} recvRaw:{} recvAny:{} polledActive:{} polledUsed:{} rawMouse:{} "
-                  "rawKeyboard:{} trackedHooks:{} xinput:{} dinput:{} hidMouse:{} hidKeyboard:{} hidGamepad:{}",
+                  "rawKeyboard:{} trackedHooks:{} xinput:{} dinput:{} hidMouse:{} hidKeyboard:{} hidGamepad:{} foldedModePoll:{}",
                   origin != nullptr ? origin : "?", frameIndex, AcquisitionModeName(_state.AcquisitionMode),
                   static_cast<void*>(_state.TargetHwnd), static_cast<void*>(_state.InputHwnd), YesNo(_state.Focused),
                   YesNo(_state.MenuVisible), YesNo(_state.WndProcSubclassed), YesNo(_state.HooksInstalled),
@@ -333,7 +341,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
                   YesNo(_state.RawMouseRegistered), YesNo(_state.RawKeyboardRegistered),
                   CountTrackedWindowsHooksLocked(), YesNo(_state.XInputModuleLoaded),
                   YesNo(_state.DirectInputModuleLoaded), YesNo(_state.HidMouseHandleSeen),
-                  YesNo(_state.HidKeyboardHandleSeen), YesNo(_state.HidGamepadHandleSeen));
+                  YesNo(_state.HidKeyboardHandleSeen), YesNo(_state.HidGamepadHandleSeen), health.foldedModePollChanges);
 #endif
     }
 
@@ -368,7 +376,8 @@ void LogInputHealthSnapshotLocked(const char* origin)
         LOG_WARN("menu input was acquired by polling but no window/queue/raw input was observed this frame. "
                  "input:{} foreground:{} focused:{} subclassed:{} polledMouse:{} polledKeyboard:{}. The polling "
                  "fallback is working; verify InputHwnd/message routing only if native message input is expected.",
-                 static_cast<void*>(_state.InputHwnd), static_cast<void*>(foregroundHwnd), YesNo(_state.Focused),
+                 static_cast<void*>(_state.InputHwnd),
+                 static_cast<void*>(debugEnabled ? foregroundHwnd : GetForegroundWindow()), YesNo(_state.Focused),
                  YesNo(_state.WndProcSubclassed), YesNo(_state.PolledMouseUsedThisFrame),
                  YesNo(_state.PolledKeyboardUsedThisFrame));
     }
@@ -380,6 +389,7 @@ void LogInputHealthSnapshotLocked(const char* origin)
     lastExternalRawInputSinkRegistered = _state.ExternalRawInputSinkRegistered;
     lastMenuVisible = _state.MenuVisible;
     lastWndProcSubclassed = _state.WndProcSubclassed;
+    lastHooksInstalled = _state.HooksInstalled;
     lastExternalTargetProcess = _state.ExternalTargetProcess;
     lastHasExplicitInputHwnd = _state.HasExplicitInputHwnd;
     lastPolledInputActive = _state.PolledInputActive;
@@ -1245,8 +1255,7 @@ static void BeginFrameLocked(HWND targetHwnd, HWND inputHwnd, bool hasInputHwnd,
         SetInputWindow(inputHwnd, _state.UseWndProcSubclass, true);
 
     ValidateTargetWindowLocked();
-    ValidateInputWindowLocked();
-    ValidateWindowSubclassLocked();
+    ValidateInputWindowAndSubclassLocked();
 
     UpdateFocusState(_state.TargetHwnd);
     EnsureExternalRawInputSinkLocked();
@@ -1519,6 +1528,9 @@ KeyboardFrame CaptureKeyboardFrame()
     out.owner = _state.TargetHwnd; out.focused = _state.Focused;
     out.valid = out.owner != nullptr;
     for (unsigned i = 0; i < out.down.size(); ++i) out.down[i] = _state.Keys[i].Down;
+    constexpr int mouseKeys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+    for (std::size_t button = 0; button < std::size(mouseKeys); ++button)
+        out.down[mouseKeys[button]] = _state.MouseButtons[button].Down;
     return out;
 }
 

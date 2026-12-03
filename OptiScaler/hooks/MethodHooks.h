@@ -10,20 +10,47 @@ template<class Function, size_t Capacity = 8> class MethodHooks final {
     std::array<Own::Slot, Capacity> slots;
 public:
     static constexpr size_t capacity = Capacity;
+    template<class Observer = void>
     class Call final {
         Own::Slot* slot = nullptr;
         Function original = nullptr;
+        template<bool Entering, class Work> static void RunObserved(Work work) noexcept {
+            if constexpr (requires { typename Observer::MethodReaderLockSample; }) {
+                typename Observer::MethodReaderLockSample sample(Entering);
+                work(sample);
+            }
+            else {
+                struct NoSample { void Acquired() noexcept {} } sample;
+                work(sample);
+            }
+        }
     public:
         explicit Call(Own::Slot& value) noexcept : slot(&value) {
-            std::lock_guard lock(Own::PublicationMutex);
-            original = Own::Original<Function>(value); ++value.readers;
+            RunObserved<true>([&](auto& sample) noexcept {
+                const auto prev = value.readers.fetch_add(1, std::memory_order_acquire);
+                if ((prev & Own::Slot::BusyBit) == 0) {
+                    original = reinterpret_cast<Function>(value.publishedOriginal.load(std::memory_order_acquire));
+                    sample.Acquired();
+                    return;
+                }
+                value.readers.fetch_sub(1, std::memory_order_release);
+                std::lock_guard lock(Own::PublicationMutex);
+                sample.Acquired();
+                original = reinterpret_cast<Function>(value.publishedOriginal.load(std::memory_order_acquire));
+                value.readers.fetch_add(1, std::memory_order_acquire);
+            });
         }
-        ~Call() { std::lock_guard lock(Own::PublicationMutex); --slot->readers; }
+        ~Call() {
+            RunObserved<false>([&](auto& sample) noexcept {
+                slot->readers.fetch_sub(1, std::memory_order_release);
+                sample.Acquired();
+            });
+        }
         Call(const Call&) = delete;
         Call& operator=(const Call&) = delete;
         Function Get() const noexcept { return original; }
     };
-    Call Acquire(size_t index) noexcept { return Call(slots[index]); }
+    template<class Observer = void> Call<Observer> Acquire(size_t index) noexcept { return Call<Observer>(slots[index]); }
     Function Original(size_t index) noexcept {
         std::lock_guard lock(Own::PublicationMutex);
         return Own::Original<Function>(slots[index]);

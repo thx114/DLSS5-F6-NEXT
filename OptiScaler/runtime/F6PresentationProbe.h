@@ -22,7 +22,10 @@ struct Sample
 };
 using Observe = void (WINAPI*)(const Sample*);
 using Install = void (WINAPI*)(Observe);
+enum class StarRailFault : uint32_t { Capability, RetainedOff, ReleaseOff, TeardownOff };
+using InjectStarRailFault = BOOL (WINAPI*)(StarRailFault, uint64_t);
 #if defined(F6_PRESENTATION_PROBE)
 inline Observe observer = nullptr;
+inline InjectStarRailFault starRailFault = nullptr;
 #endif
 }

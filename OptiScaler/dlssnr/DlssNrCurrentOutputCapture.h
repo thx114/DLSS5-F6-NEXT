@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DlssNrCurrentOutputImage.h"
+#include "NrSceneEvidence.h"
 #include <shaders/dlssnr/DlssNr_SubmissionLifetime.h>
 #include <windows.h>
 #include <d3d12.h>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <iomanip>
 
@@ -63,11 +65,16 @@ inline bool FormatInfo(DXGI_FORMAT format, ImageInfo& image)
     }
 }
 
-// One request, one immutable readback, one worker, no request queue. Source/list/
-// allocator/queue references survive through physical completion and the end of
-// their recording generation. Never call Map on a discarded/replayed recording.
+// One request and worker, no request queue. Every sample owns an immutable
+// readback until both physical completion and the end of its recording generation.
+// Never call Map on a discarded or replayed recording.
 class Capture
 {
+    static constexpr size_t Mode101BurstSamples = 4;
+    static constexpr auto Mode101BurstWindow = std::chrono::milliseconds(2000);
+    static_assert(Mode101BurstSamples * Mode101Evidence::RoiReadbackLimit <= 13ull * 1024 * 1024);
+    enum class BurstResult { Pending, Saved, RecordingRejected, WriteFailed, Shutdown };
+
     struct Job
     {
         std::filesystem::path directory;
@@ -83,19 +90,40 @@ class Capture
         D3D12_RESOURCE_DESC sourceDesc {};
         ImageInfo image;
         Metadata metadata;
+        std::unique_ptr<Mode101Evidence> mode101;
+        const char* mode101PendingReason = "no eligible mode 101 source arrived";
+        bool mode101Requested = false;
         uint64_t readbackBytes = 0, target = 0;
         unsigned x = 0, y = 0;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         bool recorded = false, submitted = false, closed = false, invalid = false;
         bool unknown = false, cancelled = false, terminalReported = false;
         bool encoding = false, owned = false, gpuRetired = false;
+        size_t watchSlot = 0;
+        BurstResult burstResult = BurstResult::Pending;
+        Mode101Stamp burstStamp {};
         // Diagnostic identities only; never dereferenced after owner retirement.
         uintptr_t sourceIdentity = 0, queueIdentity = 0, commandListIdentity = 0;
+    };
+    struct Burst
+    {
+        std::filesystem::path directory;
+        std::chrono::steady_clock::time_point deadline;
+        std::array<Job, Mode101BurstSamples> samples;
+        std::array<BridgeSourceObservation, 64> bridgeObservations{};
+        size_t observedBridges = 0;
+        size_t count = 0;
+        const char* termination = nullptr;
+        const char* lastUnavailable = "no eligible mode 101 source arrived";
+        D3D12_RESOURCE_DESC sourceDesc {};
     };
     std::mutex mutex_;
     std::condition_variable changed_;
     std::shared_ptr<Job> job_;
-    std::atomic<ID3D12CommandList*> watched_ { nullptr };
+    std::shared_ptr<Burst> burst_;
+    std::array<std::atomic<ID3D12CommandList*>, Mode101BurstSamples + 1> watched_ {};
+    std::atomic<unsigned> watchedSlots_ { 0 };
+    std::atomic<bool> mode101Pending_ { false };
     Status status_;
     uint64_t requestSequence_ = 0;
     bool shuttingDown_ = false;
@@ -128,6 +156,43 @@ class Capture
     }
     HMODULE workerModule_ = nullptr;
 
+    bool BusyLocked() const { return bool(job_ || burst_); }
+
+    void WatchLocked(size_t slot, ID3D12CommandList* list)
+    {
+        watched_[slot].store(list);
+        const unsigned bit = 1u << slot;
+        if (list) watchedSlots_.fetch_or(bit);
+        else watchedSlots_.fetch_and(~bit);
+    }
+
+    template <class Visit>
+    void ForRecordedJobsLocked(Visit visit)
+    {
+        if (job_ && job_->recorded) visit(*job_);
+        if (burst_)
+            for (size_t index = 0; index < burst_->count; ++index) visit(burst_->samples[index]);
+    }
+
+    void StopBurstLocked(Burst& burst, const char* termination)
+    {
+        if (burst.termination) return;
+        burst.termination = termination;
+        mode101Pending_.store(false);
+        changed_.notify_all();
+    }
+
+    static bool SameBurstSource(const Mode101Stamp& origin, const Mode101Stamp& stamp,
+                                const D3D12_RESOURCE_DESC& first, const D3D12_RESOURCE_DESC& desc)
+    {
+        return origin.dx11Bridge == stamp.dx11Bridge && origin.swapchain == stamp.swapchain &&
+            origin.generation == stamp.generation && origin.feature == stamp.feature && origin.context == stamp.context &&
+            origin.guideEpoch == stamp.guideEpoch && origin.configuration == stamp.configuration &&
+            origin.backbufferFormat == stamp.backbufferFormat && origin.workingEncoding == stamp.workingEncoding &&
+            origin.sourceEncoding == stamp.sourceEncoding && origin.producerQueue == stamp.producerQueue &&
+            first.Width == desc.Width && first.Height == desc.Height && first.Format == desc.Format;
+    }
+
 
     // Called with mutex_, both by the worker and by resize admission. Closure
     // and exact last-submit completion are separate requirements. Cancellation,
@@ -152,9 +217,10 @@ class Capture
         // Keep the readback for CPU Map, but drop every source/list/allocator
         // owner before encoding or IO. Numeric metadata was captured earlier.
         job.commands.Reset(); job.allocator.Reset(); job.source.Reset();
+        if (job.mode101) job.mode101->ReleaseSources();
         job.queue.Reset(); job.use.reset();
         job.gpuRetired = true;
-        watched_.store(nullptr);
+        WatchLocked(job.watchSlot, nullptr);
         return true;
     }
 
@@ -170,7 +236,10 @@ class Capture
         // notifies a borrowed capture; only then can its exact fence retire it.
         // Fail without waiting if recording/worker has this short metadata lock.
         std::unique_lock lock(mutex_, std::try_to_lock);
-        return lock.owns_lock() && (!job_ || !job_->recorded || RetireGpuLocked(*job_));
+        if (!lock) return false;
+        bool ready = true;
+        ForRecordedJobsLocked([&](Job& job) { if (!RetireGpuLocked(job)) ready = false; });
+        return ready;
     }
     void EndResize() { admission_.store(0); }
 
@@ -182,14 +251,16 @@ class Capture
             std::lock_guard lock(mutex_);
             // Exception must never drop a still executable readback/list. Keep
             // the bounded job parked; Shutdown cannot destroy this singleton.
-            if (job_) job_->invalid = true;
-            Say(std::string("Capture failed: ") + error.what() + "; resources retained if necessary", true, bool(job_));
+            ForRecordedJobsLocked([](Job& job) { job.invalid = true; });
+            if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+            Say(std::string("Capture failed: ") + error.what() + "; resources retained if necessary", true, BusyLocked());
         }
         catch (...)
         {
             std::lock_guard lock(mutex_);
-            if (job_) job_->invalid = true;
-            Say("Capture failed; bounded resources retained for safety", true, bool(job_));
+            ForRecordedJobsLocked([](Job& job) { job.invalid = true; });
+            if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+            Say("Capture failed; bounded resources retained for safety", true, BusyLocked());
         }
     }
 
@@ -243,10 +314,155 @@ class Capture
         meta.close();
     }
 
+    static std::string BurstSampleDirectory(const Job& job)
+    {
+        return "frame-" + std::to_string(job.burstStamp.ordinal) + "-slot-" + std::to_string(job.watchSlot - 1);
+    }
+
+    static const char* BurstResultText(BurstResult result)
+    {
+        switch (result)
+        {
+        case BurstResult::Saved: return "saved";
+        case BurstResult::RecordingRejected: return "recording-rejected";
+        case BurstResult::WriteFailed: return "write-failed";
+        case BurstResult::Shutdown: return "shutdown";
+        default: return "pending";
+        }
+    }
+
+    static void WriteBurstManifest(const Burst& burst)
+    {
+        std::filesystem::create_directories(burst.directory);
+        std::ofstream meta(burst.directory / "burst.tmp", std::ios::binary);
+        meta.exceptions(std::ios::badbit | std::ios::failbit);
+        meta << "{\"schema\":\"f6.nr-mode101-burst.v1\",\"pid\":" << GetCurrentProcessId()
+             << ",\"requestedSamples\":" << Mode101BurstSamples << ",\"windowMs\":" << Mode101BurstWindow.count()
+             << ",\"termination\":\"" << burst.termination << "\",\"leadingAndTrailingCoverageKnown\":false,\"observedSamples\":[";
+        for (size_t index = 0; index < burst.count; ++index)
+        {
+            const auto& job = burst.samples[index];
+            meta << (index ? "," : "") << "{\"slot\":" << index << ",\"ordinal\":" << job.burstStamp.ordinal
+                 << ",\"previousOrdinal\":" << job.burstStamp.previousOrdinal
+                 << ",\"status\":\"" << BurstResultText(job.burstResult) << "\",\"directory\":";
+            if (job.burstResult == BurstResult::Saved) meta << '"' << BurstSampleDirectory(job) << '"';
+            else meta << "null";
+            meta << '}';
+        }
+        meta << "],\"ordinalGaps\":[";
+        bool haveGap = false;
+        for (size_t index = 1; index < burst.count; ++index)
+        {
+            const auto preceding = burst.samples[index - 1].burstStamp.ordinal;
+            const auto current = burst.samples[index].burstStamp.ordinal;
+            if (current - preceding > 1)
+            {
+                meta << (haveGap ? "," : "") << "{\"first\":" << preceding + 1 << ",\"last\":" << current - 1 << '}';
+                haveGap = true;
+            }
+        }
+        meta << "],\"bridgeSourceObservationsBestEffort\":[";
+        for (size_t index = 0; index < burst.observedBridges; ++index)
+        {
+            const auto& source = burst.bridgeObservations[index];
+            meta << (index ? "," : "") << "{\"ordinal\":" << source.ordinal << ",\"endpointUs\":" << source.endpointUs
+                 << ",\"owner\":" << source.owner << ",\"modelStage\":\"" << source.modelStage << "\",\"exactPicture\":" << source.exactPicture
+                 << ",\"requestedFb16\":" << source.requestedFb16 << ",\"guideReady\":" << source.guideReady
+                 << ",\"finishedResult\":" << source.result << ",\"finishedReason\":" << source.reason << '}';
+        }
+        meta << "]}";
+        meta.close();
+        std::filesystem::rename(burst.directory / "burst.tmp", burst.directory / "burst.json");
+    }
+
+    void RunBurst(Burst& burst)
+    {
+        size_t saved = 0;
+        for (;;)
+        {
+            Job* writeJob = nullptr;
+            {
+                std::unique_lock lock(mutex_);
+                const auto now = std::chrono::steady_clock::now();
+                if (shuttingDown_) StopBurstLocked(burst, "shutdown");
+                else if (!burst.termination && now >= burst.deadline) StopBurstLocked(burst, "window-expired");
+                bool pending = false;
+                for (size_t index = 0; index < burst.count; ++index)
+                {
+                    auto& job = burst.samples[index];
+                    if (job.burstResult != BurstResult::Pending) continue;
+                    if (!job.gpuRetired && now - job.requested > std::chrono::seconds(10) && !job.terminalReported)
+                    {
+                        job.invalid = job.terminalReported = true;
+                        StopBurstLocked(burst, "capture-rejected");
+                        Say("Mode 101 burst timed out; readback retained until actual retirement (busy)", true, true);
+                    }
+                    if (!RetireGpuLocked(job))
+                    {
+                        pending = true;
+                        continue;
+                    }
+                    if (job.invalid || job.cancelled || shuttingDown_)
+                    {
+                        job.burstResult = shuttingDown_ ? BurstResult::Shutdown : BurstResult::RecordingRejected;
+                        job.mode101.reset();
+                        StopBurstLocked(burst, "capture-rejected");
+                        continue;
+                    }
+                    writeJob = &job;
+                    break;
+                }
+                if (!writeJob)
+                {
+                    if (burst.termination && !pending) break;
+                    changed_.wait_for(lock, std::chrono::milliseconds(50));
+                    continue;
+                }
+            }
+            auto result = BurstResult::Saved;
+            try
+            {
+                auto& job = *writeJob;
+                job.mode101->Write(burst.directory / BurstSampleDirectory(job), job.queueIdentity, job.commandListIdentity,
+                    reinterpret_cast<uintptr_t>(job.fence.Get()), job.target, job.fence->GetCompletedValue());
+                ++saved;
+            }
+            catch (...) { result = BurstResult::WriteFailed; }
+            {
+                std::lock_guard lock(mutex_);
+                writeJob->mode101.reset();
+                writeJob->burstResult = result;
+                if (result == BurstResult::WriteFailed) StopBurstLocked(burst, "capture-rejected");
+            }
+        }
+        std::string failure;
+        try { WriteBurstManifest(burst); }
+        catch (const std::exception& error) { failure = error.what(); }
+        catch (...) { failure = "Unknown burst manifest IO failure"; }
+        {
+            std::lock_guard lock(mutex_);
+            const auto directory = PathText(burst.directory);
+            if (!failure.empty()) Say("Mode 101 burst failed: " + failure, true, false, directory);
+            else if (!saved) Say(std::string("Mode 101 burst saved no samples: ") + burst.termination + "; " + burst.lastUnavailable,
+                true, false, directory);
+            else
+            {
+                bool gaps = false;
+                for (size_t index = 1; index < burst.count; ++index)
+                    gaps |= burst.samples[index].burstStamp.ordinal - burst.samples[index - 1].burstStamp.ordinal > 1;
+                Say("Mode 101 burst saved " + std::to_string(saved) + "/" + std::to_string(Mode101BurstSamples) +
+                    " ROI samples" + (gaps ? "; source ordinal gaps in manifest" : ""), saved != Mode101BurstSamples, false, directory);
+            }
+            burst_.reset();
+        }
+    }
+
     void Run()
     {
         std::shared_ptr<Job> job;
-        { std::lock_guard lock(mutex_); job = job_; }
+        std::shared_ptr<Burst> burst;
+        { std::lock_guard lock(mutex_); job = job_; burst = burst_; }
+        if (burst) { RunBurst(*burst); return; }
         if (!job) return;
         HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         bool eventRegistered = false;
@@ -256,9 +472,14 @@ class Capture
             const auto age = std::chrono::steady_clock::now() - job->requested;
             if (!job->recorded && (job->cancelled || age > std::chrono::seconds(2)))
             {
-                if (!job->terminalReported) Say("Capture not available: no current eligible output within 2 seconds", true, false);
+                if (!job->terminalReported)
+                {
+                    if (job->mode101Requested)
+                        Say(std::string("Mode 101 capture unavailable within 2 seconds: ") + job->mode101PendingReason, true, false);
+                    else Say("Capture not available: no current eligible output within 2 seconds", true, false);
+                }
                 else { ++status_.revision; status_.busy = false; }
-                watched_.store(nullptr); job_.reset(); lock.unlock(); if (event) CloseHandle(event); return;
+                mode101Pending_.store(false); WatchLocked(job->watchSlot, nullptr); job_.reset(); lock.unlock(); if (event) CloseHandle(event); return;
             }
             if (job->recorded && !job->gpuRetired && age > std::chrono::seconds(10) && !job->terminalReported)
             {
@@ -295,6 +516,11 @@ class Capture
         {
             try
             {
+                if (job->mode101)
+                    job->mode101->Write(job->directory, job->queueIdentity, job->commandListIdentity,
+                        reinterpret_cast<uintptr_t>(job->fence.Get()), job->target, job->fence->GetCompletedValue());
+                else
+                {
                 const size_t rowBytes = size_t(job->image.width) * job->image.bytesPerPixel;
                 std::vector<uint8_t> tight(rowBytes * job->image.height);
                 void* mapped = nullptr;
@@ -315,6 +541,7 @@ class Capture
                 testWritePaused_.store(false);
 #endif
                 Write(*job, tight);
+                }
             }
             catch (const std::exception& error) { failure = error.what(); }
             catch (...) { failure = "Unknown encoder/IO failure"; }
@@ -324,7 +551,7 @@ class Capture
             if (write && failure.empty()) Say("Capture saved", false, false, PathText(job->directory));
             else if (!failure.empty()) Say("Capture failed: " + failure, true, false, PathText(job->directory));
             else Say("Capture cancelled/rejected; no image saved", true, false);
-            watched_.store(nullptr); job_.reset();
+            WatchLocked(job->watchSlot, nullptr); job_.reset();
         }
     }
 
@@ -375,7 +602,9 @@ public:
     bool HasGpuOwnersForTest()
     {
         std::lock_guard lock(mutex_);
-        return job_ && (job_->source || job_->commands || job_->allocator || job_->queue);
+        bool owners = false;
+        ForRecordedJobsLocked([&](Job& job) { owners |= bool(job.source || job.commands || job.allocator || job.queue); });
+        return owners;
     }
 #endif
     // Deliberately process-lifetime: C++ static destruction cannot release unknown
@@ -385,12 +614,12 @@ public:
     bool Requested()
     {
         std::lock_guard lock(mutex_);
-        return job_ && !job_->recorded && !job_->cancelled && !shuttingDown_;
+        return job_ && !job_->mode101Requested && !job_->recorded && !job_->cancelled && !shuttingDown_;
     }
     void Unavailable(const char* reason)
     {
         std::lock_guard lock(mutex_);
-        if (job_) { Say("Capture busy: previous request still owns its resources", false, true); return; }
+        if (BusyLocked()) { Say("Capture busy: previous request still owns its resources", false, true); return; }
         Say(std::string("Capture not available: ") + reason, true, false);
     }
     void RejectPending(const char* reason)
@@ -403,29 +632,165 @@ public:
             changed_.notify_all();
         }
     }
-    void Request(const std::filesystem::path& root)
+    void Request(const std::filesystem::path& root, bool mode101 = false) { RequestCapture(root, mode101, false); }
+    void RequestMode101Burst(const std::filesystem::path& root) { RequestCapture(root, true, true); }
+
+private:
+    void RequestCapture(const std::filesystem::path& root, bool mode101, bool burst)
     {
         std::lock_guard lock(mutex_);
-        if (job_) { Say("Capture busy: previous request still owns its resources", false, true); return; }
+        if (BusyLocked()) { Say("Capture busy: previous request still owns its resources", false, true); return; }
         if (shuttingDown_) { Say("Capture not available during teardown", true, false); return; }
-        auto job = std::make_shared<Job>();
         SYSTEMTIME utc {}; GetSystemTime(&utc);
         std::wostringstream name;
         name << std::setfill(L'0') << std::setw(4) << utc.wYear << std::setw(2) << utc.wMonth
              << std::setw(2) << utc.wDay << L'-' << std::setw(2) << utc.wHour << std::setw(2) << utc.wMinute
              << std::setw(2) << utc.wSecond << L'-' << std::setw(3) << utc.wMilliseconds
              << L"Z-pid" << GetCurrentProcessId() << L'-' << ++requestSequence_;
-        job->directory = root / name.str();
+        const auto directory = root / name.str();
+        auto job = burst ? nullptr : std::make_shared<Job>();
+        auto batch = burst ? std::make_shared<Burst>() : nullptr;
+        if (batch)
+        {
+            batch->directory = directory;
+            batch->deadline = std::chrono::steady_clock::now() + Mode101BurstWindow;
+        }
+        else
+        {
+            job->directory = directory;
+            job->mode101Requested = mode101;
+        }
         HMODULE module = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&WorkerEntry), &module))
         { Say("Capture failed: could not retain encoder module", true, false); return; }
-        workerModule_ = module; job_ = job;
+        workerModule_ = module; job_ = std::move(job); burst_ = std::move(batch);
         HANDLE worker = CreateThread(nullptr, 0, &WorkerEntry, this, 0, nullptr);
         if (!worker)
-        { job_.reset(); FreeLibrary(module); Say("Capture failed: worker could not start", true, false); return; }
+        { job_.reset(); burst_.reset(); FreeLibrary(module); Say("Capture failed: worker could not start", true, false); return; }
         CloseHandle(worker);
-        Say("Capture requested: next current output", false, true, PathText(job->directory));
+        mode101Pending_.store(mode101);
+        Say(burst ? "Capture requested: up to four authenticated mode 101 ROI samples, before writeback" :
+            mode101 ? "Capture requested: next authenticated mode 101 stages, before writeback" :
+            "Capture requested: next current output", false, true, PathText(directory));
+    }
+
+public:
+    bool Mode101Requested() const { return mode101Pending_.load(std::memory_order_relaxed); }
+    void ObserveGenshinSource(const BridgeSourceObservation& source)
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock || !burst_ || burst_->termination || burst_->observedBridges >= burst_->bridgeObservations.size()) return;
+        const auto start = std::chrono::duration_cast<std::chrono::microseconds>(
+            (burst_->deadline - Mode101BurstWindow).time_since_epoch()).count();
+        if (source.endpointUs < uint64_t(start) || std::chrono::steady_clock::now() >= burst_->deadline) return;
+        burst_->bridgeObservations[burst_->observedBridges++] = source;
+    }
+    void Mode101NotReady(const char* reason)
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock) return;
+        if (burst_ && !burst_->termination) burst_->lastUnavailable = reason;
+        else if (job_ && job_->mode101Requested && !job_->recorded) job_->mode101PendingReason = reason;
+    }
+    template<class Writeback = bool(*)()>
+    bool RecordMode101(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12CommandQueue* queue,
+                       const DlssNrGpuLifetime::Use& use, const Mode101Stamp& stamp,
+                       const Mode101Evidence::Sources& sources, ID3D12Resource* postCopyTarget = nullptr,
+                       Writeback writeback = [] { return false; })
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock || shuttingDown_) return false;
+        auto* burst = burst_.get();
+        if (burst && (burst->termination || burst->count == Mode101BurstSamples)) return false;
+        auto* job = burst ? &burst->samples[burst->count] : job_.get();
+        if (!job || (!burst && !job->mode101Requested) || job->recorded || job->cancelled) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (burst && now >= burst->deadline)
+        {
+            StopBurstLocked(*burst, "window-expired");
+            return false;
+        }
+        auto& unavailable = burst ? burst->lastUnavailable : job->mode101PendingReason;
+        if (!stamp.Valid() || (burst && postCopyTarget &&
+            reinterpret_cast<uintptr_t>(static_cast<IUnknown*>(postCopyTarget)) != stamp.backbuffer))
+        {
+            unavailable = "incomplete or nonadjacent source identity";
+            return false;
+        }
+        ComPtr<ID3D12Device> listDevice, queueDevice;
+        if (admission_.load()!=1 || !list || !queue || !device || !use || use->listOwner.Get()!=list ||
+            use->closed || use->submitted || use->quarantined || list->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            FAILED(list->GetDevice(IID_PPV_ARGS(&listDevice))) || listDevice.Get()!=device ||
+            FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get()!=device)
+        {
+            unavailable = "missing exact DIRECT recording or queue ownership";
+            return false;
+        }
+        D3D12_RESOURCE_DESC sourceDesc {};
+        if (burst)
+        {
+            if (!sources[0]) { unavailable = "raw source unavailable"; return false; }
+            sourceDesc = sources[0]->GetDesc();
+            if (burst->count)
+            {
+                const auto& origin = burst->samples.front();
+                if (!SameBurstSource(origin.burstStamp, stamp, burst->sourceDesc, sourceDesc) ||
+                    origin.queueIdentity != reinterpret_cast<uintptr_t>(queue) || origin.device.Get() != device)
+                {
+                    unavailable = "mode 101 source owner, configuration or layout changed";
+                    StopBurstLocked(*burst, "source-changed");
+                    return false;
+                }
+                const auto& prior = burst->samples[burst->count - 1];
+                if (stamp.ordinal <= prior.burstStamp.ordinal)
+                {
+                    unavailable = "duplicate or out-of-order mode 101 source ordinal";
+                    return false;
+                }
+                if (Watches(list))
+                {
+                    unavailable = "mode 101 recording generation already watched";
+                    return false;
+                }
+            }
+        }
+        auto evidence = std::unique_ptr<Mode101Evidence>(new (std::nothrow) Mode101Evidence);
+        if (!evidence || !evidence->Prepare(device, sources, burst != nullptr, burst ? postCopyTarget : nullptr) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&job->fence))))
+        {
+            unavailable = "unsupported colour/guide layout, readback budget or allocation";
+            if (burst) StopBurstLocked(*burst, "capture-rejected");
+            else
+            {
+                mode101Pending_.store(false); job->cancelled = job->terminalReported = true;
+                Say(std::string("Mode 101 capture unavailable: ") + unavailable, true, true);
+            }
+            changed_.notify_all(); return false;
+        }
+        evidence->stamp = stamp; job->mode101 = std::move(evidence); job->commands = list;
+        job->queue = queue; job->use = use; job->device = device;
+        job->commandListIdentity = reinterpret_cast<uintptr_t>(list); job->queueIdentity = reinterpret_cast<uintptr_t>(queue);
+        for (size_t index = 0; index < Mode101Evidence::names.size(); ++index) job->mode101->Copy(list, index);
+        if (burst && postCopyTarget)
+        {
+            constexpr auto index = Mode101Evidence::PostCopyTargetIndex;
+            if (writeback()) job->mode101->Copy(list, index);
+            else job->mode101->planes[index] = {};
+        }
+        job->mode101->recorded = job->recorded = true;
+        if (burst)
+        {
+            job->requested = now;
+            job->burstStamp = stamp;
+            if (!burst->count) burst->sourceDesc = sourceDesc;
+            job->watchSlot = ++burst->count;
+            if (burst->count == Mode101BurstSamples) StopBurstLocked(*burst, "sample-limit");
+        }
+        else mode101Pending_.store(false);
+        WatchLocked(job->watchSlot, list);
+        changed_.notify_all(); return true;
     }
 
     // Called under the product NR mutex. All preflight/allocation succeeds before
@@ -438,7 +803,7 @@ public:
     {
         std::lock_guard lock(mutex_);
         auto job = job_;
-        if (!job || job->recorded || job->cancelled || shuttingDown_ || admission_.load() == 2 || deferEndpoint) return false;
+        if (!job || job->mode101Requested || job->recorded || job->cancelled || shuttingDown_ || admission_.load() == 2 || deferEndpoint) return false;
         const auto reject = [&](const char* why) {
             job->cancelled = true; job->terminalReported = true;
             Say(std::string("Capture not available: ") + why, true, true); changed_.notify_all(); return false;
@@ -497,48 +862,68 @@ public:
         if (state != D3D12_RESOURCE_STATE_COPY_SOURCE)
         { std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter); commands->ResourceBarrier(1, &barrier); }
         job->recorded = true;
-        watched_.store(job->commands.Get());
+        WatchLocked(job->watchSlot, job->commands.Get());
         Say("Capture recorded: waiting for actual submit and recording closure", false, true, PathText(job->directory));
         changed_.notify_all(); return true;
     }
 
     bool Watches(ID3D12CommandList* list)
     {
-        return list && watched_.load() == list;
+        if (!list) return false;
+        unsigned active = watchedSlots_.load();
+        for (size_t index = 0; active; ++index, active >>= 1)
+            if ((active & 1u) && watched_[index].load() == list) return true;
+        return false;
     }
     void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
     {
         std::lock_guard lock(mutex_);
-        auto job = job_;
-        if (!job || !job->recorded || job->closed || !queue || !lists) return;
-        for (UINT i = 0; i < count; ++i)
-        {
-            if (lists[i] != job->commands.Get()) continue;
-            if (job->submitted) { job->invalid = true; Say("Capture rejected: repeated command-list execution", true, true); }
-            job->submitted = true;
-            ComPtr<ID3D12Device> queueDevice;
-            if ((job->queue && job->queue.Get() != queue) || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-                FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get() != job->device.Get())
+        if (!queue || !lists) return;
+        ForRecordedJobsLocked([&](Job& job) {
+            if (job.closed || job.gpuRetired) return;
+            for (UINT index = 0; index < count; ++index)
             {
-                job->invalid = job->unknown = true;
-                Say("Capture rejected: queue/device mismatch; bounded readback quarantined", true, true);
-                continue;
+                if (lists[index] != job.commands.Get()) continue;
+                if (job.submitted)
+                {
+                    job.invalid = true;
+                    if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+                    Say("Capture rejected: repeated command-list execution", true, true);
+                }
+                job.submitted = true;
+                ComPtr<ID3D12Device> queueDevice;
+                if ((job.queue && job.queue.Get() != queue) || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
+                    FAILED(queue->GetDevice(IID_PPV_ARGS(&queueDevice))) || queueDevice.Get() != job.device.Get())
+                {
+                    job.invalid = job.unknown = true;
+                    if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+                    Say("Capture rejected: queue/device mismatch; bounded readback quarantined", true, true);
+                    continue;
+                }
+                job.queue = queue; job.queueIdentity = reinterpret_cast<uintptr_t>(queue);
+                if (FAILED(queue->Signal(job.fence.Get(), ++job.target)))
+                {
+                    job.invalid = job.unknown = true;
+                    if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+                    Say("Capture failed: queue Signal failed; bounded readback quarantined", true, true);
+                }
             }
-            job->queue = queue; job->queueIdentity = reinterpret_cast<uintptr_t>(queue);
-            if (FAILED(queue->Signal(job->fence.Get(), ++job->target)))
-            {
-                job->invalid = job->unknown = true;
-                Say("Capture failed: queue Signal failed; bounded readback quarantined", true, true);
-            }
-        }
+        });
         changed_.notify_all();
     }
     void Reset(ID3D12CommandList* list)
     {
         std::lock_guard lock(mutex_);
-        if (!job_ || !job_->recorded || job_->commands.Get() != list || job_->closed) return;
-        job_->closed = true; if (!job_->submitted) job_->invalid = true;
-        watched_.store(nullptr);
+        ForRecordedJobsLocked([&](Job& job) {
+            if (job.commands.Get() != list || job.closed || job.gpuRetired) return;
+            job.closed = true;
+            if (!job.submitted)
+            {
+                job.invalid = true;
+                if (burst_) StopBurstLocked(*burst_, "capture-rejected");
+            }
+            WatchLocked(job.watchSlot, nullptr);
+        });
         changed_.notify_all();
     }
     // A private, never-exposed list can be sealed by its creator immediately
@@ -547,20 +932,21 @@ public:
     {
         std::lock_guard lock(mutex_);
         if (job_ && job_->commands.Get() == list && job_->owned && job_->submitted && !job_->closed)
-        { job_->closed = true; watched_.store(nullptr); changed_.notify_all(); }
+        { job_->closed = true; WatchLocked(job_->watchSlot, nullptr); changed_.notify_all(); }
     }
     void CancelOwnedRecording(ID3D12CommandList* list)
     {
         std::lock_guard lock(mutex_);
         if (job_ && job_->commands.Get() == list && job_->owned && !job_->submitted)
-        { job_->closed = job_->invalid = job_->cancelled = true; watched_.store(nullptr); changed_.notify_all(); }
+        { job_->closed = job_->invalid = job_->cancelled = true; WatchLocked(job_->watchSlot, nullptr); changed_.notify_all(); }
     }
     void Shutdown()
     {
         std::lock_guard lock(mutex_); shuttingDown_ = true;
-        if (job_)
+        if (BusyLocked())
         {
-            job_->cancelled = true;
+            if (job_) job_->cancelled = true;
+            if (burst_) StopBurstLocked(*burst_, "shutdown");
             Say("Capture cancelled during teardown; physical ownership retained", true, true);
         }
         changed_.notify_all(); // no join/wait, no premature GPU release

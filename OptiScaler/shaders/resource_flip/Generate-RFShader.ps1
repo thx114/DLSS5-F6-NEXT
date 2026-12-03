@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string]$Dxc = (Join-Path $PSScriptRoot '../shader_tools/dxc.exe'),
+    [string]$Dxc,
     [switch]$CheckOnly
 )
 
@@ -41,6 +41,7 @@ if ($CheckOnly) {
     return
 }
 
+$dxc = (& (Join-Path $PSScriptRoot '../shader_tools/Resolve-Dxc.ps1') -Dxc $Dxc).Dxc
 $temporary = Join-Path $PSScriptRoot ('precompiled/.rf-' + [Guid]::NewGuid().ToString('N') + '.cso')
 try {
     & $Dxc -T cs_6_0 -E CSMain -O3 -Ges -WX -Fo $temporary $sourcePath

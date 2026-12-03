@@ -10,6 +10,9 @@
 #define LOG_WARN(...) ((void)0)
 #endif
 #include "HoYoShade.h"
+#include "HoYoShadeExternalState.h"
+#include "HoYoShadeExternalIdentity.h"
+#include "HoYoShadePreviewCadence.h"
 #include "HoYoShadeApi.h"
 #include "HoYoShadeColorContract.h"
 #include "HoYoShadeBeforeSrInput.h"
@@ -18,11 +21,15 @@
 #include <resource_tracking/DrawObservation_Dx11.h>
 #include "HoYoShadeOwnedRuntime.h"
 #include "HoYoShadeReporting.h"
+#include "HoYoShadeGpuTiming.h"
+#include "HoYoShadeFilterTiming.h"
+#include <runtime/PipelineTiming.h>
 #include "HoYoShadeDeviceValidation.h"
 #include "HoYoShadeAssociationDiagnostics.h"
 #include "HoYoShadeNaturalAssociation.h"
 #include <cstdio>
 #include "HoYoShadeSelection.h"
+#include "HoYoShadeEditorRuntime.h"
 #include "HoYoShadeEffectRequirements.h"
 #include "HoYoShadeDepthSemantics.h"
 #include "HoYoShadeCorePaths.h"
@@ -31,6 +38,7 @@
 #include <psapi.h>
 #include <filesystem>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <cstring>
@@ -40,6 +48,7 @@
 #include <d3d11.h>
 #ifndef HOYOSHADE_STAGE_TEST
 #include <Config.h>
+#include <resource_tracking/ResTrack_dx12.h>
 #include <upscalers/GameRoutePolicy.h>
 #include <Util.h>
 #endif
@@ -59,7 +68,12 @@ struct ExistingFactoryOwner final {
     ~ExistingFactoryOwner() = default; // pinned module: never unload on this path
 };
 namespace {
-bool KnownDiskIdentity(const wchar_t*,HANDLE = INVALID_HANDLE_VALUE) noexcept;
+struct CoreIdentity { size_t size; const char* sha256; bool externalList; };
+constexpr CoreIdentity supportedCores[] = {
+    {5592064, "0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7", false},
+    {5587968, "3c981b4e0f85441ac3a3e91f8fbec9cc0526dfc6e4f6aa83ffae121e14bda8d3", true},
+};
+const CoreIdentity* KnownDiskIdentity(const wchar_t*,HANDLE = INVALID_HANDLE_VALUE) noexcept;
 bool OwnerRead(const void* p,void* out,size_t size) noexcept {
     SIZE_T read=0;return ReadProcessMemory(GetCurrentProcess(),p,out,size,&read) && read==size;
 }
@@ -93,7 +107,9 @@ bool ExistingCoreExports(HMODULE module,const void* terminal,const char* symbol,
         FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(file.value==INVALID_HANDLE_VALUE || !GetFileInformationByHandleEx(file.value,FileAttributeTagInfo,&tag,sizeof(tag)) ||
-       (tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || !KnownDiskIdentity(path,file.value))return false;
+       (tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    const auto* identity = KnownDiskIdentity(path,file.value);
+    if (!identity) return false;
     // Same held file as the existing content identity, mapped only as DATA.
     struct View {HANDLE mapping=nullptr;const unsigned char* data=nullptr;
         ~View(){if(data)UnmapViewOfFile(data);if(mapping)CloseHandle(mapping);}} view;
@@ -101,7 +117,7 @@ bool ExistingCoreExports(HMODULE module,const void* terminal,const char* symbol,
     if(!view.mapping)return false;
     view.data=static_cast<const unsigned char*>(MapViewOfFile(view.mapping,FILE_MAP_READ,0,0,0));
     if(!view.data)return false;
-    constexpr size_t fileSize=5592064;
+    const size_t fileSize = identity->size;
     const auto span=[](size_t at,size_t n,size_t limit){return at<=limit && n<=limit-at;};
     const auto read=[]<class T>(const unsigned char* bytes){T value{};std::memcpy(&value,bytes,sizeof(value));return value;};
     const auto dos=read.template operator()<IMAGE_DOS_HEADER>(view.data);
@@ -217,6 +233,7 @@ bool ExistingFactoryOwnerIntact(const ExistingFactoryOwnerRef& owner,const void*
 namespace
 {
 constexpr uint64_t SettingsMask = 15, EnabledBit = 8, SettingsShift = 4;
+constexpr uint64_t SourceValuesBit = 1;
 bool SettingsEnabled(uint64_t value) noexcept { return (value & EnabledBit) != 0; }
 unsigned SettingsStage(uint64_t value) noexcept { return static_cast<unsigned>(value & 7); }
 uint64_t SettingsGeneration(uint64_t value) noexcept { return value >> SettingsShift; }
@@ -432,6 +449,27 @@ struct DirectEntry
     OwnedRuntime::EntryReceipt entry;
     std::array<DirectSlot, 7> slots; // reserve pool slot eight for the old scratch
 };
+struct EffectPreparation
+{
+    struct Key {
+        uint64_t runtime = 0, stream = 0, generation = 0, snapshot = 0, reload = 0;
+        int normalsMode = -1;
+        bool operator==(const Key&) const noexcept = default;
+    } key;
+    OwnedRuntime::Completion completion;
+    bool ready = false;
+
+    bool Ready(const Key& current) noexcept
+    {
+        if (key != current) return false;
+        if (!ready && completion.IsComplete()) {
+            // A DX11 EVENT may be reused for later batches on this entry.
+            completion = {};
+            ready = true;
+        }
+        return ready;
+    }
+};
 // A lock-free observation closes first-use-vs-resize races without refusing a
 // scratch/disabled resize or consulting the GPU. Only Owners/Recording may add
 // retirement constraints. High bits count scopes through every real/early exit.
@@ -443,12 +481,59 @@ struct DirectChain
     uint64_t epoch = 1; // executionMutex only
     bool draining = false;
 };
+struct BridgeSourceEntry
+{
+    const void* wrapper = nullptr;
+    IDXGISwapChain* chain = nullptr; // wrapper withdraws before Release
+    uint64_t deviceIdentity = 0, chainDeviceIdentity = 0;
+    uint64_t generation = 0, sequence = 0, stream = 0;
+    unsigned resizing = 0;
+};
 // DXGI object metadata survives ResizeBuffers without retaining a backbuffer.
 // The Present callback reads only its own live native object, never a pointer
 // from another wrapper's enrollment or a potentially missed resize sample.
 constexpr GUID DirectChainMarkerGuid{0x3ddf1899,0x8812,0x4d7b,{0x92,0x86,0x35,0x68,0x6a,0x8c,0x72,0xc1}};
 struct DirectChainMarker { uint64_t wrapper = 0, lifetime = 0; };
-struct State
+struct ExternalLane
+{
+    std::shared_ptr<OwnedRuntime::Resource> scratch, externalDepth;
+    uint64_t externalDepthGeneration = 0, scratchGeneration = 0;
+    reshade::api::effect_runtime *externalDepthRuntime = nullptr, *scratchRuntime = nullptr, *identity = nullptr;
+    reshade::api::format scratchFormat = reshade::api::format::unknown, scratchSrgb = reshade::api::format::unknown;
+    EffectPreparation::Key externalWarmup{};
+    ExternalBatch::Use externalWarmupUse;
+    PreviewCadence externalPreviewCadence;
+    PreviewCadence::Key externalProbeKey{};
+    ExternalBatch::Use externalPreviewProbe;
+    Selection::Source soleSelection;
+    Depth::Semantics::CompiledDefinitions soleCompiledDepth;
+    OwnedRuntime::EntryReceipt receipt;
+    Editor::SatelliteMirror mirror;
+    uint64_t spatialRevision = 0;
+    bool spatialAllowed = false, mirrorAttempted = false;
+    std::optional<uint64_t> unavailableDraft;
+    std::array<uint64_t, 3> comparedRevisions{};
+    bool sameSelection = false;
+    void ResetExternalDepth() noexcept
+    {
+        externalDepth.reset(); externalDepthRuntime = nullptr; externalDepthGeneration = 0;
+    }
+    void ResetExternalPreview() noexcept
+    {
+        externalPreviewCadence.Reset(); externalPreviewProbe.reset();
+    }
+    void DropEntry() noexcept
+    {
+        scratch.reset(); scratchRuntime = nullptr; scratchGeneration = 0;
+        ResetExternalDepth(); ResetExternalPreview();
+        externalWarmupUse.reset(); externalWarmup = {};
+        soleCompiledDepth = {};
+        identity = nullptr; receipt = {};
+        spatialRevision = 0; spatialAllowed = false;
+        unavailableDraft.reset(); comparedRevisions = {}; sameSelection = false;
+    }
+};
+struct State : ExternalLane
 {
     std::mutex mutex;
     std::recursive_mutex executionMutex; // callbacks/destruction and stage calls serialize
@@ -483,28 +568,58 @@ struct State
         uint64_t idleSelectionMutation = 0, idleSelectionRevision = 0; // Complete live zero-selection Capture only.
         Diagnostics::ChangeReports<SelectionObservation> selectionReports;
     } natural[32]{};
-    std::shared_ptr<OwnedRuntime::Resource> scratch;
-    uint64_t scratchGeneration = 0;
-    reshade::api::format scratchFormat = reshade::api::format::unknown;
-    reshade::api::format scratchSrgb = reshade::api::format::unknown;
+    std::array<ExternalLane, 2> externalSiblings{};
+    unsigned externalPrepCursor = 0;
+    bool primaryPreviewEnabled = false;
+    ExternalLane* FindExternalLane(reshade::api::effect_runtime* runtime) noexcept
+    {
+        if (!runtime) return nullptr;
+        if (identity == runtime) return this;
+        for (auto& lane : externalSiblings)
+            if (lane.identity == runtime) return &lane;
+        return nullptr;
+    }
+    void ResetExternalLanes() noexcept
+    {
+        primaryPreviewEnabled = false;
+        externalPrepCursor = 0;
+        DropEntry();
+        for (auto& lane : externalSiblings) lane = {};
+    }
     Microsoft::WRL::ComPtr<ID3D11Device> workDevice11;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> workContext11;
     Microsoft::WRL::ComPtr<ID3DDeviceContextState> workState11;
-    reshade::api::effect_runtime* scratchRuntime = nullptr;
     std::array<DirectEntry, OwnedRuntime::Capacity> directEntries;
     std::array<DirectChain, 32> directChains;
     uint64_t nextDirectLifetime = 0;
-    struct EffectPreparation {
-        uint64_t runtime = 0, stream = 0, generation = 0, snapshot = 0, reload = 0;
-        int normalsMode = -1;
-        OwnedRuntime::Completion completion;
-    } effectPreparation;
+    EffectPreparation effectPreparation;
     Depth::Semantics::State depthSemantics; // idle private-runtime projection only
     Registry registry;
     // Sticky observation loss, not a render gate. Never infer a unique source
     // after a natural runtime could not be tracked in the bounded table.
     bool naturalStatusIncomplete = false;
     LatestStageStatus latestStage;
+    Diagnostics::FilterTiming filterTiming;
+    struct ExternalFilterSample
+    {
+        Diagnostics::FilterProbe probe;
+        ExternalBatch::Use use;
+        std::weak_ptr<OwnedRuntime::Resource> target;
+    };
+    std::optional<ExternalFilterSample> externalFilterSample;
+    ExternalBatch::Use latestExternalFilterUse;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> sampledExternalFilterQueue;
+    uint64_t sampledExternalFilterAt = 0;
+    uint64_t externalSourceSequence = 0;
+    void ResetExternalFilterOwners() noexcept
+    {
+        externalFilterSample.reset();
+        latestExternalFilterUse.reset();
+        sampledExternalFilterQueue.Reset();
+        if (filterTiming.Source().stream && !filterTiming.Source().consumerQueue)
+            filterTiming.BeginSource({}, false);
+    }
+    uint64_t filterSettingsAppliedAt = 0;
     AssociationDiagnostics::Callbacks naturalCallbacks;
     Diagnostics::ChangeReports<AssociationDiagnostics::CallbackSnapshot> naturalCallbackReports;
     struct MarkerRecord {DeviceDomain::Marker marker;uint64_t owner=0,buffer=0;};
@@ -519,12 +634,12 @@ struct State
     HMODULE coreModule = nullptr;
     OwnedRuntime::Binding ownedBinding{};
     Microsoft::WRL::ComPtr<ID3D12Device> ownedDevice;
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> ownedQueue;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> ownedConsumerQueue, ownedEffectQueue;
     Microsoft::WRL::ComPtr<IDXGIFactory2> ownedFactory;
     std::string ownedConfigPath;
     std::atomic<bool> soleRuntime{false}; // F6 loaded the core without graphics hooks
-    Selection::Source soleSelection; // same runtime supplies selection and records effects
-    Depth::Semantics::CompiledDefinitions soleCompiledDepth;
+    std::atomic<uint64_t> unknownTransfer{0}; // Low bit is the mode; upper bits are its revision.
+    Editor::Controller editor;
     std::string selectionConfigPath;
     reshade::api::effect_runtime* ownedNatural = nullptr;
     uint64_t ownedBindingOwner = 0, ownedBindingGeneration = 0;
@@ -568,6 +683,18 @@ struct State
         std::shared_ptr<OwnedRuntime::Resource> rtvOwner;
         std::shared_ptr<void> inputOwner;
         OwnedRuntime::Completion completion;
+        struct ProducerReceipt {
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            uint64_t stream = 0, generation = 0, frame = 0, value = 0;
+        } producer;
+        struct GpuSample {
+            std::optional<Diagnostics::FilterProbe> probe;
+            uint64_t producerCompletedAtJoin = 0;
+            uint64_t techniques = 0;
+            bool depth = false, directDepth = false;
+        } gpuSample;
+        std::unique_ptr<void, decltype(&CloseHandle)> completionEvent{nullptr, CloseHandle};
+        bool completionWaitAttempted = false;
         uint32_t inFlight = 0;
         bool reserved = false, recorded = false, signalPending = false, submitted = false, signalFailed = false, orphaned = false;
     } transactions[32]{};
@@ -601,6 +728,7 @@ struct OwnedRtvBundle final : OwnedRuntime::Resource
     reshade::api::resource_view linear{ 0 }, srgb{ 0 };
     reshade::api::resource color{ 0 };
     Depth::Cache depth; // same owned runtime and completion lifetime as the color target
+    Diagnostics::GpuTiming gpuTiming;
     Microsoft::WRL::ComPtr<ID3D12Resource> externalColor;
     reshade::api::device* directDevice = nullptr;
     std::shared_ptr<DirectReceipt> retirement;
@@ -618,9 +746,7 @@ struct OwnedRtvBundle final : OwnedRuntime::Resource
                 // Unlike the legacy best-effort scratch destructor, a failed
                 // direct view destroy MUST retain the real resource and pool
                 // object. Never SDK-destroy an external swapchain resource.
-                if (depth.srv.handle) { device->destroy_resource_view(depth.srv); depth.srv = {0}; }
-                if (depth.copy.handle) { device->destroy_resource(depth.copy); depth.copy = {0}; }
-                depth.device = nullptr; depth.typedFormat = DXGI_FORMAT_UNKNOWN;
+                depth.DestroyChecked(*device);
                 if (linear.handle) { device->destroy_resource_view(linear); linear = {0}; }
                 if (srgb.handle) { device->destroy_resource_view(srgb); srgb = {0}; }
                 externalColor.Reset(); color = {0};
@@ -632,8 +758,17 @@ struct OwnedRtvBundle final : OwnedRuntime::Resource
         depth.Destroy(device);
         try { if (linear.handle) device->destroy_resource_view(linear); } catch (...) {}
         try { if (srgb.handle) device->destroy_resource_view(srgb); } catch (...) {}
-        try { if (color.handle) device->destroy_resource(color); } catch (...) {}
+        try { if (color.handle && !externalColor) device->destroy_resource(color); } catch (...) {}
+        externalColor.Reset();
         linear = { 0 }; srgb = { 0 }; color = { 0 };
+    }
+};
+struct OwnedDepthCacheBundle final : OwnedRuntime::Resource
+{
+    Depth::Cache depth;
+    void DestroyGpuObjects(reshade::api::device* device) noexcept override
+    {
+        if (device) depth.Destroy(device);
     }
 };
 // Caller must already own the transaction slot.  Lease release is deliberately
@@ -647,6 +782,10 @@ void ClearTransaction(State::Transaction& transaction) noexcept
     transaction.sdkRuntime = nullptr; transaction.sdkDevice = nullptr;
     transaction.sdkQueue = nullptr; transaction.sdkList = nullptr;
     transaction.rtv = { 0 }; transaction.rtvSrgb = { 0 }; transaction.completion = {};
+    transaction.producer = {};
+    transaction.gpuSample = {};
+    // Keep completionEvent handle allocated on the fixed transaction slot to avoid per-frame CreateEventW/CloseHandle churn.
+    transaction.completionWaitAttempted = false;
     transaction.rtvOwner.reset();
     transaction.inputOwner.reset();
     transaction.inFlight = 0;
@@ -656,6 +795,14 @@ void ClearTransaction(State::Transaction& transaction) noexcept
 thread_local bool stageActive = false;
 thread_local bool inCallback = false;
 thread_local bool ownedOperation = false;
+thread_local ExternalLane* acquiringExternalLane = nullptr;
+struct ExternalLaneAcquireScope
+{
+    ExternalLane* previous;
+    explicit ExternalLaneAcquireScope(ExternalLane& lane) noexcept
+        : previous(std::exchange(acquiringExternalLane, &lane)) {}
+    ~ExternalLaneAcquireScope() { acquiringExternalLane = previous; }
+};
 struct OwnedOperation
 {
     bool previous = ownedOperation;
@@ -670,6 +817,56 @@ struct CallbackGuard
     ~CallbackGuard() { if (entered) inCallback = false; }
 };
 uintptr_t Key(const void* pointer) noexcept { return reinterpret_cast<uintptr_t>(pointer); }
+bool FilterRuntimeCurrent(const State& state) noexcept
+{
+    const auto& source = state.filterTiming.Source();
+    const auto& runtime = state.filterTiming.Runtime();
+    const auto desired = state.desiredSettings.load(std::memory_order_acquire);
+    const bool queueMatches = source.consumerQueue ? Key(state.ownedBinding.queue) == runtime.effectsQueue :
+        !runtime.effectsQueue && state.ownedBinding.queue && (Key(state.scratchRuntime) == runtime.identity ||
+            std::any_of(state.externalSiblings.begin(), state.externalSiblings.end(), [&](const auto& lane) {
+                return Key(lane.scratchRuntime) == runtime.identity;
+            }));
+    return runtime.identity && desired == source.settings &&
+        state.appliedSettings.load(std::memory_order_acquire) == source.settings &&
+        state.ownedBinding.owner == source.stream && state.ownedBinding.generation == runtime.generation &&
+        Key(state.ownedConsumerQueue.Get()) == source.consumerQueue && queueMatches &&
+        Selection::Watch(reinterpret_cast<reshade::api::effect_runtime*>(runtime.identity)).Read().revision == runtime.selectionRevision;
+}
+void CollectExternalFilterTiming(State& state, uint64_t now) noexcept
+{
+    if (state.sampledExternalFilterQueue && (now < state.sampledExternalFilterAt ||
+        now - state.sampledExternalFilterAt > Diagnostics::FilterSampleMaxAgeMs))
+        state.sampledExternalFilterQueue.Reset();
+    auto& pending = state.externalFilterSample;
+    if (!pending) return;
+    if (now < pending->probe.recordedAt || now - pending->probe.recordedAt > Diagnostics::FilterSampleMaxAgeMs ||
+        state.filterTiming.Source().consumerQueue || !FilterRuntimeCurrent(state)) {
+        pending.reset();
+        return;
+    }
+    bool canRetry = false;
+    const auto queue = pending->use->TimingQueue(true, &canRetry);
+    if (canRetry) return;
+    if (const auto target = pending->target.lock(); queue && target) {
+        std::array<double, 3> ms{};
+        const auto& timer = static_cast<const OwnedRtvBundle&>(*target).gpuTiming;
+        if (timer.Read(ms, *queue.Get()) &&
+            state.filterTiming.Complete(pending->probe, ms[0] + ms[1] + ms[2], now, Key(queue.Get()))) {
+            state.sampledExternalFilterQueue = queue;
+            state.sampledExternalFilterAt = pending->probe.recordedAt;
+        }
+    }
+    pending.reset();
+}
+bool FilterDepthFlipY() noexcept
+{
+#ifdef HOYOSHADE_STAGE_TEST
+    return Testing::filterDepthFlipY;
+#else
+    return Config::Instance()->HoYoShadeDepthFlipY.ObservedValue();
+#endif
+}
 bool OwnedStageRequested() noexcept
 {
     try {
@@ -680,9 +877,8 @@ bool OwnedStageRequested() noexcept
     }();
     const auto& config = *Config::Instance();
     return Selected(Stage::BeforeSr) || (game == GameRouting::Identity::Genshin &&
-        Selected(Stage::BeforeNr) && !config.DlssNrGenshinPresentPipeline.value_or_default() &&
-        config.DlssNrEnabled.value_or_default() && config.DlssNrFinishedPicture.value_or_default() &&
-        !config.DlssNrRunBeforeSr.value_or_default() && !config.DlssNrDeferredDlss.value_or_default());
+        Selected(Stage::BeforeNr) && config.DlssNrEnabled.ObservedValue() &&
+        DlssNr::SelectedPlacement() == GameRouting::NrPlacement::FinishedPicture);
 #elif defined(HOYOSHADE_TEST_OWNED_STAGE)
     return Selected(Stage::BeforeSr); // real owned pipeline in the standalone GPU host
 #else
@@ -920,6 +1116,8 @@ void AdvanceSettingsAtOwnerBoundary()
     state.stage.store(SettingsStage(desired), std::memory_order_relaxed);
     state.enabled.store(SettingsEnabled(desired), std::memory_order_release);
     state.appliedSettings.store(desired, std::memory_order_release);
+    state.filterSettingsAppliedAt = GetTickCount64();
+    state.ResetExternalFilterOwners();
     state.latestEpochWait = {};
     LOG_INFO("HoYoShade live settings applied generation={} enabled={} stage={} boundary=render-owner epoch_gate=resolved-source gpu_resources=completion-owned pixels=UNKNOWN",
         SettingsGeneration(desired), SettingsEnabled(desired), Text(static_cast<Stage>(SettingsStage(desired))));
@@ -1176,6 +1374,16 @@ bool ToResourceUsage(D3D12_RESOURCE_STATES state, reshade::api::resource_usage &
     }
 }
 
+unsigned ExternalLaneCount() noexcept
+{
+    if (!ExternalIdentity::IsZenlessProcess()) return 1;
+#ifdef HOYOSHADE_STAGE_TEST
+    wchar_t testSlots[2]{};
+    if (GetEnvironmentVariableW(L"F6_TEST_EXTERNAL_LANE_COUNT", testSlots, DWORD(std::size(testSlots))) == 1 &&
+        (testSlots[0] == L'1' || testSlots[0] == L'2')) return unsigned(testSlots[0] - L'0');
+#endif
+    return 1 + unsigned(std::size(Get().externalSiblings));
+}
 // Only the authenticated source callsite supplies queue authority. A swapchain callback publishes
 // observation metadata with a null queue; it cannot authorize AcquireForRender.
 // Reuse is exact stream owner + device + DIRECT queue + SDR extent/format.
@@ -1183,9 +1391,10 @@ bool ToResourceUsage(D3D12_RESOURCE_STATES state, reshade::api::resource_usage &
 bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueue *queue,
                          const D3D12_RESOURCE_DESC &desc, const std::shared_ptr<void>& configLifetime,
                          const ColorEndpoint& endpoint, const NativeColorFacts& immutable,
-                         const NaturalAssociation::SelectionDonor* donor) noexcept
+                         const NaturalAssociation::SelectionDonor* donor, bool isolateEffects, const ColorContract::Formats* externalFormats = nullptr)
 {
-    if (!owner || !device || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
+    if (!owner || !device || (externalFormats ? (queue || !isolateEffects || device->GetNodeCount()!=1) :
+        (!queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)))
         return false;
     DeviceValidation::Snapshot evidence;
     evidence.devices[0] = Key(device);
@@ -1193,87 +1402,101 @@ bool EnsureNativeBinding(uint64_t owner, ID3D12Device *device, ID3D12CommandQueu
     if (!evidence.Api(Predicate::DeviceHealthy, evidence.removedHr)) {
         ReportDeviceFailure(endpoint, Site::Binding, evidence, {device}); return false;
     }
-    Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
-    HRESULT hr = S_OK;
-    if ((donor ) && immutable.gpuCaptured && immutable.gpuQueue.Get() == queue && immutable.gpuColorDevice.Get() == device)
-        queueDevice = immutable.gpuQueueDevice;
-    else hr = queue->GetDevice(IID_PPV_ARGS(&queueDevice));
-    if (!evidence.Device(Role::ConsumerQueue, hr, Key(queueDevice.Get())) ||
-        !evidence.Check(queueDevice.Get() == device, Predicate::ConsumerDeviceEqual)) {
-        ReportDeviceFailure(endpoint, Site::Binding, evidence, {device, queueDevice.Get()}); return false;
-    }
-
-    const auto format = ResolveColorFormats(endpoint, desc.Format).runtime;
+    const auto format = externalFormats ? externalFormats->runtime : ResolveColorFormats(endpoint, desc.Format).runtime;
     // BUFFER dimensions describe the pixels processed by this runtime, not
     // unused allocation padding surrounding the selected SR input.
     const auto width = endpoint.width, height = endpoint.height;
-    if (format == DXGI_FORMAT_UNKNOWN || !width || !height)
+    if (format == DXGI_FORMAT_UNKNOWN || width < 160 || height < 120 || width > 16384 || height > 16384)
         return false;
 
-    {
-        std::lock_guard lock(Get().mutex);
-        const auto &binding = Get().ownedBinding;
-        if (binding.owner == owner && binding.device == device && binding.queue == queue &&
-            binding.width == width && binding.height == height && binding.format == format &&
-            Get().ownedFactory && Get().ownedDevice && Get().ownedQueue &&
+    const auto alreadyBound = [&] {
+        const auto& binding = Get().ownedBinding;
+        return binding.owner == owner && binding.device == device && Get().ownedConsumerQueue.Get() == queue &&
+            binding.width == width && binding.height == height && binding.format == format && binding.headless == isolateEffects &&
+            Get().ownedFactory && Get().ownedDevice && Get().ownedEffectQueue &&
             Get().selectionConfigPath == Get().ownedConfigPath &&
             NaturalAssociation::SameSelectionConfiguration(Get().ownedSelectionDonor,
-                donor ? *donor : NaturalAssociation::SelectionDonor{}))
-            return true;
+                donor ? *donor : NaturalAssociation::SelectionDonor{});
+    };
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+    {
+        std::lock_guard lock(Get().mutex);
+        if (alreadyBound()) return true;
+        if (Get().ownedDevice.Get() == device) factory = Get().ownedFactory;
     }
 
+    Microsoft::WRL::ComPtr<ID3D12Device> queueDevice;
+    HRESULT hr = S_OK;
+    if (donor && immutable.gpuCaptured && immutable.gpuQueue.Get() == queue && immutable.gpuColorDevice.Get() == device)
+        queueDevice = immutable.gpuQueueDevice;
+    else if (queue) hr = queue->GetDevice(IID_PPV_ARGS(&queueDevice));
+    if (queue && (!evidence.Device(Role::ConsumerQueue, hr, Key(queueDevice.Get())) ||
+        !evidence.Check(queueDevice.Get() == device, Predicate::ConsumerDeviceEqual))) {
+        ReportDeviceFailure(endpoint, Site::Binding, evidence, {device, queueDevice.Get()}); return false;
+    }
+
+    const auto bindingStart = std::chrono::steady_clock::now();
     Microsoft::WRL::ComPtr<IDXGIFactory4> factory4;
-    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> effects = queue;
     {
         PrivateGraphics::Scope privateGraphics;
-        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory4))) ||
-            FAILED(factory4.As(&factory)))
-            return false;
-        const auto luid = device->GetAdapterLuid();
-        if (FAILED(factory4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) || !adapter)
-            return false;
+        if (!factory || !factory->IsCurrent()) {
+            if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory4))) ||
+                FAILED(factory4.As(&factory))) return false;
+            if (FAILED(factory4->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) || !adapter)
+                return false;
+        }
+        if (isolateEffects) {
+            // ReShade can flush and wait for its entire queue on preset reload.
+            // Keep that queue independent of the game's SR/FG submissions.
+            const D3D12_COMMAND_QUEUE_DESC privateQueue{D3D12_COMMAND_LIST_TYPE_DIRECT,
+                D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_COMMAND_QUEUE_FLAG_NONE, queue ? queue->GetDesc().NodeMask : 0};
+            const auto hr = device->CreateCommandQueue(&privateQueue, IID_PPV_ARGS(effects.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || !effects || effects.Get() == queue) return false;
+        }
     }
 
-    uint64_t oldOwner = 0;
+    uint64_t oldOwner = 0, publishedGeneration = 0;
     {
         std::lock_guard lock(Get().mutex);
-        const auto &binding = Get().ownedBinding;
-        if (binding.owner == owner && binding.device == device && binding.queue == queue &&
-            binding.width == width && binding.height == height && binding.format == format &&
-            Get().ownedFactory && Get().ownedDevice && Get().ownedQueue &&
-            Get().selectionConfigPath == Get().ownedConfigPath &&
-            NaturalAssociation::SameSelectionConfiguration(Get().ownedSelectionDonor,
-                donor ? *donor : NaturalAssociation::SelectionDonor{}))
-            return true;
-        if (donor && Get().ownedBindingGeneration >= UINT64_MAX - 1) return false;
+        if (alreadyBound()) return true;
+        if (Get().ownedBindingGeneration >= UINT64_MAX - 1) return false;
         oldOwner = Get().ownedBindingOwner;
         Get().ownedDevice = device;
-        Get().ownedQueue = queue;
+        Get().ownedConsumerQueue = queue;
+        Get().ownedEffectQueue = effects;
         Get().ownedFactory = factory;
-        ++Get().ownedBindingGeneration;
+        publishedGeneration = ++Get().ownedBindingGeneration;
         Get().ownedBindingOwner = owner;
         Get().ownedBinding = {};
         Get().ownedBinding.owner = owner;
         Get().ownedBinding.generation = Get().ownedBindingGeneration;
         Get().ownedBinding.device = device;
-        Get().ownedBinding.queue = queue;
+        Get().ownedBinding.queue = effects.Get();
         Get().ownedBinding.factory = factory.Get();
         Get().ownedBinding.width = width;
         Get().ownedBinding.height = height;
         Get().ownedBinding.format = format;
         Get().selectionConfigPath = Get().ownedConfigPath;
         Get().ownedBinding.configPathUtf8 = Get().selectionConfigPath.c_str();
-        Get().ownedBinding.configLifetime = configLifetime;
+        Get().ownedBinding.configLifetime = isolateEffects ? Get().editor.workspace.files : configLifetime;
         Get().ownedBinding.exclusiveRuntime = Get().soleRuntime.load();
+        Get().ownedBinding.headless = isolateEffects;
+        if (externalFormats) Get().ownedBinding.externalLaneCount = ExternalLaneCount();
         Get().ownedSelectionDonor = donor ? *donor : NaturalAssociation::SelectionDonor{};
     }
-    if (oldOwner) {
-        InvalidateDirect();
-        Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
-        OwnedRuntime::Retire(oldOwner, 0);
-        OwnedRuntime::TryCollect();
-    }
+    OwnedRuntime::PublishBinding(owner, publishedGeneration);
+    if (isolateEffects)
+        LOG_INFO("HoYoShade managed D3D12 binding stream={} effects_queue=0x{:x} consumer_queue=0x{:x} headless=true",
+            owner, Key(effects.Get()), Key(queue));
+    if (oldOwner) InvalidateDirect();
+    Get().ResetExternalLanes();
+    Get().ResetExternalFilterOwners();
+    OwnedRuntime::TryCollect();
+    LOG_INFO("HoYoShade runtime binding old_stream={} stream={} device={} queue={} size={}x{} format={} setup_and_retire_ms={:.3f}",
+        oldOwner, owner, Key(device), Key(queue), width, height, unsigned(format),
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bindingStart).count());
     return true;
 }
 
@@ -1281,20 +1504,23 @@ void RetireCompletedTransactions() noexcept
 {
     struct Candidate
     {
+        State::Transaction* transaction = nullptr;
         uint64_t token = 0;
         OwnedRuntime::Completion completion;
     };
 
+    size_t cursor = 0;
     for (;;) {
         Candidate candidate;
         {
             std::lock_guard lock(Get().mutex);
-            for (auto &transaction : Get().transactions) {
+            while (cursor < std::size(Get().transactions)) {
+                auto& transaction = Get().transactions[cursor++];
                 if (!transaction.recorded || !transaction.submitted || transaction.inFlight ||
                     !transaction.lease || transaction.orphaned)
                     continue;
                 transaction.inFlight = 1;
-                candidate = { transaction.token, transaction.completion };
+                candidate = { &transaction, transaction.token, transaction.completion };
                 break;
             }
         }
@@ -1304,10 +1530,9 @@ void RetireCompletedTransactions() noexcept
         const bool completionDeviceKnown = candidate.completion.fence &&
             SUCCEEDED(candidate.completion.fence->GetDevice(IID_PPV_ARGS(&fenceDevice))) && fenceDevice &&
             SUCCEEDED(fenceDevice->GetDeviceRemovedReason());
-        const uint64_t completed = candidate.completion.fence ?
-            candidate.completion.fence->GetCompletedValue() : (std::numeric_limits<uint64_t>::max)();
+        const uint64_t completed = candidate.completion.fence ? candidate.completion.fence->GetCompletedValue() : UINT64_MAX;
         if (!candidate.completion.fence || candidate.completion.value == 0 ||
-            !completionDeviceKnown || completed == (std::numeric_limits<uint64_t>::max)()) {
+            candidate.completion.value == UINT64_MAX || !completionDeviceKnown || completed == UINT64_MAX) {
             std::lock_guard lock(Get().mutex);
             for (auto &transaction : Get().transactions)
                 if (transaction.token == candidate.token) {
@@ -1322,11 +1547,13 @@ void RetireCompletedTransactions() noexcept
             std::lock_guard lock(Get().mutex);
             for (auto &transaction : Get().transactions)
                 if (transaction.token == candidate.token) { transaction.inFlight = 0; break; }
-            return;
+            continue;
         }
 
         OwnedRuntime::Lease completedLease;
         std::shared_ptr<OwnedRuntime::Resource> completedResources;
+        State::Transaction::GpuSample sample;
+        State::Transaction::ProducerReceipt producer;
         {
             std::lock_guard lock(Get().mutex);
             for (auto &transaction : Get().transactions)
@@ -1335,6 +1562,10 @@ void RetireCompletedTransactions() noexcept
                         transaction.inFlight = 2;
                         completedLease = std::move(transaction.lease);
                         completedResources = std::move(transaction.rtvOwner);
+                        if (transaction.gpuSample.probe) {
+                            sample = transaction.gpuSample;
+                            producer = transaction.producer;
+                        }
                     } else {
                         transaction.inFlight = 0;
                     }
@@ -1343,6 +1574,19 @@ void RetireCompletedTransactions() noexcept
         }
         if (completedLease)
         {
+            if (sample.probe && completedResources && FilterRuntimeCurrent(Get())) {
+                auto& timer = static_cast<OwnedRtvBundle&>(*completedResources).gpuTiming;
+                std::array<double, 3> ms{};
+                if (timer.Read(ms) && Get().filterTiming.Complete(*sample.probe, ms[0] + ms[1] + ms[2], GetTickCount64())) {
+                    const auto report = Get().executionReports.Next(Diagnostics::ExecutionStream::BeforeSrGpu);
+                    if (report.emit) LOG_INFO("HoYoShade BeforeSR GPU report_count={} source_stream={} source_generation={} source_frame={} "
+                        "producer_value={} producer_completed_at_join={} filter_fence_value={} techniques={} depth_bound={} "
+                        "depth_direct={} input_ms={:.3f} effects_ms={:.3f} copyback_ms={:.3f}",
+                        report.count, producer.stream, producer.generation, producer.frame, producer.value,
+                        sample.producerCompletedAtJoin, candidate.completion.value, sample.techniques, sample.depth,
+                        sample.directDepth, ms[0], ms[1], ms[2]);
+                }
+            }
             // Resource owner release only queues pool cleanup. Drop the active
             // lease outside State::mutex, then let the owned pool destroy views
             // with its SDK device alive and the completion fence satisfied.
@@ -1357,6 +1601,141 @@ void RetireCompletedTransactions() noexcept
                 }
         }
     }
+}
+
+const BridgeSourceEntry* FindBridgeGeneration(uint64_t chain, uint64_t generation) noexcept;
+void InvalidateBridgeChain(uint64_t chain) noexcept;
+
+struct ManagedBeforeSrFrame
+{
+    const ColorEndpoint& source;
+    const uint64_t settings = Get().appliedSettings.load(std::memory_order_acquire);
+    const uint64_t transfer = Get().unknownTransfer.load(std::memory_order_acquire);
+    // The input read lease protects this frame and its producer fence. Track
+    // the bridge's actual chain lifetime separately across unlocked waits.
+    const BridgeSourceEntry* const bridge = source.naturalSource ?
+        FindBridgeGeneration(source.naturalSource->Observation().chain, source.generation) : nullptr;
+
+    bool SourceCurrent() const noexcept
+    {
+        return !source.naturalSource || (bridge && !bridge->resizing && bridge->generation == source.generation);
+    }
+
+    bool PolicyCurrent() const noexcept
+    {
+        const auto& state = Get();
+        return Selected(source.stage) && state.soleRuntime.load(std::memory_order_acquire) &&
+            state.appliedSettings.load(std::memory_order_acquire) == settings &&
+            state.desiredSettings.load(std::memory_order_acquire) == settings &&
+            (!source.requiresNeoSourceValues || (transfer & SourceValuesBit)) &&
+            state.unknownTransfer.load(std::memory_order_acquire) == transfer;
+    }
+    bool ReadyToRecord() const noexcept { return SourceCurrent() && PolicyCurrent(); }
+};
+
+#ifdef HOYOSHADE_STAGE_TEST
+std::atomic<void(*)() noexcept> beforeSrWaitHook{nullptr};
+#endif
+
+// Only a managed runtime that already owns a source batch may make SR wait.
+// The transaction pins the event and actual GPU owners while callbacks run.
+std::optional<Reason> ManagedBeforeSrBatchBlocker(const ManagedBeforeSrFrame& frame, DXGI_FORMAT runtimeFormat,
+    ID3D12Device* device, std::unique_lock<std::recursive_mutex>& execution)
+{
+    auto& state = Get();
+    const auto& source = frame.source;
+    if (!frame.ReadyToRecord()) return Reason::SelectionPending;
+    const auto& binding = state.ownedBinding;
+    if (!binding.headless || binding.owner != source.stream || binding.device != device ||
+        state.ownedConsumerQueue.Get() != source.queue || binding.width != source.width ||
+        binding.height != source.height || binding.format != runtimeFormat)
+        return {};
+
+    const auto bindingGeneration = binding.generation;
+    State::Transaction* batch = nullptr;
+    OwnedRuntime::Completion completion;
+    State::Transaction::ProducerReceipt producer;
+    {
+        std::lock_guard lock(state.mutex);
+        for (auto& transaction : state.transactions) {
+            if (!transaction.recorded || !transaction.submitted || !transaction.lease ||
+                transaction.runtimeGeneration != bindingGeneration || transaction.nativeQueue != Key(binding.queue))
+                continue;
+            if (transaction.orphaned) return Reason::FenceUnavailable;
+            if (transaction.inFlight) return Reason::EffectBatchPending;
+            batch = &transaction;
+            completion = transaction.completion;
+            producer = transaction.producer;
+            break;
+        }
+    }
+    if (!batch) return {};
+    const auto selectionWatch = Selection::Watch(batch->sdkRuntime);
+    const auto selectionRevision = selectionWatch.Read().revision;
+    const Selection::CallBoundary selectionFallback;
+    const auto resumeAfterCollection = [&]() -> std::optional<Reason> {
+        OwnedOperation collection;
+        RetireCompletedTransactions();
+        const bool selectionCurrent = selectionRevision ? selectionWatch.Read().revision == selectionRevision :
+            selectionFallback.Current();
+        if (!frame.ReadyToRecord() || state.ownedBinding.generation != bindingGeneration || !selectionCurrent)
+            return Reason::SelectionPending;
+        if (batch->orphaned) return Reason::FenceUnavailable;
+        return {};
+    };
+    const auto completedBefore = completion.fence ? completion.fence->GetCompletedValue() : UINT64_MAX;
+    if (!completion.value || completion.value == UINT64_MAX || completedBefore == UINT64_MAX)
+        return Reason::FenceUnavailable;
+    if (completedBefore >= completion.value) return resumeAfterCollection();
+    if (batch->completionWaitAttempted) return Reason::EffectBatchPending;
+
+    batch->completionWaitAttempted = true;
+    if (!batch->completionEvent)
+        batch->completionEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    else
+        ResetEvent(batch->completionEvent.get());
+    if (!batch->completionEvent) return Reason::FenceUnavailable;
+    if (FAILED(completion.fence->SetEventOnCompletion(completion.value, batch->completionEvent.get()))) {
+        batch->completionEvent.reset();
+        return Reason::FenceUnavailable;
+    }
+    {
+        std::lock_guard lock(state.mutex);
+        batch->inFlight = 1;
+    }
+    const auto event = batch->completionEvent.get();
+    const auto producerBefore = producer.fence ? producer.fence->GetCompletedValue() : UINT64_MAX;
+    const auto start = std::chrono::steady_clock::now();
+    // ReShade overwrites mapped constants on reuse. Wait for their exact batch,
+    // but allow queue callbacks to finish and signal it while the CPU waits.
+    constexpr DWORD WaitBudgetMs = 50;
+    execution.unlock();
+#ifdef HOYOSHADE_STAGE_TEST
+    if (const auto hook = beforeSrWaitHook.load(std::memory_order_relaxed)) hook();
+#endif
+    const auto wait = WaitForSingleObject(event, WaitBudgetMs);
+    const auto waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::BeforeSrWait, waitMs);
+    const auto completed = completion.fence->GetCompletedValue();
+    const auto producerAfter = producer.fence ? producer.fence->GetCompletedValue() : UINT64_MAX;
+    execution.lock();
+    {
+        std::lock_guard lock(state.mutex);
+        batch->inFlight = 0;
+    }
+    const auto report = state.executionReports.Next(wait == WAIT_OBJECT_0 ?
+        Diagnostics::ExecutionStream::BeforeSrBatchWait : Diagnostics::ExecutionStream::BeforeSrBatchWaitMiss);
+    if (report.emit)
+        LOG_INFO("HoYoShade BeforeSR prior batch wait report_count={} source_stream={} source_generation={} source_frame={} "
+            "prior_stream={} prior_generation={} prior_frame={} prior_producer_value={} producer_completed_before={} producer_completed_after={} "
+            "filter_fence_value={} fence_completed_before={} fence_completed={} wait_ms={:.3f} wait_result={}",
+            report.count, source.stream, source.generation, source.frame, producer.stream, producer.generation, producer.frame,
+            producer.value, producerBefore, producerAfter, completion.value, completedBefore, completed, waitMs, wait);
+
+    if (batch->orphaned || completed == UINT64_MAX) return Reason::FenceUnavailable;
+    if (completed < completion.value)
+        return wait == WAIT_FAILED ? Reason::FenceUnavailable : Reason::EffectBatchPending;
+    return resumeAfterCollection();
 }
 
 // Only reads callback-owned counters. The helper cannot invent core readiness
@@ -1416,14 +1795,15 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                    StageResult& result, OwnedRuntime::Detail& ownedDetail, NativeColorFacts& immutable,
                    Selection::Source& selection, State::Natural* natural, State::Natural* suppress,
                    reshade::api::command_list* naturalList,
-                   const NaturalAssociation::SelectionDonor* selectionDonor) noexcept
+                   const NaturalAssociation::SelectionDonor* selectionDonor,
+                   const ManagedBeforeSrFrame* managedFrame = nullptr) noexcept
 {
     BeforeSrDonorCall donorCall(selectionDonor, natural);
     const bool sole = natural == nullptr;
     const auto naturalRuntime = natural ? natural->runtime : nullptr;
     const auto naturalLifetime = natural ? natural->lifetime : 0;
     const auto naturalEpoch = natural ? natural->frame.epoch : 0;
-    const auto settings = Get().appliedSettings.load(std::memory_order_acquire);
+    const auto settings = managedFrame ? managedFrame->settings : Get().appliedSettings.load(std::memory_order_acquire);
     const auto suppressRuntime = suppress ? suppress->runtime : nullptr;
     const uint64_t suppressLifetime = suppress ? suppress->lifetime : 0;
     const uint64_t suppressEpoch = suppress ? suppress->frame.epoch : 0;
@@ -1431,8 +1811,10 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
     const auto sourceCurrent = [&] {
         if (sole) {
             const auto observed = Selection::Watch(selection.naturalRuntime).Read();
-            return Get().soleRuntime.load() && Get().appliedSettings.load() == settings &&
-                Get().desiredSettings.load() == settings && (!selection.naturalRuntime ||
+            const bool current = managedFrame ? managedFrame->SourceCurrent() : Get().soleRuntime.load() &&
+                Get().appliedSettings.load() == settings && Get().desiredSettings.load() == settings;
+            return current &&
+                (!selection.naturalRuntime ||
                 (observed.runtime && observed.revision == selection.naturalRevision));
         }
         return natural->live && natural->runtime == naturalRuntime && natural->lifetime == naturalLifetime &&
@@ -1443,6 +1825,7 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                 !suppress->frame.invalid && suppress->thread == GetCurrentThreadId())) &&
             (!selectionDonor || BeforeSrSelectionDonorCurrent(*natural, *selectionDonor));
     };
+    if (managedFrame && !managedFrame->ReadyToRecord()) return Reason::SelectionPending;
     if (!sole && (!sourceCurrent() || !Selection::HasEnabledTechniques(selection))) return Reason::SelectionUnavailable;
     if (!AdmitColor(endpoint, result, immutable)) return Reason::ColorSpaceUnknown;
     auto* color = endpoint.color;
@@ -1473,35 +1856,49 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         return Reason::DeviceMismatch;
     }
     auto *nativeQueue = reinterpret_cast<ID3D12CommandQueue*>(request.nativeQueue);
-    if (!nativeQueue || !EnsureNativeBinding(request.stream, nativeDevice.Get(), nativeQueue, nativeDesc, selection.files, endpoint, immutable, selectionDonor))
+    if (!nativeQueue || !EnsureNativeBinding(request.stream, nativeDevice.Get(), nativeQueue, nativeDesc,
+            selection.files, endpoint, immutable, selectionDonor, sole))
         return Reason::NoRuntime;
 
     if (selectionDonor && !sourceCurrent()) return Reason::SelectionPending;
     Get().ownedNatural = naturalRuntime;
     OwnedRuntime::Binding binding{};
+    ID3D12CommandQueue* consumerQueue = nullptr;
     CoreApi acceptedApi{};
     HMODULE coreModule = nullptr;
     {
         std::lock_guard lock(Get().mutex);
         binding = Get().ownedBinding;
+        consumerQueue = Get().ownedConsumerQueue.Get();
         acceptedApi = Get().api;
         coreModule = Get().coreModule;
     }
     deviceEvidence.relatedDevice = Key(binding.device);
     deviceEvidence.relatedQueue = Key(binding.queue);
+    auto* effectsQueue = binding.queue;
     if (!deviceEvidence.Check(binding.device != nullptr, Predicate::BindingDevicePresent) ||
         !deviceEvidence.Check(binding.queue != nullptr, Predicate::BindingQueuePresent) ||
         !deviceEvidence.Check(binding.factory != nullptr, Predicate::BindingFactoryPresent) ||
         !deviceEvidence.Check(binding.configPathUtf8 != nullptr, Predicate::BindingConfigPresent) ||
         !deviceEvidence.Check(binding.device == nativeDevice.Get(), Predicate::BindingDeviceEqual) ||
-        !deviceEvidence.Check(binding.queue == nativeQueue, Predicate::BindingQueueEqual)) {
+        !deviceEvidence.Check(consumerQueue == nativeQueue &&
+            (sole ? binding.headless && effectsQueue != nativeQueue : effectsQueue == nativeQueue), Predicate::BindingQueueEqual)) {
         ReportDeviceFailure(endpoint, Site::Record, deviceEvidence, {nativeDevice.Get()}, request.nativeDevice);
         return Reason::DeviceMismatch;
     }
 
     OwnedOperation ownedCall;
     OwnedRuntime::Lease lease;
+    const auto acquireStart = std::chrono::steady_clock::now();
     const auto ownedStatus = OwnedRuntime::AcquireForRender(binding, coreModule, acceptedApi, lease, &ownedDetail);
+    const auto acquireMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - acquireStart).count();
+    if (acquireMs >= 50.0)
+        LOG_INFO("HoYoShade slow runtime acquire stream={} frame={} status={} cpu_ms={:.3f}",
+            endpoint.stream, endpoint.frame, unsigned(ownedStatus), acquireMs);
+    if (sole && endpoint.stage == Stage::BeforeSr &&
+        (ownedStatus == OwnedRuntime::Status::Busy || ownedStatus == OwnedRuntime::Status::GpuPending))
+        return Reason::EffectBatchPending;
     if (ownedStatus != OwnedRuntime::Status::Ready || !lease)
         return ownedStatus == OwnedRuntime::Status::SignalFailed ? Reason::FenceUnavailable : Reason::NoRuntime;
     if (sole) {
@@ -1513,12 +1910,8 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
     auto *sdkQueue = lease.Queue();
     auto *sdkList = lease.List();
     if (!runtime || !sdkDevice || !sdkQueue || !sdkList ||
-        lease.NativeList() == nullptr || sdkQueue->get_native() != request.nativeQueue)
+        lease.NativeList() == nullptr || sdkQueue->get_native() != Key(effectsQueue))
         return Reason::QueueMismatch;
-
-    if (sole) {
-        Selection::Capture(runtime, acceptedApi, selection, false, lease.Generation(), Selection::CaptureAccess::SoleRuntime);
-    }
 
     // An owned init/reload/reorder may revoke its handle map while leaving
     // the natural token unchanged. Drain an idle owned lease via its real
@@ -1543,6 +1936,12 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         }
         return submitted ? pending : Reason::FenceUnavailable;
     };
+    if (sole) {
+        const auto change = Get().editor.OnRender(runtime, acceptedApi, lease.Generation());
+        if (change != Editor::RenderChange::None) Selection::InvalidateNatural(selection, false);
+        if (change == Editor::RenderChange::Reloading) return finishUnrecorded(lease, Reason::SelectionPending);
+        Selection::Capture(runtime, acceptedApi, selection, false, lease.Generation(), Selection::CaptureAccess::SoleRuntime);
+    }
     // The owned runtime must never inherit the previous frame's depth, including warmup.
     if (!sole) try { Depth::ResetReadiness(runtime); } catch (...) { return Reason::InternalFailure; }
     // AcquireForRender has proved the preceding GPU batch complete and holds
@@ -1555,10 +1954,12 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
     const auto quarantineDonorReader = [&]() noexcept {
         if (depthEndpointMatches && depthInput.reader) depthInput.reader->Quarantine();
     };
+    const bool flipDepth = FilterDepthFlipY();
     const auto depthSemantics = sole ?
-        Depth::Semantics::InspectCurrent(Get().soleCompiledDepth, runtime, selection, depthEndpointMatches ? &depthInput : nullptr, OwnedDepthReloadSerial) :
+        Depth::Semantics::InspectCurrent(Get().soleCompiledDepth, runtime, selection,
+            depthEndpointMatches ? &depthInput : nullptr, endpoint.stage == Stage::BeforeSr, OwnedDepthReloadSerial, flipDepth) :
         Depth::Semantics::Project(Get().depthSemantics, runtime, lease.Generation(), selection,
-            depthEndpointMatches ? &depthInput : nullptr, OwnedDepthReloadSerial);
+            depthEndpointMatches ? &depthInput : nullptr, OwnedDepthReloadSerial, flipDepth);
     if (depthSemantics.invalidateSelection) InvalidateOwnedSelection(selection);
     if (depthSemantics.outcome == Depth::Semantics::Outcome::Pending) {
         // Update the real core through the owned lease, with no render_effects
@@ -1595,15 +1996,10 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         return finishUnrecorded(lease, Reason::EffectOrderInvalid);
     if (requirements.depth && (!depthEndpointMatches || !depthSemanticsReady))
         return finishUnrecorded(lease, Reason::RequiredDepthUnavailable);
-    const auto& preparedEffects = Get().effectPreparation;
-    const bool effectWarmup = requirements.launchpadNormals &&
-        (preparedEffects.runtime != lease.Generation() || preparedEffects.stream != endpoint.stream ||
-         preparedEffects.generation != endpoint.generation || preparedEffects.snapshot != selection.snapshots ||
-         preparedEffects.reload != OwnedDepthReloadSerial(runtime) ||
-         preparedEffects.normalsMode != requirements.normalsMode ||
-         !preparedEffects.completion.fence || !preparedEffects.completion.value ||
-         preparedEffects.completion.fence->GetCompletedValue() == UINT64_MAX ||
-         preparedEffects.completion.fence->GetCompletedValue() < preparedEffects.completion.value);
+    const EffectPreparation::Key effectKey{lease.Generation(), endpoint.stream, endpoint.generation,
+        selection.snapshots, requirements.launchpadNormals ? OwnedDepthReloadSerial(runtime) : 0,
+        requirements.normalsMode};
+    const bool effectWarmup = requirements.launchpadNormals && !Get().effectPreparation.Ready(effectKey);
 
     decision.owned = true;
     decision.executionAllowed = true;
@@ -1646,7 +2042,7 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                     if (!candidate.token) candidate.token = ++Get().nextTransactionToken;
                     candidate.reserved = true;
                     candidate.inFlight = 1;
-                    candidate.nativeQueue = request.nativeQueue;
+                    candidate.nativeQueue = Key(effectsQueue);
                     candidate.nativeList = reinterpret_cast<uint64_t>(lease.NativeList());
                     candidate.runtimeGeneration = lease.Generation();
                     candidate.sdkRuntime = runtime;
@@ -1655,6 +2051,9 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                     candidate.sdkList = sdkList;
                     candidate.poolEntry = lease.Receipt();
                     candidate.inputOwner = endpoint.inputOwner;
+                    if (sole && endpoint.stage == Stage::BeforeSr)
+                        candidate.producer = {endpoint.ready.fence, endpoint.stream, endpoint.generation,
+                            endpoint.frame, endpoint.ready.value};
                     candidate.lease = std::move(lease);
                     transaction = &candidate;
                     transactionToken = candidate.token;
@@ -1720,28 +2119,6 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         producerOwner->fence = endpoint.ready.fence; producerOwner->queue = endpoint.ready.queue;
         producerOwner->submission = endpoint.ready.submission;
         if (!transaction->lease.KeepAlive(producerOwner)) return Reason::Capacity;
-
-        // Partial views remain caller-owned until adoption. After adoption,
-        // the owned pool controls their GPU lifetime and destruction.
-        const auto abortUnsubmittedViews = [&]() noexcept {
-            reshade::api::device *device = nullptr;
-            reshade::api::resource_view linearView = { 0 }, srgbView = { 0 };
-            OwnedRuntime::Lease abandonedLease;
-            {
-                std::lock_guard lock(Get().mutex);
-                if (transaction->token != transactionToken) return;
-                device = transaction->sdkDevice;
-                linearView = transaction->rtv;
-                srgbView = transaction->rtvSrgb;
-                abandonedLease = std::move(transaction->lease);
-                ClearTransaction(*transaction);
-            }
-            try {
-                if (linearView.handle) device->destroy_resource_view(linearView);
-                if (srgbView.handle) device->destroy_resource_view(srgbView);
-            } catch (...) { ++Get().overflow; }
-            abandonedLease = {};
-        };
 
         const auto* proof = endpoint.naturalSource;
         const bool typed = endpoint.output == OutputKind::Original &&
@@ -1818,6 +2195,12 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         const bool direct = directSlot && !directSlot->failed && !directSlot->revoked &&
             directSlot->owner && directRecording.Current() && !effectWarmup &&
             !(depthEndpointMatches && depthInput.resource && depthInput.reader);
+        // The headless chain never presents. Use its own buffer when the
+        // source's typed working format matches it, so API20 uses the
+        // already loaded base permutation instead of compiling one for an
+        // external RTV. The view pair still follows the admitted color mode.
+        const bool usePrivateBuffer = !direct && sole && binding.headless && endpoint.stage == Stage::BeforeSr &&
+            linearFormat == static_cast<reshade::api::format>(binding.format);
         if (!direct) {
             if (Get().scratchGeneration != transaction->runtimeGeneration || Get().scratchRuntime != runtime ||
                 (Get().scratchFormat != colorFormats.working || Get().scratchSrgb != colorFormats.srgb)) {
@@ -1841,19 +2224,29 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                 const reshade::api::resource_view_desc srgbView(srgbFormat, 0, 1, 0, 1);
                 bool created = false;
                 try {
-                    created = sdkDevice->create_resource(desc, nullptr, reshade::api::resource_usage::copy_dest, &bundle->color) &&
+                    if (usePrivateBuffer) bundle->externalColor = transaction->lease.PrivateBackBuffer();
+                    if (Key(bundle->externalColor.Get()) == resource.handle) bundle->externalColor.Reset();
+                    bundle->color = {Key(bundle->externalColor.Get())};
+                    const bool hasColor = bundle->color.handle || sdkDevice->create_resource(desc, nullptr,
+                        reshade::api::resource_usage::copy_dest, &bundle->color);
+                    created = hasColor &&
                         sdkDevice->create_resource_view(bundle->color, reshade::api::resource_usage::render_target, linearView, &bundle->linear) &&
                         sdkDevice->create_resource_view(bundle->color, reshade::api::resource_usage::render_target, srgbView, &bundle->srgb);
                 } catch (...) { bundle->DestroyGpuObjects(sdkDevice); throw; }
-                if (!created) { bundle->DestroyGpuObjects(sdkDevice); abortUnsubmittedViews(); return Reason::UnsupportedFormat; }
+                if (!created) {
+                    bundle->DestroyGpuObjects(sdkDevice);
+                    return finishUnrecorded(transaction->lease, Reason::UnsupportedFormat);
+                }
                 std::unique_ptr<OwnedRuntime::Resource> resourceOwner(std::move(bundle));
                 if (!transaction->lease.AdoptResource(resourceOwner, Get().scratch)) {
-                    resourceOwner->DestroyGpuObjects(sdkDevice); abortUnsubmittedViews(); return Reason::Capacity;
+                    resourceOwner->DestroyGpuObjects(sdkDevice);
+                    return finishUnrecorded(transaction->lease, Reason::Capacity);
                 }
             }
         }
         const auto targetOwner = direct ? directSlot->owner : Get().scratch;
         auto* target = static_cast<OwnedRtvBundle*>(targetOwner.get());
+        const bool privateTarget = !direct && bool(target->externalColor);
         transaction->rtvOwner = targetOwner;
         if (!transaction->lease.KeepAlive(targetOwner)) return Reason::Capacity;
         transaction->rtv = target->linear; transaction->rtvSrgb = target->srgb;
@@ -1861,16 +2254,23 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         // payload owns the producer lease, not merely a COM resource reference.
         std::shared_ptr<Depth::Prepared> depthRead;
         if (depthSemanticsReady && depthEndpointMatches)
-            depthRead = Depth::Prepare(depthInput, nativeDevice.Get(), sdkDevice, target->depth, runtime);
+            depthRead = Depth::Prepare(depthInput, nativeDevice.Get(), sdkDevice, target->depth, runtime, depthSemantics.transform);
         if (depthRead && !transaction->lease.KeepAlive(depthRead)) depthRead.reset();
-        if (requirements.depth && !depthRead)
+        const bool depthBound = PrivateGraphics::Invoke([&] {
+            if (depthRead && depthRead->Bind(runtime, endpoint.stage == Stage::BeforeSr && requirements.mxaoDepthInput)) return true;
+            if (!requirements.depth) Depth::Clear(runtime);
+            return false;
+        });
+        if (requirements.depth && !depthBound)
             return finishUnrecorded(transaction->lease, Reason::RequiredDepthUnavailable);
 
         const auto recordingRevoked = [&] {
             return !selectionBoundary.Current() || !sourceCurrent() || transaction->orphaned ||
                 (direct && (!directRecording.Current() || directSlot->revoked));
         };
-        const auto retainRevokedRecording = [&] {
+        const auto retainRevokedRecording = [&](const char* boundary) {
+            LOG_WARN("HoYoShade recording revoked boundary={} source_frame={} depth_bound={} resources=retained",
+                boundary, endpoint.frame, result.depthAvailable);
             quarantineDonorReader();
             // May already have recorded a color/depth barrier. Natural
             // suppression stays after submission; no scratch retry or release.
@@ -1887,8 +2287,26 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
 
         // Consume the recording attempt, not the natural picture. Suppression
         // waits for actual techniques and a successful owned submission.
-        if (!sourceCurrent()) return finishUnrecorded(transaction->lease, Reason::SelectionPending);
         if (!AdmitColor(endpoint, result, immutable)) return finishUnrecorded(transaction->lease, Reason::ColorSpaceUnknown);
+        // Settings apply at this boundary. A UI edit after admission cannot
+        // revoke already recorded GPU work or make its real completion unsafe.
+        if (managedFrame && !managedFrame->PolicyCurrent())
+            return finishUnrecorded(transaction->lease, Reason::SelectionPending);
+        auto* const nativeList = transaction->lease.NativeList();
+        auto sample = State::Transaction::GpuSample{};
+        if (managedFrame && !direct && !effectWarmup && nativeList) {
+            auto& timing = Get().filterTiming;
+            timing.BindRuntime({Key(runtime), transaction->runtimeGeneration, Key(effectsQueue), Selection::Watch(runtime).Read().revision});
+            if (auto probe = timing.Probe(GetTickCount64(), endpoint.frame);
+                probe && target->gpuTiming.Init(*nativeDevice.Get(), *effectsQueue)) {
+                sample.probe = probe;
+                sample.producerCompletedAtJoin = endpoint.ready.fence->GetCompletedValue();
+            }
+        }
+        // The core can flush its queue while changing DEPTH descriptors. Join
+        // the producer only after binding, before recording any source access.
+        if (sole && FAILED(effectsQueue->Wait(endpoint.ready.fence, endpoint.ready.value)))
+            return finishUnrecorded(transaction->lease, Reason::FenceUnavailable);
         // Register both actual picture participants BEFORE the first command
         // can record or throw. Mere enumeration/selection/warmup is not a use.
         if (natural) RememberSettingsUse(*natural, endpoint.stream, endpoint.generation);
@@ -1896,17 +2314,20 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
             RememberSettingsUse(*suppress, endpoint.stream, endpoint.generation);
         result.attempt.state = SubmissionState::RecordedOrUncertain;
 
-        if (recordingRevoked()) return retainRevokedRecording();
+        if (recordingRevoked()) return retainRevokedRecording("before-color");
+        if (sample.probe) target->gpuTiming.Stamp(*nativeList, Diagnostics::GpuTiming::Input);
 
         // PRESENT/COMMON share native zero: only the live typed DXGI proof
         // above interprets it as PRESENT, on the exact submitted DIRECT queue.
         const auto directUsage = knownState == D3D12_RESOURCE_STATE_RENDER_TARGET
             ? reshade::api::resource_usage::render_target : reshade::api::resource_usage::present;
+        const auto scratchIdle = privateTarget ? reshade::api::resource_usage::present : reshade::api::resource_usage::copy_dest;
         if (direct) {
             if (directUsage != reshade::api::resource_usage::render_target)
                 sdkList->barrier(resource, directUsage, reshade::api::resource_usage::render_target);
         } else {
             sdkList->barrier(resource, oldUsage, reshade::api::resource_usage::copy_source);
+            if (privateTarget) sdkList->barrier(target->color, scratchIdle, reshade::api::resource_usage::copy_dest);
             if (partialColor) {
                 // Exact active SR texels; no resampling/transfer conversion.
                 const reshade::api::subresource_box sourceBox{endpoint.colorX, endpoint.colorY, 0,
@@ -1916,35 +2337,57 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
             sdkList->barrier(target->color, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::render_target);
         }
         transitioned = true;
-        if (recordingRevoked()) return retainRevokedRecording();
+        if (recordingRevoked()) return retainRevokedRecording("after-color");
         ++Get().renderCalls;
         uint64_t techniquesBefore = 0, callbackGeneration = 0;
-        { std::lock_guard lock(Get().mutex);
-          if (auto* entry = Get().registry.Find(Key(runtime))) {
-              techniquesBefore = entry->techniques; callbackGeneration = entry->generation;
-          } }
-        // Begin records exact native subresource barriers and reflects the
-        // binding before publishing bufready_depth. End clears and restores.
-        result.depthAvailable = depthRead && depthRead->Begin(runtime, sdkList, transaction->lease.NativeList());
-        const bool effectInputsReady = !requirements.depth || result.depthAvailable;
-        if (!depthRead) Depth::Clear(runtime);
-        if (recordingRevoked()) return retainRevokedRecording();
+        if (endpoint.stage != Stage::BeforeSr) {
+            std::lock_guard lock(Get().mutex);
+            if (auto* entry = Get().registry.Find(Key(runtime))) {
+                techniquesBefore = entry->techniques; callbackGeneration = entry->generation;
+            }
+        }
+        // Record the current depth into the already bound private texture.
+        if (depthBound && !depthRead->Record(runtime, sdkList, transaction->lease.NativeList(), effectsQueue, flipDepth))
+            return retainRevokedRecording("depth-record");
+        result.depthAvailable = depthBound;
+#ifdef HOYOSHADE_STAGE_TEST
+        result.depthSamplesSource = depthBound && depthRead->SamplesSource();
+        if (depthBound) result.depthTransform = depthSemantics.transform;
+#endif
+        if (recordingRevoked()) return retainRevokedRecording("before-effects");
+        const auto topology = managedFrame && !direct ? Selection::Watch(runtime).Read().topology : 0;
+        const auto canDiscardManagedEffects = [&] {
+            // A technique can expire inside render_effects, changing the selected
+            // graph without replacing any GPU objects. Only the managed private
+            // target may finish that batch without writing back filtered color.
+            const auto stillOwned = [&] {
+                return topology && nativeList && !transaction->orphaned && managedFrame->SourceCurrent() &&
+                    Selection::Watch(runtime).Read().topology == topology &&
+                    transaction->lease.Runtime() == runtime && transaction->lease.List() == sdkList &&
+                    transaction->lease.NativeList() == nativeList;
+            };
+            return stillOwned() && sdkQueue->get_immediate_command_list() == sdkList && stillOwned() &&
+                sdkList->get_native() == Key(nativeList) && stillOwned();
+        };
         // Native BeforeNR 29->28 copies retain encoded values. The existing
         // API20 view pair still follows preset SRGBTexture/SRGBWriteEnabled;
         // source format alone never forces a view or an adapter conversion.
         std::optional<Selection::RenderScope> selectedRender;
+        if (sample.probe) target->gpuTiming.Stamp(*nativeList, Diagnostics::GpuTiming::Effects);
         {
             PrivateGraphics::Scope privateGraphics;
-            if (effectInputsReady && endpoint.stage == Stage::BeforeSr) {
+            if (endpoint.stage == Stage::BeforeSr) {
                 selectedRender.emplace(selection, runtime, transaction->runtimeGeneration,
                     sdkList, target->linear, target->srgb);
                 if (selectedRender->Ready()) runtime->render_effects(sdkList, target->linear, target->srgb);
                 result.techniques = selectedRender->RecordedTechniques();
-            } else if (effectInputsReady) runtime->render_effects(sdkList, target->linear, target->srgb);
+            } else runtime->render_effects(sdkList, target->linear, target->srgb);
         }
-        if (recordingRevoked()) return retainRevokedRecording();
-        if (depthRead) depthRead->End(runtime, sdkList, transaction->lease.NativeList());
-        if (recordingRevoked()) return retainRevokedRecording();
+        if (recordingRevoked() && !canDiscardManagedEffects()) return retainRevokedRecording("after-effects");
+        if (sample.probe) target->gpuTiming.Stamp(*nativeList, Diagnostics::GpuTiming::Output);
+        if (depthBound) depthRead->End(runtime, sdkList, transaction->lease.NativeList());
+        const bool selectionRevoked = recordingRevoked();
+        if (selectionRevoked && !canDiscardManagedEffects()) return retainRevokedRecording("after-depth");
         if (endpoint.stage != Stage::BeforeSr) {
             std::lock_guard lock(Get().mutex);
             if (auto* entry = Get().registry.Find(Key(runtime)); entry && callbackGeneration &&
@@ -1953,12 +2396,13 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         }
         // Dynamic producer/lease/four-resource checks are repeated at the
         // copyback boundary; only allocation descriptors/COM owners are reused.
-        if (!AdmitColor(endpoint, result, immutable)) return retainRevokedRecording();
-        if (selectedRender) result.techniques = selectedRender->RecordedTechniques();
+        if (!AdmitColor(endpoint, result, immutable)) return retainRevokedRecording("before-copyback");
+        if (selectionRevoked) result.techniques = 0;
+        else if (selectedRender) result.techniques = selectedRender->RecordedTechniques();
         result.recordedTechniques = result.techniques;
-        result.inputWarmup = effectWarmup;
-        const bool inputWarmupRecorded = effectWarmup && effectInputsReady && result.techniques != 0;
-        if (effectWarmup || !effectInputsReady) result.techniques = 0;
+        const bool inputWarmupRecorded = effectWarmup && result.techniques != 0;
+        result.inputWarmup = inputWarmupRecorded;
+        if (effectWarmup) result.techniques = 0;
         const bool effectsRecorded = result.techniques != 0 && sourceCurrent();
         if (direct) {
             if (!effectsRecorded) result.techniques = 0;
@@ -1974,21 +2418,28 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                 sdkList->copy_texture_region(target->color, 0, nullptr, resource, 0, &destinationBox);
             } else sdkList->copy_resource(target->color, resource);
             sdkList->barrier(resource, reshade::api::resource_usage::copy_dest, oldUsage);
-            sdkList->barrier(target->color, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
+            sdkList->barrier(target->color, reshade::api::resource_usage::copy_source, scratchIdle);
         } else {
             // Empty permutation/warmup never writes output or hides natural
             // effects. Submit solely to retire the recorded scratch work.
             result.techniques = 0;
             sdkList->barrier(resource, reshade::api::resource_usage::copy_source, oldUsage);
-            sdkList->barrier(target->color, reshade::api::resource_usage::render_target, reshade::api::resource_usage::copy_dest);
+            sdkList->barrier(target->color, reshade::api::resource_usage::render_target, scratchIdle);
         }
         transitioned = false;
-        if (recordingRevoked()) return retainRevokedRecording();
-
-        if ((selectionDonor || sole) && (!sourceCurrent() || !AdmitColor(endpoint, result, immutable)))
-            return retainRevokedRecording();
+        if ((selectionDonor || sole) && !AdmitColor(endpoint, result, immutable))
+            return retainRevokedRecording("before-submit");
+        if (recordingRevoked() && (effectsRecorded || !canDiscardManagedEffects()))
+            return retainRevokedRecording("after-copyback");
         if (effectsRecorded && selectedRender && !selectedRender->RecordedTechniques())
-            return retainRevokedRecording();
+            return retainRevokedRecording("no-technique-witness");
+        if (sample.probe && effectsRecorded) {
+            sample.techniques = result.techniques;
+            sample.depth = depthBound;
+            sample.directDepth = depthBound && depthRead->SamplesSource();
+            target->gpuTiming.Stamp(*nativeList, Diagnostics::GpuTiming::End);
+            target->gpuTiming.Resolve(*nativeList);
+        } else sample = {};
         selectedRender.reset(); // witness ends before Submit/update and the natural empty-RTV suppression
         OwnedRuntime::Completion completion;
         const auto submitStatus = transaction->lease.Submit(completion, &ownedDetail);
@@ -2039,6 +2490,15 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
                 return Reason::FenceUnavailable;
             }
         }
+        if (sole && FAILED(nativeQueue->Wait(completion.fence.Get(), completion.value))) {
+            // Copyback may already be in flight. Without a return wait the
+            // caller cannot use or overwrite this frame's original transport.
+            quarantineDonorReader();
+            std::lock_guard lock(Get().mutex);
+            transaction->completion = completion; transaction->orphaned = true;
+            transaction->reserved = false; transaction->inFlight = 0;
+            return Reason::FenceUnavailable;
+        }
         result.completion = completion;
         OwnedRuntime::Lease staleLease;
         bool stale = false;
@@ -2052,6 +2512,7 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
             }
             else {
                 transaction->completion = std::move(completion);
+                transaction->gpuSample = sample;
                 transaction->recorded = true;
                 transaction->submitted = true;
                 transaction->reserved = false;
@@ -2065,10 +2526,7 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
             LOG_WARN("HoYoShade stage owned render became stale token={} resources=retained", transactionToken);
             return Reason::InternalFailure;
         }
-        if (inputWarmupRecorded) {
-            Get().effectPreparation = {transaction->runtimeGeneration, endpoint.stream, endpoint.generation,
-                selection.snapshots, OwnedDepthReloadSerial(runtime), requirements.normalsMode, result.completion};
-        }
+        if (inputWarmupRecorded) Get().effectPreparation = {effectKey, result.completion};
         if (result.techniques) {
             // A lifecycle change after recording is uncertain output, not a
             // successful application against a replacement natural runtime.
@@ -2085,13 +2543,20 @@ Reason RecordStage(const Request &request, Decision &decision, const ColorEndpoi
         }
         result.attempt.state = SubmissionState::Submitted;
         if (result.techniques && !direct) result.beforeSr.Recorded(endpoint);
-        const auto report = Get().executionReports.Next(Diagnostics::ExecutionStream::OwnedSubmit);
-        if (report.emit) LOG_INFO("HoYoShade stage owned render submitted report_count={} runtime_generation={} format={} state={} techniques={} fence_value={} effects_executed={} natural_suppressed={}",
-            report.count, transaction->runtimeGeneration, static_cast<unsigned>(nativeDesc.Format),
+        if (selectionRevoked)
+            LOG_INFO("HoYoShade BeforeSR selection changed during render; source color restored frame={} fence_value={}",
+                endpoint.frame, result.completion.value);
+        const bool effectsExecuted = result.EffectsExecuted();
+        const auto report = Get().executionReports.Next(endpoint.stage == Stage::BeforeSr && effectsExecuted ?
+            Diagnostics::ExecutionStream::BeforeSrEffectSubmit : Diagnostics::ExecutionStream::OwnedSubmit);
+        if (report.emit) LOG_INFO("HoYoShade stage owned render submitted stage={} report_count={} source_stream={} source_generation={} source_frame={} runtime_generation={} format={} state={} techniques={} fence_value={} effects_executed={} depth_bound={} depth_transform={} natural_suppressed={} target={} depth_direct={}",
+            Text(endpoint.stage), report.count, endpoint.stream, endpoint.generation, endpoint.frame,
+            transaction->runtimeGeneration, static_cast<unsigned>(nativeDesc.Format),
             static_cast<unsigned>(knownState), result.techniques, transaction->completion.value,
-            result.EffectsExecuted(), result.attempt.naturalSuppressed);
-        return result.techniques ? Reason::ExecutionUnverified : !effectInputsReady ? Reason::RequiredDepthUnavailable :
-            effectWarmup ? Reason::EffectInputsPending : Reason::SelectionPending;
+            effectsExecuted, result.depthAvailable, static_cast<unsigned>(depthSemantics.transform), result.attempt.naturalSuppressed,
+            direct ? "direct" : privateTarget ? "private-backbuffer" : "scratch", depthBound && depthRead->SamplesSource());
+        return result.techniques ? Reason::ExecutionUnverified :
+            inputWarmupRecorded ? Reason::EffectInputsPending : Reason::SelectionPending;
     } catch (...) {
         ++Get().overflow;
         (void)transitioned; // original state is uncertain; retain the whole batch
@@ -2160,18 +2625,24 @@ void OnDestroyQueue(reshade::api::command_queue* queue) noexcept
             Get().registry.DestroyQueue(Key(queue));
             for (auto &transaction : Get().transactions)
                 if (transaction.sdkQueue == queue) { transaction.orphaned = true; owner = Get().ownedBindingOwner; }
-            if (owner == 0 && nativeQueue && Get().ownedBinding.queue == nativeQueue)
+            const bool boundQueue = nativeQueue && (Get().ownedBinding.queue == nativeQueue ||
+                Get().ownedConsumerQueue.Get() == nativeQueue);
+            if (owner == 0 && boundQueue)
                 owner = Get().ownedBindingOwner;
-            if (owner && nativeQueue && Get().ownedBinding.queue == nativeQueue) {
+            if (owner && boundQueue) {
                 InvalidateDirect();
                 Get().ownedBinding = {};
                 Get().ownedDevice.Reset();
-                Get().ownedQueue.Reset();
+                Get().ownedConsumerQueue.Reset(); Get().ownedEffectQueue.Reset();
                 Get().ownedFactory.Reset();
                 Get().ownedBindingOwner = 0;
             }
         }
-        if (owner) OwnedRuntime::Retire(owner, 0);
+        if (owner) {
+            Get().ResetExternalLanes();
+            Get().ResetExternalFilterOwners();
+            OwnedRuntime::Retire(owner, 0);
+        }
     } catch (...) {}
 }
 void OnDestroyDevice(reshade::api::device* device) noexcept
@@ -2196,12 +2667,16 @@ void OnDestroyDevice(reshade::api::device* device) noexcept
                 InvalidateDirect();
                 Get().ownedBinding = {};
                 Get().ownedDevice.Reset();
-                Get().ownedQueue.Reset();
+                Get().ownedConsumerQueue.Reset(); Get().ownedEffectQueue.Reset();
                 Get().ownedFactory.Reset();
                 Get().ownedBindingOwner = 0;
             }
         }
-        if (owner) OwnedRuntime::Retire(owner, 0);
+        if (owner) {
+            Get().ResetExternalLanes();
+            Get().ResetExternalFilterOwners();
+            OwnedRuntime::Retire(owner, 0);
+        }
     } catch (...) {}
 }
 void OnSwapchainInit(reshade::api::swapchain* swapchain, bool) noexcept
@@ -2209,6 +2684,7 @@ void OnSwapchainInit(reshade::api::swapchain* swapchain, bool) noexcept
     try {
         CallbackGuard guard; if (!swapchain) return;
         const auto chain = swapchain->get_native();
+        if (guard.entered && !ownedOperation) InvalidateBridgeChain(chain);
         if (auto* direct = FindDirectChain(chain)) {
             direct->draining = (direct->access.load(std::memory_order_acquire) & DirectOwners) != 0;
             if (direct->epoch != UINT64_MAX) ++direct->epoch;
@@ -2458,10 +2934,11 @@ void ObserveRuntime(reshade::api::effect_runtime* runtime, RuntimeEvent event)
                     }();
                     const auto& diagnosticConfig = *Config::Instance();
                     const bool genshin = diagnosticGame == GameRouting::Identity::Genshin;
-                    const bool nrEnabled = diagnosticConfig.DlssNrEnabled.value_or_default();
-                    const bool finishedPicture = diagnosticConfig.DlssNrFinishedPicture.value_or_default();
-                    const bool beforeSr = diagnosticConfig.DlssNrRunBeforeSr.value_or_default();
-                    const bool deferredDlss = diagnosticConfig.DlssNrDeferredDlss.value_or_default();
+                    const bool nrEnabled = diagnosticConfig.DlssNrEnabled.ObservedValue();
+                    const bool finishedPicture = diagnosticConfig.DlssNrFinishedPicture.ObservedValue();
+                    const bool beforeSr = diagnosticConfig.DlssNrRunBeforeSr.ObservedValue();
+                    const bool deferredDlss = diagnosticConfig.DlssNrDeferredDlss.ObservedValue();
+                    const bool realFinishedPicture = DlssNr::SelectedPlacement() == GameRouting::NrPlacement::FinishedPicture;
                     const auto firstReject = id.api != 0xb000 ? NaturalQiGateReject::ApiNotD3D11 :
                         !id.nativeDevice ? NaturalQiGateReject::NativeDeviceMissing :
                         natural->thread != callbackThread ? NaturalQiGateReject::CallbackThreadMismatch :
@@ -2474,7 +2951,8 @@ void ObserveRuntime(reshade::api::effect_runtime* runtime, RuntimeEvent event)
                         !nrEnabled ? NaturalQiGateReject::NrDisabled :
                         !finishedPicture ? NaturalQiGateReject::NotFinishedPicture :
                         beforeSr ? NaturalQiGateReject::BeforeSrEnabled :
-                        deferredDlss ? NaturalQiGateReject::DeferredDlssEnabled : NaturalQiGateReject::Ready;
+                        deferredDlss ? NaturalQiGateReject::DeferredDlssEnabled :
+                        !realFinishedPicture ? NaturalQiGateReject::NotFinishedPicture : NaturalQiGateReject::Ready;
                     if (!natural->naturalQiGateReports || firstReject != natural->naturalQiGateLastReason) {
                         natural->naturalQiGateLastReason = firstReject;
                         const unsigned observation = ++natural->naturalQiGateReports;
@@ -2493,9 +2971,8 @@ void ObserveRuntime(reshade::api::effect_runtime* runtime, RuntimeEvent event)
                     return GameRouting::IdentifyExecutable(name.c_str());
                 }();
                 const auto& config = *Config::Instance();
-                if (game == GameRouting::Identity::Genshin && config.DlssNrEnabled.value_or_default() &&
-                    config.DlssNrFinishedPicture.value_or_default() && !config.DlssNrRunBeforeSr.value_or_default() &&
-                    !config.DlssNrDeferredDlss.value_or_default()) {
+                if (game == GameRouting::Identity::Genshin && config.DlssNrEnabled.ObservedValue() &&
+                    DlssNr::SelectedPlacement() == GameRouting::NrPlacement::FinishedPicture) {
                     natural->nativeCanonical.attempted = true;
                     natural->canonicalThread = GetCurrentThreadId();
                     auto* native = reinterpret_cast<ID3D11Device*>(static_cast<uintptr_t>(id.nativeDevice));
@@ -2588,6 +3065,15 @@ void ObserveRuntime(reshade::api::effect_runtime* runtime, RuntimeEvent event)
 // Requests are BEFORE notifications, never an acknowledgement or author ID.
 // No uniform payload, getters, allocations, waits or per-draw reporting here.
 
+ExternalLane* ExternalCallbackLane(reshade::api::effect_runtime* runtime, bool enrollment = false) noexcept
+{
+    if (auto* lane = Get().FindExternalLane(runtime)) return lane;
+    if (enrollment && runtime && acquiringExternalLane && !acquiringExternalLane->identity) {
+        acquiringExternalLane->identity = runtime;
+        return acquiringExternalLane;
+    }
+    return nullptr;
+}
 void SelectionEvent(reshade::api::effect_runtime* runtime, Selection::CacheEvent event) noexcept
 {
     ObservationSelectionRequested(); // Existing executionMutex, before lifecycle/preset/order mutation.
@@ -2608,7 +3094,9 @@ void SelectionEvent(reshade::api::effect_runtime* runtime, Selection::CacheEvent
     // owned work, before invalidating any borrowed reflection handles.
     Selection::Observe(runtime, event);
     for (auto& entry : Get().natural) Selection::Invalidate(entry.selection, runtime, event);
-    Selection::Invalidate(Get().soleSelection, runtime, event);
+    auto* lane = ExternalCallbackLane(runtime, event == Selection::CacheEvent::Init ||
+        event == Selection::CacheEvent::Reload);
+    Selection::Invalidate(lane ? lane->soleSelection : Get().soleSelection, runtime, event);
 }
 void OnInit(reshade::api::effect_runtime* runtime) noexcept
 { try { CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Init); if (guard.entered) ObserveRuntime(runtime, RuntimeEvent::Init); } catch (...) { ++Get().overflow; } }
@@ -2621,8 +3109,19 @@ void OnReload(reshade::api::effect_runtime* runtime) noexcept
     try {
         CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Reload);
         if (guard.entered) ObserveRuntime(runtime, RuntimeEvent::Reload);
-        if (Get().soleRuntime.load() && OwnedDepthReloadSerial(runtime))
-            Depth::Semantics::ObserveCompiled(Get().soleCompiledDepth, runtime, OwnedDepthReloadSerial(runtime));
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& compiled = lane ? lane->soleCompiledDepth : Get().soleCompiledDepth;
+        const auto reload = OwnedDepthReloadSerial(runtime);
+        if (Get().soleRuntime.load() && reload && (lane || Get().ownedBinding.externalLaneCount == 1))
+            Depth::Semantics::ObserveCompiled(compiled, runtime, reload);
+#ifdef HOYOSHADE_STAGE_TEST
+        if (Get().editor.workspace.files) {
+            std::printf("editor reload serial=%llu compiled effects=%zu\n", reload, compiled.effects.size());
+            for (const auto& effect : compiled.effects)
+                std::printf("editor reload effect=%s depth direction known=%d reversed=%d flipped=%d\n",
+                    effect.name.c_str(), effect.known, effect.reversed, effect.flipped);
+        }
+#endif
     } catch (...) { ++Get().overflow; }
 }
 void OnPreset(reshade::api::effect_runtime* runtime, const char*) noexcept
@@ -2640,7 +3139,11 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
 {
     RevokeObservationDemand();
     try {
-        CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Destroy); if (!guard.entered) return;
+        CallbackGuard guard; SelectionEvent(runtime, Selection::CacheEvent::Destroy);
+        if (runtime && (Get().scratchRuntime == runtime || Get().filterTiming.Runtime().identity == Key(runtime)))
+            Get().ResetExternalFilterOwners();
+        if (auto* lane = ExternalCallbackLane(runtime)) lane->DropEntry();
+        if (!guard.entered) return;
         NaturalCallbackReportScope delivery{runtime, RuntimeEvent::Destroy};
         uint64_t naturalLifetime = 0;
         // Destruction diagnostics reuse cached identity, never query a dying SDK object.
@@ -2652,7 +3155,7 @@ void OnDestroy(reshade::api::effect_runtime* runtime) noexcept
                 InvalidateDirect(0, Key(runtime));
                 OwnedRuntime::Retire(Get().ownedBinding.owner, Get().ownedBinding.generation);
                 Get().ownedBinding = {}; Get().ownedNatural = nullptr;
-                Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
+                Get().ResetExternalLanes();
             }
             entry.selection = {};
         }
@@ -2702,9 +3205,11 @@ bool OnOwnedStageEffects(reshade::api::effect_runtime* runtime, bool enabled) no
         std::lock_guard lock(Get().executionMutex);
         ObservationSelectionRequested(); // BEFORE request, not acknowledgement of the new state.
 
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
             Selection::Observe(runtime, Selection::CacheEvent::Order);
-            Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+            Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
         }
         Selection::RenderScope::SelectionRequested(runtime);
         return false;
@@ -2717,9 +3222,11 @@ bool OnOwnedStageTechnique(reshade::api::effect_runtime* runtime, reshade::api::
         std::lock_guard lock(Get().executionMutex);
         ObservationSelectionRequested(); // Old zero-selection Capture cannot be claimed again.
 
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
             Selection::Observe(runtime, Selection::CacheEvent::Order);
-            Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+            Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
         }
         Selection::RenderScope::SelectionRequested(runtime);
 
@@ -2732,11 +3239,13 @@ bool OnOwnedStageUniform(reshade::api::effect_runtime* runtime, reshade::api::ef
     try {
         std::lock_guard lock(Get().executionMutex);
         RevokeEnabledObservationDemand();
-        if (Get().soleRuntime.load() && Get().soleSelection.naturalRuntime == runtime) {
-            for (const auto& uniform : Get().soleSelection.uniforms) {
+        auto* lane = ExternalCallbackLane(runtime);
+        auto& selection = lane ? lane->soleSelection : Get().soleSelection;
+        if (Get().soleRuntime.load() && selection.naturalRuntime == runtime) {
+            for (const auto& uniform : selection.uniforms) {
                 if (uniform.natural.handle != variable.handle || !uniform.annotationSource.empty()) continue;
                 Selection::Observe(runtime, Selection::CacheEvent::Order);
-                Selection::Invalidate(Get().soleSelection, runtime, Selection::CacheEvent::Order);
+                Selection::Invalidate(selection, runtime, Selection::CacheEvent::Order);
                 break;
             }
         }
@@ -2747,13 +3256,13 @@ bool OnOwnedStageUniform(reshade::api::effect_runtime* runtime, reshade::api::ef
     return false;
 }
 
-bool KnownDiskIdentity(const wchar_t* path,HANDLE supplied) noexcept
+const CoreIdentity* KnownDiskIdentity(const wchar_t* path,HANDLE supplied) noexcept
 {
     // This identifies the inspected file on disk, not a hash of the loaded image.
-    constexpr unsigned char expected[] = {0x0c,0xee,0x63,0xf9,0xc9,0xf1,0x3f,0x3a,0xc9,0x09,0xc5,0xb4,0x90,0x3f,0x4d,0xbb,0x4b,0x71,0x9a,0x7a,0xb3,0xb4,0xf1,0x3b,0x0d,0xea,0xf8,0x3c,0x81,0x4b,0x94,0xf7};
     HANDLE file = supplied!=INVALID_HANDLE_VALUE?supplied:CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{}; bool ok = GetFileSizeEx(file, &size) && size.QuadPart == 5592064;
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    LARGE_INTEGER size{}; bool ok = GetFileSizeEx(file, &size) && std::any_of(std::begin(supportedCores), std::end(supportedCores),
+        [&](const CoreIdentity& candidate) { return size.QuadPart == candidate.size; });
     BCRYPT_ALG_HANDLE algorithm = nullptr; BCRYPT_HASH_HANDLE hash = nullptr;
     if (ok) ok = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0;
     if (ok) ok = BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
@@ -2763,11 +3272,21 @@ bool KnownDiskIdentity(const wchar_t* path,HANDLE supplied) noexcept
         if (!read) break;
         total += read; ok = BCryptHashData(hash, buffer, read, 0) >= 0;
     }
-    if (ok) ok = total == 5592064 && BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0 && !memcmp(digest, expected, sizeof(digest));
+    if (ok) ok = total == size.QuadPart && BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
     if (hash) BCryptDestroyHash(hash); if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    if(supplied==INVALID_HANDLE_VALUE)CloseHandle(file); return ok;
+    if(supplied==INVALID_HANDLE_VALUE)CloseHandle(file);
+    if (!ok) return nullptr;
+    constexpr char hex[] = "0123456789abcdef";
+    char text[65]{};
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        text[i * 2] = hex[digest[i] >> 4];
+        text[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    for (const auto& candidate : supportedCores)
+        if (candidate.size == total && std::strcmp(candidate.sha256, text) == 0) return &candidate;
+    return nullptr;
 }
-Reason Connect(HMODULE self)
+Reason Connect(HMODULE self, HMODULE managedCore = nullptr)
 {
     RevokeObservationDemand();
     HMODULE modules[1024]{}; DWORD bytes = 0;
@@ -2794,7 +3313,9 @@ Reason Connect(HMODULE self)
     if (!length || length >= std::size(path)) return Reason::IdentityRejected;
     const std::filesystem::path diskPath(path);
     if (_wcsicmp(diskPath.filename().c_str(), L"ReShade64.dll") ||
-        _wcsicmp(diskPath.parent_path().filename().c_str(), L"HoYoShade") || !KnownDiskIdentity(path)) return Reason::IdentityRejected;
+        _wcsicmp(diskPath.parent_path().filename().c_str(), L"HoYoShade")) return Reason::IdentityRejected;
+    const auto* identity = KnownDiskIdentity(path);
+    if (!identity) return Reason::IdentityRejected;
     CoreApi api;
     api.registerAddon = reinterpret_cast<CoreApi::RegisterAddon>(GetProcAddress(held, "ReShadeRegisterAddon"));
     api.unregisterAddon = reinterpret_cast<CoreApi::UnregisterAddon>(GetProcAddress(held, "ReShadeUnregisterAddon"));
@@ -2804,8 +3325,13 @@ Reason Connect(HMODULE self)
     api.destroyEffectRuntime = reinterpret_cast<CoreApi::DestroyEffectRuntime>(GetProcAddress(held, "ReShadeDestroyEffectRuntime"));
     api.getConfigValue = reinterpret_cast<CoreApi::GetConfigValue>(GetProcAddress(held, "ReShadeGetConfigValue"));
     api.getBasePath = reinterpret_cast<CoreApi::GetBasePath>(GetProcAddress(held, "ReShadeGetBasePath"));
+    api.setConfigValue = reinterpret_cast<CoreApi::SetConfigValue>(GetProcAddress(held, "ReShadeSetConfigValue"));
     if (!api.registerAddon || !api.unregisterAddon || !api.registerEvent || !api.unregisterEvent ||
         !api.createEffectRuntime || !api.destroyEffectRuntime || !api.getConfigValue || !api.getBasePath) return Reason::ExportsMissing;
+    if (identity->externalList) {
+        api.recordExternalList = reinterpret_cast<CoreApi::RecordExternalList>(GetProcAddress(held, "ReShadeRecordExternalD3D12ListV1"));
+        if (!api.recordExternalList) return Reason::ExportsMissing;
+    }
     if (!api.Handshake(self)) return Reason::RegistrationRejected;
     HMODULE pinned = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(held), &pinned)) {
@@ -2813,6 +3339,9 @@ Reason Connect(HMODULE self)
     }
     Get().api = api;
     Get().coreModule = held;
+#ifndef HOYOSHADE_STAGE_TEST
+    Get().soleRuntime.store(managedCore && held == managedCore, std::memory_order_relaxed);
+#endif
     using E = reshade::addon_event;
     api.Subscribe<E::init_effect_runtime>(OnInit); api.Subscribe<E::destroy_effect_runtime>(OnDestroy);
     api.Subscribe<E::init_command_list>(OnList); api.Subscribe<E::destroy_command_list>(OnDestroyList);
@@ -2830,7 +3359,7 @@ Reason Connect(HMODULE self)
     api.Subscribe<E::init_resource_view>(OnDomainView);
     Get().domainSubscriptionRequested.store(true,std::memory_order_release);
     Get().accepted.store(true, std::memory_order_release);
-    LOG_INFO("HoYoShade API20 registration accepted core_path={} disk_sha256=0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7 loaded_image_sha=UNKNOWN subscriptions_requested=20 callback_delivery=UNCONFIRMED stage_execution=false", diskPath.string());
+    LOG_INFO("HoYoShade API20 registration accepted core_path={} disk_sha256={} external_d3d12_list={} loaded_image_sha=UNKNOWN subscriptions_requested=20 callback_delivery=UNCONFIRMED stage_execution=false", Selection::Utf8(diskPath), identity->sha256, identity->externalList);
     return Reason::ExecutionUnverified;
 }
 }
@@ -2848,40 +3377,145 @@ Reason LoadManagedBeforeSrCore(HMODULE self, uint64_t settings) noexcept
         const auto moduleLength = GetModuleFileNameW(self, modulePath, DWORD(std::size(modulePath)));
         const auto exeLength = GetModuleFileNameW(nullptr, executablePath, DWORD(std::size(executablePath)));
         if (!moduleLength || moduleLength >= std::size(modulePath) || !exeLength || exeLength >= std::size(executablePath)) return Reason::CoreMissing;
-        const auto game = std::filesystem::path(executablePath).parent_path();
-        const auto config = game / L"ReShade.ini";
+        namespace fs = std::filesystem;
+        const fs::path module(modulePath), executable(executablePath);
+        const auto game = executable.parent_path();
+        const auto bundle = CorePaths::AdjacentBundle(module);
+        fs::path config;
+        constexpr auto configVariable = L"F6_BEFORE_SR_CONFIG";
+        const auto configLength = GetEnvironmentVariableW(configVariable, nullptr, 0);
+        bool configOverride = false;
+        if (configLength) {
+            std::wstring requested(configLength, L'\0');
+            const auto read = GetEnvironmentVariableW(configVariable, requested.data(), configLength);
+            if (read >= configLength) return Reason::InternalFailure;
+            if (read) {
+                requested.resize(read);
+                config = requested;
+                configOverride = true;
+            }
+        }
+        const bool bundled = !bundle.empty() && !configOverride;
         std::error_code error;
-        if (!std::filesystem::is_regular_file(config, error)) return Reason::CoreMissing;
-        std::vector<std::filesystem::path> directories {std::filesystem::path(modulePath).parent_path(), game};
-        if (Config::Instance()->MainDllPath.has_value()) directories.emplace_back(Config::Instance()->MainDllPath.value());
-        const auto core = CorePaths::Unique(directories);
+        fs::path core;
+        bool coreConfigFallback = false;
+        if (bundled) {
+            config = bundle / L"ReShade.ini";
+            if (!config.is_absolute() || !fs::is_regular_file(config, error)) {
+                LOG_WARN("HoYoShade bundled configuration missing: {}", Selection::Utf8(config));
+                return Reason::CoreBundleInvalid;
+            }
+            core = bundle / L"ReShade64.dll";
+            if (!fs::is_regular_file(core, error)) {
+                LOG_WARN("HoYoShade bundled core missing: {}", Selection::Utf8(core));
+                return Reason::CoreBundleInvalid;
+            }
+        } else {
+            if (!bundle.empty()) {
+                core = bundle / L"ReShade64.dll";
+                if (!fs::is_regular_file(core, error)) core.clear();
+            } else {
+                std::vector<fs::path> directories {module.parent_path(), game};
+                if (Config::Instance()->MainDllPath.has_value()) directories.emplace_back(Config::Instance()->MainDllPath.value());
+                core = CorePaths::Unique(directories);
+            }
+            if (configOverride) {
+                error.clear();
+                if (!config.is_absolute() || !fs::is_regular_file(config, error)) {
+                    LOG_WARN("HoYoShade F6_BEFORE_SR_CONFIG must name an absolute config file: {}", Selection::Utf8(config));
+                    return Reason::CoreMissing;
+                }
+            } else {
+                const auto matched = CorePaths::LauncherConfig(game, core);
+                if (matched.status == CorePaths::LauncherConfigStatus::AccessError) {
+                    LOG_WARN("HoYoShade configuration access failed ({}): {}", matched.error.value(), Selection::Utf8(matched.config));
+                    return Reason::CoreConfigInvalid;
+                }
+                if (matched.status != CorePaths::LauncherConfigStatus::Found) return Reason::CoreMissing;
+                config = matched.config;
+                coreConfigFallback = matched.coreFallback;
+            }
+        }
         if (core.empty() || !KnownDiskIdentity(core.c_str())) return Reason::IdentityRejected;
         // A concurrent external connection always remains externally owned.
         auto existing = Connect(self);
         if (existing != Reason::CoreMissing) return existing;
+        Editor::Workspace workspace;
+        if (bundled) {
+            workspace = Editor::Workspace::Prepare(config, bundle, Editor::UserPreset(executable), Editor::AssetLayout::DllBundle);
+            if (!workspace.files) {
+                LOG_WARN("HoYoShade bundled configuration or assets invalid: {}", Selection::Utf8(config));
+                return Reason::CoreBundleInvalid;
+            }
+        } else if (coreConfigFallback) {
+            workspace = Editor::Workspace::Prepare(config, core.parent_path(), Editor::UserPreset(executable),
+                Editor::AssetLayout::ExistingCore, core.parent_path(), true);
+            if (!workspace.files) {
+                LOG_WARN("HoYoShade launcher core configuration or saved preset invalid: {}", Selection::Utf8(config));
+                return Reason::CoreConfigInvalid;
+            }
+        }
         if (state.desiredSettings.load(std::memory_order_acquire) != settings) return Reason::CoreMissing;
-        constexpr auto variable = L"RESHADE_DISABLE_GRAPHICS_HOOK";
-        const DWORD required = GetEnvironmentVariableW(variable, nullptr, 0);
-        const bool absent = !required && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
-        std::wstring previous(required ? required : 1, L'\0');
-        if (required && GetEnvironmentVariableW(variable, previous.data(), required) >= required) return Reason::InternalFailure;
-        if (required) previous.resize(required - 1);
-        if (!SetEnvironmentVariableW(variable, L"1")) return Reason::InternalFailure;
+        CoreLoad::LoadEnvironment graphics, base, loading;
+        if (!graphics.Set(L"RESHADE_DISABLE_GRAPHICS_HOOK", L"1")) return Reason::InternalFailure;
+        // The explicit runtime INI holds absolute asset paths. The
+        // private base also lets the core initialize without any game INI.
+        if ((bundled || coreConfigFallback) &&
+            (!base.Set(L"RESHADE_BASE_PATH_OVERRIDE", workspace.files->directory.c_str()) ||
+             !loading.Set(L"RESHADE_DISABLE_LOADING_CHECK", L"1"))) return Reason::InternalFailure;
         CoreLoad::Witness witness;
-        const auto loaded = witness.Load(core.c_str());
-        const bool restored = SetEnvironmentVariableW(variable, absent ? nullptr : previous.c_str()) != FALSE;
-        if (!loaded) return Reason::CoreMissing;
+        const std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> moduleRef(witness.Load(core.c_str()), FreeLibrary);
+        const auto loaded = moduleRef.get();
+        const bool loadingRestored = loading.Restore();
+        const bool baseRestored = base.Restore();
+        const bool graphicsRestored = graphics.Restore();
+        const bool restored = loadingRestored && baseRestored && graphicsRestored;
+        if (!loaded) {
+            if (bundled) LOG_WARN("HoYoShade bundled core could not be loaded: {}", Selection::Utf8(core));
+            return bundled ? Reason::CoreBundleInvalid : Reason::CoreMissing;
+        }
         // No runtime is created until an authenticated BeforeSR input arrives.
         // The connection worker publishes acceptance with release ordering.
         const bool managed = restored && witness.FirstLoad(loaded);
-        if (managed) state.ownedConfigPath = Selection::Utf8(config);
-        state.soleRuntime.store(managed, std::memory_order_release);
-        const auto connected = Connect(self);
-        if (state.coreModule != loaded) state.soleRuntime.store(false, std::memory_order_release);
-        LOG_INFO("HoYoShade managed connection core_path={} main_ini={} ownership={} graphics_hook={} environment_restored={} stage=before-sr",
+        if (managed) {
+            state.ownedConfigPath = Selection::Utf8(config);
+            wchar_t value[32]{};
+            const auto length = GetPrivateProfileStringW(L"F6_BEFORE_SR", L"UnknownTransfer", L"", value,
+                DWORD(std::size(value)), config.c_str());
+            bool sourceValues = std::wstring_view(value, length) == L"SourceValues";
+            // Isolated overrides retain the fixture's exact config and never
+            // read or write the ordinary game's saved editor preset.
+            if (bundled || coreConfigFallback) {
+                state.ownedConfigPath = Selection::Utf8(workspace.config);
+                sourceValues = workspace.sourceValues;
+                state.editor.workspace = std::move(workspace);
+            } else if (!configOverride) {
+                try {
+                    const auto basePath = reinterpret_cast<CoreApi::GetBasePath>(GetProcAddress(loaded, "ReShadeGetBasePath"));
+                    char base[32768]{}; size_t size = sizeof(base);
+                    if (basePath) basePath(base, &size);
+                    if (*base && size < sizeof(base) - 1) {
+                        auto launcherWorkspace = Editor::Workspace::Prepare(config, std::filesystem::u8path(base),
+                            Editor::UserPreset(executable), Editor::AssetLayout::ExistingCore, core.parent_path());
+                        if (launcherWorkspace.files) {
+                            state.ownedConfigPath = Selection::Utf8(launcherWorkspace.config);
+                            sourceValues = launcherWorkspace.sourceValues;
+                            state.editor.workspace = std::move(launcherWorkspace);
+                        }
+                    }
+                } catch (...) {} // Existing runtime rendering may still use the original config.
+            }
+            state.unknownTransfer.store(sourceValues ? SourceValuesBit : 0, std::memory_order_relaxed);
+        }
+        const auto connected = Connect(self, managed ? loaded : nullptr);
+        LOG_INFO("HoYoShade managed connection core_path={} main_ini={} ownership={} graphics_hook={} environment_restored={} stage=before-sr unknown_transfer={} asset_layout={}",
             Selection::Utf8(core), Selection::Utf8(config), state.soleRuntime.load() ? "f6" : "external-or-rejected",
-            managed ? "disabled-by-loader" : "unverified", restored);
-        FreeLibrary(loaded); // accepted Connect pins the core; rejected core retains normal loader ownership
+            managed ? "disabled-by-loader" : "unverified", restored,
+            ManagedBeforeSrUnknownTransfer() == BeforeSrUnknownTransfer::NeoRgba8SourceValues ? "source-values" : "reject",
+            bundled ? "dll-relative" : configOverride ? "explicit-override" : coreConfigFallback ? "launcher-core-ini" : "legacy-launcher");
+        if (state.soleRuntime.load() && state.editor.workspace.files)
+            LOG_INFO("HoYoShade F6 filter editor runtime_ini={} saved_preset={}", state.ownedConfigPath,
+                Selection::Utf8(state.editor.workspace.saved));
         return connected;
     } catch (...) { return Reason::InternalFailure; }
 #else
@@ -3050,7 +3684,7 @@ ObservationDemand ReadObservationDemand() noexcept
         }
         // Off/zero selection is only demand, never GPU retirement. Historical
         // CPU cache roots alone do not subscribe; actual custody still refuses.
-        if (state.scratch || state.ownedBindingOwner) return {};
+        if (state.scratch || state.externalDepth || state.ownedBindingOwner) return {};
         // nextDirectLifetime is an enrollment serial, not a live consumer.
         // Check actual recording/retirement custody at this locked claim boundary;
         // scalar chain tombstones and cache keys alone do not subscribe draws.
@@ -3147,6 +3781,10 @@ void Testing::EnableHost(bool enabled) noexcept {
     const auto settings = (Get().desiredSettings.load() & ~EnabledBit) | (enabled ? EnabledBit : 0);
     Get().desiredSettings.store(settings); Get().appliedSettings.store(settings);
 }
+void Testing::SetBeforeSrWaitHook(void(*hook)() noexcept) noexcept
+{
+    beforeSrWaitHook.store(hook, std::memory_order_relaxed);
+}
 bool Testing::BeforePresent(reshade::api::effect_runtime* runtime, IDXGISwapChain* chain) noexcept
 {
     return runtime && chain && BeforeStageNaturalPresent(runtime->get_command_queue(), runtime->get_device(),
@@ -3157,11 +3795,24 @@ bool Testing::ConnectHost(HMODULE self, const char* config, Stage stage, bool so
     RevokeObservationDemand();
     if (!self || !config || Get().started.exchange(true)) return false;
     try {
-        Get().ownedConfigPath = config; Get().soleRuntime.store(soleRuntime); Get().stage.store(static_cast<unsigned>(stage));
+        Get().ownedConfigPath = Get().editor.workspace.files ? Selection::Utf8(Get().editor.workspace.config) : config;
+        Get().soleRuntime.store(soleRuntime); Get().stage.store(static_cast<unsigned>(stage));
         const uint64_t settings = (uint64_t{1} << SettingsShift) | EnabledBit | static_cast<unsigned>(stage);
         Get().desiredSettings.store(settings); Get().appliedSettings.store(settings);
         Get().enabled.store(true); Get().core.store(Connect(self));
         return Get().accepted.load();
+    } catch (...) { return false; }
+}
+bool Testing::PrepareHostEditor(const char* config, const char* base, const char* saved) noexcept
+{
+    if (!config || !base || !saved || Get().started.load()) return false;
+    try {
+        auto workspace = Editor::Workspace::Prepare(std::filesystem::u8path(config),
+            std::filesystem::u8path(base), std::filesystem::u8path(saved));
+        if (!workspace.files) return false;
+        Get().unknownTransfer.store(workspace.sourceValues ? SourceValuesBit : 0);
+        Get().editor.workspace = std::move(workspace);
+        return true;
     } catch (...) { return false; }
 }
 #endif
@@ -3222,6 +3873,99 @@ bool Selected(Stage stage) noexcept
     return desired && desired == applied && SettingsEnabled(applied) &&
         !Get().connecting.load(std::memory_order_acquire) &&
         SettingsStage(applied) == static_cast<unsigned>(stage);
+}
+
+Diagnostics::FilterTimingView Diagnostics::ReadFilterTiming() noexcept
+{
+    try {
+        auto& state = Get();
+        std::unique_lock lock(state.executionMutex, std::try_to_lock);
+        if (!lock.owns_lock() || inCallback || ownedOperation || stageActive) return {};
+        if (!Selected(Stage::BeforeSr)) {
+            state.ResetExternalFilterOwners();
+            return {};
+        }
+        const auto now = GetTickCount64();
+        CollectExternalFilterTiming(state, now);
+        const auto& latest = state.latestStage;
+        if (now < latest.observedAt || now - latest.observedAt > FilterSampleMaxAgeMs)
+            state.latestExternalFilterUse.reset();
+        if (!latest.known || latest.stage != Stage::BeforeSr || latest.output != OutputKind::Original ||
+            latest.reason == Reason::DuplicateFrame || latest.reason == Reason::StaleFrame) return {};
+        if (latest.filterTimingTracked ?
+            state.filterTiming.Source().settings != state.appliedSettings.load(std::memory_order_acquire) :
+            latest.observedAt <= state.filterSettingsAppliedAt) return {};
+        const auto callerQueue = latest.filterTimingTracked && !state.filterTiming.Source().consumerQueue &&
+            latest.reason == Reason::ExecutionUnverified && state.latestExternalFilterUse ?
+            state.latestExternalFilterUse->TimingQueue(false) : nullptr;
+        const auto attempt = ClassifyFilterAttempt(latest.submission == SubmissionState::Submitted || bool(callerQueue),
+            latest.submission == SubmissionState::Untouched, latest.techniques);
+        return state.filterTiming.Read(attempt, latest.observedAt, now,
+            latest.filterTimingTracked && attempt == FilterAttempt::EffectsSubmitted && FilterRuntimeCurrent(state), Key(callerQueue.Get()));
+    } catch (...) { return {}; }
+}
+
+BeforeSrUnknownTransfer ManagedBeforeSrUnknownTransfer() noexcept
+{
+    const auto& state = Get();
+    return state.soleRuntime.load(std::memory_order_acquire) && state.accepted.load(std::memory_order_acquire) &&
+        (state.unknownTransfer.load(std::memory_order_relaxed) & SourceValuesBit) ?
+        BeforeSrUnknownTransfer::NeoRgba8SourceValues : BeforeSrUnknownTransfer::Reject;
+}
+
+namespace Editor {
+Status Read() noexcept
+{
+    auto& state = Get();
+    const bool managed = state.accepted.load(std::memory_order_acquire) && state.soleRuntime.load(std::memory_order_acquire);
+    return state.editor.Read(managed, managed && bool(state.editor.workspace.files),
+        ManagedBeforeSrUnknownTransfer() == BeforeSrUnknownTransfer::NeoRgba8SourceValues);
+}
+bool Request(Edit edit) noexcept
+{
+    auto& state = Get();
+    if (!Selected(Stage::BeforeSr) || !state.accepted.load(std::memory_order_acquire) ||
+        !state.soleRuntime.load(std::memory_order_acquire) || !state.editor.workspace.files) return false;
+    const bool enableMxao = edit.action == Action::EnableMxao;
+    if (!state.editor.Request(std::move(edit))) return false;
+    if (enableMxao) SetSourceValues(true);
+    return true;
+}
+SaveResult SavePreset() noexcept
+{
+    auto& state = Get();
+    if (!state.accepted.load(std::memory_order_acquire) || !state.soleRuntime.load(std::memory_order_acquire) ||
+        !state.editor.workspace.files) return SaveResult::None;
+    return state.editor.SavePreset(ManagedBeforeSrUnknownTransfer() == BeforeSrUnknownTransfer::NeoRgba8SourceValues);
+}
+SaveResult ReadPresetSave() noexcept { return Get().editor.ReadPresetSave(); }
+bool SetSourceValues(bool enabled) noexcept
+{
+    auto& state = Get();
+    if (!Selected(Stage::BeforeSr) || !state.accepted.load(std::memory_order_acquire) ||
+        !state.soleRuntime.load(std::memory_order_acquire) || !state.editor.workspace.files) return false;
+    const uint64_t mode = enabled ? SourceValuesBit : 0;
+    auto previous = state.unknownTransfer.load(std::memory_order_acquire);
+    do {
+        if ((previous & SourceValuesBit) == mode) return true;
+        if (previous >= UINT64_MAX - 1) return false;
+    } while (!state.unknownTransfer.compare_exchange_weak(previous,
+        ((previous & ~SourceValuesBit) + 2) | mode, std::memory_order_acq_rel, std::memory_order_acquire));
+    RevokeObservationDemand();
+    LOG_INFO("HoYoShade filter editor color input mode={}", enabled ? "source-values" : "reject");
+    return true;
+}
+}
+
+void ReportBeforeSrDlssOutput(const StageResult& stage, const ColorEndpoint& input,
+    ID3D12Resource* output, uint64_t fenceValue) noexcept
+{
+    if (!output || !fenceValue || !stage.BeforeSrInputMatches(input)) return;
+    const auto report = Get().executionReports.Next(Diagnostics::ExecutionStream::BeforeSrDlssOutput);
+    if (!report.emit) return;
+    LOG_INFO("HoYoShade BeforeSR DLSS output delivered report_count={} source_stream={} source_generation={} source_frame={} input=0x{:x} output=0x{:x} filter_fence_value={} sr_fence_value={} techniques={} depth_bound={}",
+        report.count, input.stream, input.generation, input.frame, Key(input.color), Key(output),
+        stage.completion.value, fenceValue, stage.techniques, stage.depthAvailable);
 }
 
 bool NativeBeforeSrAvailable(const NaturalAssociation::Source* source) noexcept
@@ -3544,6 +4288,7 @@ struct StageReportScope
 {
     const ColorEndpoint& endpoint;
     const StageResult& result;
+    bool filterTimingTracked = false;
     uint64_t naturalRuntime = 0, naturalLifetime = 0;
     NaturalAssociation::SelectionDonor donor;
     Identity donorIdentity;
@@ -3563,7 +4308,8 @@ struct StageReportScope
             // on whether a log emits or its sink throws. executionMutex is held.
             Get().latestStage = {true, endpoint.stage, result.reason, result.attempt.state,
                 result.techniques, naturalRuntime, naturalLifetime, endpoint.stream,
-                endpoint.generation, endpoint.frame, endpoint.output, result.attempt.naturalSuppressed};
+                endpoint.generation, endpoint.frame, endpoint.output, result.attempt.naturalSuppressed,
+                result.depthAvailable, filterTimingTracked, GetTickCount64()};
             const auto stage = static_cast<unsigned>(endpoint.stage);
             const auto output = static_cast<unsigned>(endpoint.output);
             if (stage < 1 || stage > 3 || output >= 3) return;
@@ -3946,14 +4692,19 @@ bool EnsureDx11Binding(uint64_t owner,ID3D11Device* device,ID3D11DeviceContext* 
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return false;
     const auto oldOwner=Get().ownedBindingOwner;
-    Get().scratch.reset();Get().scratchRuntime=nullptr;Get().scratchGeneration=0;
-    Get().ownedFactory=factory;Get().ownedDevice.Reset();Get().ownedQueue.Reset();
+    Get().ResetExternalFilterOwners();
+    Get().ResetExternalLanes();
+    Get().effectPreparation = {};
+    Get().ownedFactory=factory;Get().ownedDevice.Reset();
+    Get().ownedConsumerQueue.Reset();Get().ownedEffectQueue.Reset();
     Get().ownedBindingOwner=owner;++Get().ownedBindingGeneration;
     Get().selectionConfigPath=Get().ownedConfigPath;
     auto& b=Get().ownedBinding;b={};b.owner=owner;b.generation=Get().ownedBindingGeneration;
     b.device11=device;b.context11=context;b.factory=factory.Get();b.width=width;b.height=height;b.format=runtimeFormat;
     b.configPathUtf8=Get().selectionConfigPath.c_str();b.exclusiveRuntime=Get().soleRuntime.load();
-    if(oldOwner){OwnedRuntime::Retire(oldOwner);OwnedRuntime::TryCollect();}
+    b.configLifetime=Get().editor.workspace.files;
+    OwnedRuntime::PublishBinding(owner, b.generation);
+    if(oldOwner) OwnedRuntime::TryCollect();
     return true;
 }
 }
@@ -3967,14 +4718,20 @@ BeforeSrDx11::BeforeSrDx11(ID3D11DeviceContext* context,const interop::BeforeSrI
     DrawObservationDx11::InternalScope internal;
     try {
         const auto& f=input->frame;
+        auto& status = Get().latestStage;
+        status = {};
+        status.known = true; status.stage = Stage::BeforeSr;
+        status.stream = stream; status.frame = f.frame; status.observedAt = GetTickCount64();
+        status.reason = Reason::DeviceMismatch;
         if(f.context!=context || !f.color || !f.depth || !f.motion || !f.render_width || !f.render_height ||
             context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE ||
             !interop::BeforeSrTextureMatches(f.color,f.render_width,f.render_height,f.color_storage_format))return;
         Microsoft::WRL::ComPtr<ID3D11Device> device,owner;context->GetDevice(&device);f.color->GetDevice(&owner);
         if(!device || owner!=device || FAILED(device->GetDeviceRemovedReason()))return;
         const BeforeSrBinding binding{context,f.color,f.depth,f.motion,f.color_storage_format,f.color_storage_format,f.render_width,f.render_height};
-        const auto admission=ResolveBeforeSrInput(input,binding);
-        if(!admission.formats)return;
+        const auto admission=ResolveBeforeSrInput(input,binding,ManagedBeforeSrUnknownTransfer());
+        if(!admission.formats) { status.reason = Reason::ColorSpaceUnknown; return; }
+        status.reason = Reason::NoRuntime;
         const auto& formats=admission.formats.transport;
         if(Get().workDevice11!=device || Get().workContext11.Get()!=context || !Get().workState11) {
             Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context1;
@@ -3994,17 +4751,28 @@ BeforeSrDx11::BeforeSrDx11(ID3D11DeviceContext* context,const interop::BeforeSrI
         if(lease_.BeginFrame(&detail)!=OwnedRuntime::Status::Ready)return;
         runtime=lease_.Runtime();sdk=lease_.Device();list=lease_.List();
         auto& selection=Get().soleSelection;
+        status.reason = Reason::SelectionPending;
+        const auto change = Get().editor.OnRender(runtime, Get().api, lease_.Generation());
+        if (change != Editor::RenderChange::None) Selection::InvalidateNatural(selection, false);
+        if (change == Editor::RenderChange::Reloading) return;
         Selection::Capture(runtime,Get().api,selection,false,lease_.Generation(),Selection::CaptureAccess::SoleRuntime);
         Depth::Clear(runtime);
         if(!Selection::HasEnabledTechniques(selection) || selection.mappingDirty ||
             selection.boundRuntime!=runtime || selection.boundGeneration!=lease_.Generation())return;
         const auto requirements=EffectRequirements::Inspect(selection);
-        if(requirements.status!=EffectRequirements::Status::Ready)return;
+        if(requirements.status!=EffectRequirements::Status::Ready) { status.reason = Reason::EffectOrderInvalid; return; }
+        const EffectPreparation::Key effectKey{lease_.Generation(), stream, Get().ownedBinding.generation,
+            selection.snapshots, requirements.launchpadNormals ? OwnedDepthReloadSerial(runtime) : 0,
+            requirements.normalsMode};
+        const bool effectWarmup = requirements.launchpadNormals && !Get().effectPreparation.Ready(effectKey);
         const bool reversed=(f.flags&interop::k_sr_depth_inverted)!=0;
-        const bool depthQualified=f.guides_known &&
-            interop::BeforeSrTextureMatches(f.depth,f.render_width,f.render_height,DXGI_FORMAT_R32_FLOAT) &&
-            Depth::Semantics::InspectDirections(Get().soleCompiledDepth,runtime,selection,reversed,false,OwnedDepthReloadSerial).outcome==Depth::Semantics::Outcome::Ready;
-        if(requirements.depth && !depthQualified)return;
+        const bool flipDepth = FilterDepthFlipY();
+        const bool currentDepth=f.guides_known &&
+            interop::BeforeSrTextureMatches(f.depth,f.render_width,f.render_height,DXGI_FORMAT_R32_FLOAT);
+        const auto depthSemantics=currentDepth ? Depth::Semantics::InspectDirections(Get().soleCompiledDepth,
+            runtime,selection,reversed,flipDepth,true,OwnedDepthReloadSerial) : Depth::Semantics::Result{};
+        const bool depthQualified=depthSemantics.outcome==Depth::Semantics::Outcome::Ready;
+        if(requirements.depth && !depthQualified) { status.reason = Reason::RequiredDepthUnavailable; return; }
         if(Get().scratchGeneration!=lease_.Generation() || Get().scratchRuntime!=runtime ||
             Get().scratchFormat!=formats.working || Get().scratchSrgb!=formats.srgb) {
             Get().scratch.reset();Get().scratchGeneration=lease_.Generation();Get().scratchRuntime=runtime;
@@ -4030,40 +4798,53 @@ BeforeSrDx11::BeforeSrDx11(ID3D11DeviceContext* context,const interop::BeforeSrI
         auto inputs=std::make_shared<NativeDx11Inputs>();inputs->color=f.color;inputs->depth=f.depth;inputs->motion=f.motion;
         if(!lease_.KeepAlive(target) || !lease_.KeepAlive(inputs))return;
         bool depthBound=false;
-        if(depthQualified) {
-            auto& depth=bundle->depth;
-            if(!depth.copy.handle || !depth.srv.handle) {
-                depth.Destroy(sdk); // A partial creation has never been submitted.
-                reshade::api::resource_desc d{};d.type=reshade::api::resource_type::texture_2d;
-                d.texture.width=f.render_width;d.texture.height=f.render_height;d.texture.depth_or_layers=d.texture.levels=d.texture.samples=1;
-                d.texture.format=reshade::api::format::r32_float;d.heap=reshade::api::memory_heap::default_;
-                d.usage=reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest;
-                const reshade::api::resource_view_desc view(reshade::api::format::r32_float,0,1,0,1);
-                depth.device=sdk;
-                if(!sdk->create_resource(d,nullptr,reshade::api::resource_usage::shader_resource,&depth.copy) ||
-                    !sdk->create_resource_view(depth.copy,reshade::api::resource_usage::shader_resource,view,&depth.srv)) {
-                    depth.Destroy(sdk); return;
-                }
-            }
-            list->copy_resource({reinterpret_cast<uint64_t>(f.depth)},depth.copy);
-            depthBound=Depth::BindTexture(runtime,depth.srv,reversed,false);
+        if(depthQualified && Depth::PrepareCopy(sdk,runtime,bundle->depth,f.render_width,f.render_height,
+            DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32_FLOAT,depthSemantics.transform)) {
+            const auto view=bundle->depth.RecordCopy(list,{reinterpret_cast<uint64_t>(f.depth)},depthSemantics.transform);
+            depthBound=Depth::BindTexture(runtime,view,reversed != Depth::ReversesZ(depthSemantics.transform),
+                flipDepth != Depth::FlipsY(depthSemantics.transform));
         }
-        if(requirements.depth && !depthBound)return;
+        if(requirements.depth && !depthBound) { status.reason = Reason::RequiredDepthUnavailable; return; }
+        status.depthBound = depthBound;
         list->copy_resource({reinterpret_cast<uint64_t>(f.color)},bundle->color);
-        Selection::RenderScope render(selection,runtime,lease_.Generation(),list,bundle->linear,bundle->srgb);
-        if(!render.Ready())return;
-        runtime->render_effects(list,bundle->linear,bundle->srgb);
-        const auto techniques=render.RecordedTechniques();
+        uint64_t techniques = 0;
+        {
+            Selection::RenderScope render(selection,runtime,lease_.Generation(),list,bundle->linear,bundle->srgb);
+            if (render.Ready()) runtime->render_effects(list,bundle->linear,bundle->srgb);
+            techniques = render.RecordedTechniques();
+        }
         Depth::Clear(runtime);
         if(!techniques)return; // permutation compilation is warmup, never filtered input evidence
+        if (effectWarmup) {
+            // MXAO's IPC request primes Launchpad for a later frame. SR reads
+            // the original color here, so the scratch batch has no SR reader.
+            OwnedRuntime::Completion completion;
+            status.reason = Reason::EffectInputsPending;
+            if (lease_.Submit(completion) == OwnedRuntime::Status::Ready) {
+                status.submission = SubmissionState::Submitted;
+                Get().effectPreparation = {effectKey, std::move(completion)};
+                static std::atomic<uint64_t> warmups{0};
+                if (OwnedRuntime::ShouldReportDiagnosticCount(++warmups))
+                    LOG_INFO("HoYoShade BeforeSR native warmup submitted stream={} frame={} techniques={}",
+                        stream, f.frame, techniques);
+            } else status.reason = Reason::FenceUnavailable;
+            lease_ = {};
+            return;
+        }
         auto* resource=reinterpret_cast<ID3D11Resource*>(bundle->color.handle);
         if(!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&color_))))return;
+        stream_ = stream; frame_ = f.frame; recorded_ = techniques;
+        status.reason = Reason::ExecutionUnverified;
+        status.submission = SubmissionState::RecordedOrUncertain;
         static std::atomic<uint64_t> executed{0};
         if (OwnedRuntime::ShouldReportDiagnosticCount(++executed))
-        LOG_INFO("HoYoShade BeforeSR native executed source_values={} format={} techniques={} stream={} frame={}",
-            formats.domain==ColorContract::Domain::SourceValues,static_cast<unsigned>(f.color_storage_format),techniques,stream,f.frame);
+        LOG_INFO("HoYoShade BeforeSR native executed source_values={} format={} techniques={} stream={} frame={} depth_bound={} depth_transform={}",
+            formats.domain==ColorContract::Domain::SourceValues,static_cast<unsigned>(f.color_storage_format),techniques,
+            stream,f.frame,depthBound,static_cast<unsigned>(depthSemantics.transform));
     } catch(...) { color_.Reset(); }
 }
+#include "HoYoShade_ExternalBeforeSr.inl"
+
 BeforeSrDx11::~BeforeSrDx11()
 {
     if(!lease_)return;
@@ -4073,7 +4854,13 @@ BeforeSrDx11::~BeforeSrDx11()
     DrawObservationDx11::InternalScope internal;
     OwnedOperation ownedCall;
     OwnedRuntime::Completion completion;
-    (void)lease_.Submit(completion);
+    const auto submitted = lease_.Submit(completion) == OwnedRuntime::Status::Ready;
+    auto& status = Get().latestStage;
+    if (recorded_ && status.stage == Stage::BeforeSr && status.stream == stream_ && status.frame == frame_) {
+        status.submission = submitted ? SubmissionState::Submitted : SubmissionState::RecordedOrUncertain;
+        status.techniques = submitted ? recorded_ : 0;
+        if (!submitted) status.reason = Reason::FenceUnavailable;
+    }
 }
 
 StageResult RenderStage(const ColorEndpoint& endpoint) noexcept
@@ -4084,12 +4871,18 @@ StageResult RenderStage(const ColorEndpoint& endpoint) noexcept
     // No natural pointer outlives this lease. Destruction/init/resize/reload
     // callbacks take the same recursive lock; synchronous effects callbacks
     // can reenter without publishing an owned runtime as a natural one.
-    std::lock_guard lifetime(Get().executionMutex);
+    std::unique_lock lifetime(Get().executionMutex);
     if (!Selected(endpoint.stage) || stageActive) return result;
     struct StageGuard { StageGuard() { RevokeObservationDemand(); stageActive = true; } ~StageGuard() { stageActive = false; } } stageGuard;
     Get().latestEpochWait = {};
     AssociationDiagnostics::Increment(Get().stageAttempts);
     StageReportScope observation{endpoint, result};
+    if (endpoint.stage == Stage::BeforeSr && endpoint.output == OutputKind::Original) {
+        auto& state = Get();
+        state.filterTiming.BeginSource({endpoint.stream, endpoint.generation, Key(endpoint.queue),
+            state.appliedSettings.load(std::memory_order_acquire)}, state.latestStage.filterTimingTracked);
+        observation.filterTimingTracked = true;
+    }
 
     try {
         result.reason = Get().core.load(std::memory_order_acquire);
@@ -4158,7 +4951,8 @@ StageResult RenderStage(const ColorEndpoint& endpoint) noexcept
             result.reason = Reason::ExtentMismatch; return result;
         }
         reshade::api::resource_usage usage{};
-        if (!ResolveColorFormats(endpoint, desc.Format)) { result.reason = Reason::UnsupportedFormat; return result; }
+        const auto formats = ResolveColorFormats(endpoint, desc.Format);
+        if (!formats) { result.reason = Reason::UnsupportedFormat; return result; }
         if (!ToResourceUsage(endpoint.state, usage)) { result.reason = Reason::StateUnknown; return result; }
         const auto& ready = endpoint.ready;
         if (!ready.queue || !ready.fence || !ready.value || ready.value == UINT64_MAX) {
@@ -4180,23 +4974,25 @@ StageResult RenderStage(const ColorEndpoint& endpoint) noexcept
             (endpoint.naturalContract == NaturalSourceContract::BeforeSrInput ||
              endpoint.naturalContract == NaturalSourceContract::BeforeSrOwnedRuntimeWithSelectionDonor);
         if (sole) {
+            const ManagedBeforeSrFrame frame{endpoint};
+            if (const auto blocked = ManagedBeforeSrBatchBlocker(frame, formats.runtime, device.Get(), lifetime)) {
+                result.reason = *blocked;
+                return result;
+            }
             Request request{endpoint.stage, Key(device.Get()), Key(endpoint.queue), 1,
                 endpoint.stream, endpoint.generation, endpoint.frame, 0xc000};
             Decision decision;
             { std::lock_guard lock(Get().mutex); decision = Get().registry.InspectOwned(request, Get().stage.load()); }
             if (!decision.executionAllowed) { result.reason = decision.reason; return result; }
-            if (ready.queue != endpoint.queue && FAILED(endpoint.queue->Wait(ready.fence, ready.value))) {
-                result.reason = Reason::FenceUnavailable;
-            } else {
-                OwnedRuntime::Detail detail;
-                result.reason = RecordStage(request, decision, endpoint, result, detail, immutable,
-                    Get().soleSelection, nullptr, nullptr, nullptr, nullptr);
-            }
+            OwnedRuntime::Detail detail;
+            result.reason = RecordStage(request, decision, endpoint, result, detail, immutable,
+                Get().soleSelection, nullptr, nullptr, nullptr, nullptr, &frame);
             if (result.attempt.CanRetry()) {
                 std::lock_guard lock(Get().mutex); Get().registry.ReleaseClaim(request, 0);
             }
             return result;
         }
+        if (observation.filterTimingTracked) Get().filterTiming.BindRuntime({});
         State::Natural* natural = nullptr;
         State::Natural* suppress = nullptr;
         NaturalAssociation::SelectionDonor donor;
@@ -4458,7 +5254,8 @@ void RetirePhysicalOutput(uint64_t stream) noexcept
         if (slot.occupied && slot.key.stream == stream) { slot.revoked = true; slot.owner.reset(); }
     RetireCompletedTransactions();
     if (Get().ownedBindingOwner == stream) {
-        Get().scratch.reset(); Get().scratchRuntime = nullptr; Get().scratchGeneration = 0;
+        Get().ResetExternalFilterOwners();
+        Get().ResetExternalLanes();
         Get().ownedBinding = {}; Get().ownedBindingOwner = 0; Get().ownedNatural = nullptr;
     }
     OwnedRuntime::Retire(stream);
@@ -4564,9 +5361,10 @@ void NotifyNativeSubmit(ID3D12CommandQueue* queue, UINT count,
                         ID3D12CommandList* const* lists) noexcept
 {
     try {
-        if (!queue || !lists || !count || !Get().accepted.load(std::memory_order_acquire)) return;
+        if (ownedOperation || !queue || !lists || !count || !Get().accepted.load(std::memory_order_acquire)) return;
         // Disable/transition cannot strand existing leases or GPU readers.
-        std::lock_guard lifetime(Get().executionMutex);
+        std::unique_lock lifetime(Get().executionMutex, std::try_to_lock);
+        if (!lifetime.owns_lock()) return; // collection is also polled at the next render boundary
         OwnedOperation collection;
         // OwnedRuntime::Lease::Submit already flushes the SDK immediate list
         // and signals the same native queue. This hook is collection-only;

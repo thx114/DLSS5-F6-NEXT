@@ -2,8 +2,10 @@
 
 #include "SysUtils.h"
 #include <dlssnr/PassLimits.h>
+#include <dlssnr/LayerResolution.h>
 #include "State.h"
 #include "native/NativeLowLatencyRule.h"
+#include "native/FramerateLatencyInput.h"
 
 #include <functional>
 #include <atomic>
@@ -14,6 +16,8 @@
 #include <vector>
 #include <runtime/ObservedSetting.h>
 #include <inputs/taa/TaaProfile.h>
+#include <mods/gimi/GimiSelection.h>
+#include <array>
 
 enum HasDefaultValue
 {
@@ -54,6 +58,16 @@ template <class T, HasDefaultValue defaultState = WithDefault> class CustomOptio
         }
         _volatile = true;
         std::optional<T>::operator=(value);
+    }
+
+    constexpr void stage_for_config(const T& value)
+        requires(defaultState != NoDefault)
+    {
+        if (!this->has_value())
+            std::optional<T>::operator=(_defaultValue);
+
+        _configIni = value;
+        _volatile = true;
     }
 
     // Use this when first setting a CustomOptional
@@ -141,6 +155,11 @@ template <class T, HasDefaultValue defaultState = WithDefault> class CustomOptio
             return this->value();
 
         return std::nullopt;
+    }
+
+    constexpr std::optional<T> explicit_value_for_config() const
+    {
+        return _volatile ? _configIni : static_cast<const std::optional<T>&>(*this);
     }
 
     constexpr T value_for_config_or(T other)
@@ -276,6 +295,7 @@ class Config
     // Preserve the existing Genshin presentation default. The shared placement
     // selector disables this adapter for a real pre/post-SR comparison.
     FramePipeline::ObservedSetting<CustomOptional<bool>,bool> DlssNrGenshinPresentPipeline { true };
+    FramePipeline::ObservedSetting<CustomOptional<bool>,bool> DlssNrLegacyGenshinScene { false };
     // Generate NR before SR, upscale its signed contribution with a private DLSS feature,
     // and apply it after the game's upscaler. Takes precedence over RunBeforeSR; opt-in.
     FramePipeline::ObservedSetting<CustomOptional<bool>,bool> DlssNrDeferredDlss { false };
@@ -290,6 +310,17 @@ class Config
     // Full frames: how far the model's new detail is pulled toward the moved previous detail (0..1), so full and
     // reused frames differ less. 0 = off.
     CustomOptional<float> DlssNrDetailReuseSteady { 0.0f };
+    // Independent full-model residual reconstruction. Existing reuse settings are retained.
+    CustomOptional<bool> DlssNrReconstruction { false };
+    CustomOptional<bool> DlssNrReconstructionFlipGainY { false };
+    CustomOptional<float> DlssNrReconstructionStrength { 0.85f };
+    CustomOptional<float> DlssNrReconstructionSpatial { 0.45f };
+    CustomOptional<float> DlssNrReconstructionResponse { 0.75f };
+    CustomOptional<float> DlssNrReconstructionFinalStabilityMix { 0.0f };
+    CustomOptional<float, NoDefault> DlssNrReconstructionDepthTolerance;
+    CustomOptional<float, NoDefault> DlssNrReconstructionMotionTolerance;
+    CustomOptional<float, NoDefault> DlssNrReconstructionColourTolerance;
+    CustomOptional<uint32_t> DlssNrReconstructionHistoryMs { 100 };
     CustomOptional<bool> DlssNrPresentedTemporalDetail { false }; // opt-in, current-picture D3D12 history only
     // Zero disables long-detail carry. Positive milliseconds control its decay;
     // the separate final stabilizer may run with long-detail duration set to zero.
@@ -304,13 +335,14 @@ class Config
     CustomOptional<float> DlssNrPresentedTemporalColourTolerance { 0.08f };
     CustomOptional<float> DlssNrPresentedTemporalMotionTolerance { 2.0f };
     CustomOptional<float> DlssNrPresentedTemporalNoiseFloor { 0.01f };
-    CustomOptional<uint32_t> DlssNrPresentedTemporalStabilityMs { 0 };
-    CustomOptional<float> DlssNrPresentedTemporalStabilityFloor { 0.65f };
-    CustomOptional<float> DlssNrPresentedTemporalStabilityClamp { 0.08f };
     CustomOptional<bool> DlssNrGameMotionReuse { true };
     CustomOptional<bool> DlssNrMotionYInverted { false };
     CustomOptional<bool> DlssNrDepthTextureFlipY { false };
     CustomOptional<bool> DlssNrMotionTextureFlipY { false };
+    // 0 = Auto (apply NGX MVJittered cancellation), 1 = Off, 2 = Inverted sign
+    CustomOptional<uint32_t> DlssNrMotionJitterCancelMode { 0 };
+    // Non-spatial nvngx_dlssnr MVecScale units: 0 = MVecSubrect (default), 1 = ModelSize (workWidth x workHeight)
+    CustomOptional<uint32_t> DlssNrModelMvScaleMode { 0 };
     // Number of rendered frames between full NR model evaluations. 1 means every frame
     // (detail reuse is effectively disabled); 2..8 reuse the saved detail in between.
     CustomOptional<uint32_t> DlssNrDetailReuseInterval { 3 };
@@ -380,9 +412,13 @@ class Config
     CustomOptional<float> DlssNrLocalTone { 1.0f };
     // Default strength is 1. Legacy explicit -1 still means follow local structure.
     CustomOptional<float> DlssNrSkinStructure { 1.0f };
-    CustomOptional<bool> DlssNrAutoMask { true };
+    CustomOptional<bool> DlssNrAutoMask { false }; // Legacy INI compatibility only
     // Optional final-composition filter, not NVIDIA's semantic auto mask.
     CustomOptional<bool> DlssNrSkinProtection { false };
+    CustomOptional<bool> DlssNrSkinFaithful { false };
+    CustomOptional<int> DlssNrSkinTargetRgb { -1 }; // -1 selects the built-in palette
+    std::array<CustomOptional<int>, 3> DlssNrExtraSkinTargets { -1, -1, -1 };
+    CustomOptional<float> DlssNrSkinTargetRange { 0.12f };
     CustomOptional<bool> DlssNrSkinToneEnabled { true };
     CustomOptional<float> DlssNrSkinDetail { 1.0f };
     CustomOptional<float> DlssNrSkinColour { 1.0f };
@@ -583,6 +619,7 @@ class Config
     // DlssNrReducedUpscaleMethod before the resolve. Above 1.0 the answer is averaged back down with
     // DlssNrScalingDownscaler's chosen filter, as before.
     CustomOptional<float> DlssNrWorkingScale { 1.0f };
+    std::array<DlssNr::LayerResolution::Percent, DlssNr::MaxPassCount> DlssNrLayerResolution;
 
     // Below 100% model resolution only: how the model's answer is enlarged back to native
     // before the resolve. 0 = Bilinear -- the pre-SGSR1 implicit sampler tap the resolve
@@ -609,6 +646,7 @@ class Config
     // frame on each axis (centre < work <= 100); offset moves the centre band and shift moves pixels between the two
     // edges, both in percent of the frame. Out-of-range values leave compression off (the menu says why).
     CustomOptional<bool> DlssNrSpatialCompression { false };
+    CustomOptional<bool> DlssNrSpatialCustom { false };
     CustomOptional<float> DlssNrSpatialCenterX { 80.0f };
     CustomOptional<float> DlssNrSpatialCenterY { 80.0f };
     CustomOptional<float> DlssNrSpatialWorkX { 90.0f };
@@ -777,7 +815,9 @@ class Config
     // answers elsewhere (Anti-Lag 2, XeLL or LatencyFlex, chosen by the fakenvapi settings). auto: on while an Optical
     // F5Low mode or XeFG runs; true: also without either, in any game that makes no Reflex call of its own; false: off.
     // Stands aside the moment the game calls Reflex itself.
-    CustomOptional<native::lowlatency::Setting> DlssNrNativeLowLatency { native::lowlatency::Setting::Auto };
+    CustomOptional<native::lowlatency::FrameInput> FramerateLowLatencyInput { native::lowlatency::FrameInput::Auto };
+    auto NativeLatencySetting() const { return native::lowlatency::OwnerSetting(FramerateLowLatencyInput.value_or_default()); }
+    bool BlocksGameLowLatency() const { return FramerateLowLatencyInput.value_or_default() == native::lowlatency::FrameInput::Off; }
     // NativeLowLatencyBoost: Reflex's Boost with it (the GPU keeps its clocks up between frames), also for DLSS frame
     // generation's Streamline Reflex on an Optical F5Low game. NVIDIA Reflex only: XeLL, Anti-Lag 2 and LatencyFlex
     // ignore it (XeLL: "Boost is not supported as of now").
@@ -984,6 +1024,7 @@ class Config
     /// 3 +Upscaler Time, 4 +Frame Time Graph, 5 +Upscaler Time Graph
     /// 6 +Reflex timings
     CustomOptional<FpsOverlay> FpsOverlayType { FpsOverlay_JustFPS };
+    CustomOptional<bool> FpsOverlayCpuLatency { false };
     CustomOptional<int> FpsShortcutKey { VK_PRIOR };
     CustomOptional<int> FpsCycleShortcutKey { VK_NEXT };
     CustomOptional<bool> FpsOverlayHorizontal { false };
@@ -1166,17 +1207,17 @@ class Config
     CustomOptional<bool> DrawUiMaskNr { false };
     CustomOptional<bool> DrawUiMaskFilters { false };
     CustomOptional<std::string> DrawUiMaskRules { std::string{} };
-    // Statically integrated, bounded single-component MOD runtime; off by default.
+    gimi::runtime::Selection MiSelection() const;
+    void SetMiSelection(const gimi::runtime::Selection&);
     CustomOptional<bool> GimiEnabled { false };
-    CustomOptional<std::string> GimiIni { std::string{} };
-    CustomOptional<std::string> GimiComponent { std::string{} };
-    CustomOptional<std::string> GimiTrigger { std::string{"ib"} };
-    CustomOptional<std::string> GimiLibraries { std::string{} };
-    CustomOptional<std::string> GimiHostRoot { std::string{} };
-    CustomOptional<std::string> GimiNamespaceRoot { std::string{} };
-    CustomOptional<std::string> GimiImportRoot { std::string{} };
+    std::array<CustomOptional<std::string, NoDefault>, std::size(gimi::runtime::SelectionFields)> miSelectionStrings;
+    std::string miBundledHost;
+    CustomOptional<bool> MiTexturesEnabled { false };
+    CustomOptional<bool> MiDirectStorage { false };
+    CustomOptional<std::string> MiTexturePacks { std::string{} };
     // Preserve explicit false on save: auto may enable a requested BeforeSR placement.
     FramePipeline::ObservedSetting<CustomOptional<bool, SoftDefault>,bool> HoYoShadeEnabled { false };
+    FramePipeline::ObservedSetting<CustomOptional<bool>,bool> HoYoShadeDepthFlipY { false };
     CustomOptional<int> HoYoShadeStage { 2 }; // 1=before SR, 2=before NR, 3=final output
     CustomOptional<bool> LoadCustomAmdxc64OnRdna2 { false };
     CustomOptional<bool> LoadAsiPlugins { false };
@@ -1342,7 +1383,7 @@ class Config
     // Same owner/thread contract as SaveIni; no file IO. UI polls at most 4 Hz.
     bool HasUnsavedSettings(uint64_t now);
     bool LastSaveFailed() const noexcept { return lastSaveFailed_; }
-    bool SaveXeFG();
+    bool SaveXeFG(bool onlyIfChanged = false);
 
     void CheckUpscalerFiles();
 
@@ -1397,6 +1438,7 @@ class Config
     inline static std::vector<std::string> _log;
 
     std::filesystem::path absoluteFileName;
+    bool xeFgWritePending_ = false;
     std::wstring fileName = L"OptiScaler.ini";
     bool _starRailInputProfile = false;
     bool _starRailInputCaptured = false;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "TaaConstantBuffer.h"
+#include <inputs/PerspectiveCamera.h>
 #include <resource_tracking/DrawObservation_Dx11.h>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace taa::jitter {
@@ -27,7 +29,9 @@ using Matrix=std::array<std::array<double,4>,4>;
 // Row-vector convention. The inverse's XY offsets are checked against a
 // centered camera projection and a rigid view with the actual camera origin.
 // Both camera handednesses are supported; no current/previous equality gate.
-inline std::optional<Offset> Projection(const std::array<float,148>& cb,unsigned width,unsigned height) {
+inline std::optional<Offset> Projection(const std::array<float,148>& cb,unsigned width,unsigned height,
+                                         std::optional<input_camera::Perspective>* camera=nullptr) {
+    if(camera)camera->reset();
     if(!width||!height||cb[16]!=float(width)||cb[17]!=float(height))return {};
     Matrix inverse{},projection{};
     for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j) {
@@ -66,9 +70,37 @@ inline std::optional<Offset> Projection(const std::array<float,148>& cb,unsigned
     }
     // FSR2's documented (+2*x/W,-2*y/H) projection translation is forwarded
     // unchanged to NGX by inputs/FSR2_Dx11.cpp; offsets use render pixels.
+    if(camera)*camera=input_camera::FromProjection(projection);
     return Offset{float(x),float(y)};
 }
-struct ProjectionContract { Offset offset; bool depthInverted=false; };
+struct ProjectionContract { Offset offset; bool depthInverted=false; std::optional<input_camera::Perspective> camera; };
+struct MatrixDot {
+    double value=0,scale=0;
+    double Error(double expected)const{return std::abs(value-expected);}
+    double RelativeError(double expected)const {
+        const auto denominator=scale+std::abs(expected);
+        return denominator?Error(expected)/denominator:Error(expected);
+    }
+    bool Consistent(double expected)const {
+        // The camera and inverse arrive independently rounded to float32.
+        // Cancellation grows with world translation / near plane even when
+        // their inverse relation is valid. Test each component's backward
+        // residual against its own product scale, retaining the old absolute
+        // floor. gamma(8) allows float32 input/upstream four-term arithmetic;
+        // doing the validation in double cannot undo that earlier rounding.
+        constexpr double u=std::numeric_limits<float>::epsilon()*.5;
+        constexpr double gamma8=8*u/(1-8*u);
+        return Error(expected)<=(std::max)(1e-4,gamma8*(scale+std::abs(expected)));
+    }
+};
+inline MatrixDot Dot(const Matrix& a,const Matrix& b,unsigned row,unsigned column) {
+    MatrixDot result;
+    for(unsigned k=0;k<4;++k) {
+        const auto product=a[row][k]*b[k][column];
+        result.value+=product;result.scale+=std::abs(product);
+    }
+    return result;
+}
 struct PackedProjectionDiagnostics {
     bool examined=false;
     const char* reason="projection not examined";
@@ -77,6 +109,9 @@ struct PackedProjectionDiagnostics {
     double offAxisDot=0,normX=0,normY=0,normW=0;
     double depthA=0,depthB=0,nearPlane=0,farPlane=0;
     double productError=0,rasterError=0,offsetX=0,offsetY=0;
+    double productRelativeError=0,rasterRelativeError=0;
+    bool rasterExamined=false;
+    Matrix inverse{},current{};
 };
 // The identified camera-motion shader reads device Z through an inverse
 // jittered view-projection. Its centered unjittered projection has a rigid view:
@@ -90,7 +125,7 @@ inline std::optional<ProjectionContract> PackedProjection(const std::array<float
     d={};d.examined=true;d.width=width;d.height=height;
     const auto reject=[&](const char* reason)->std::optional<ProjectionContract>{d.reason=reason;return {};};
     if(!width||!height)return reject("empty extent");
-    Matrix inverse{},current{},joined{};
+    auto& inverse=d.inverse;auto& current=d.current;Matrix joined{};
     for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j) {
         inverse[i][j]=cb[(134+i)*4+j];current[i][j]=cb[(118+i)*4+j];
         if(!std::isfinite(inverse[i][j])||!std::isfinite(current[i][j]))return reject("nonfinite matrix");
@@ -109,27 +144,33 @@ inline std::optional<ProjectionContract> PackedProjection(const std::array<float
     const double nearPlane=b/(1-a),farPlane=-b/a;
     d.depthB=b;d.nearPlane=nearPlane;d.farPlane=farPlane;
     if(!(a<0&&b>0&&nearPlane>0&&farPlane>nearPlane&&std::isfinite(farPlane)))return reject("unsupported depth convention");
-    for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j)for(unsigned k=0;k<4;++k)joined[i][j]+=inverse[i][k]*current[k][j];
+    bool productConsistent=true;
     for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j) {
+        const auto element=Dot(inverse,current,i,j);joined[i][j]=element.value;
         if(i==3&&j<2)continue;
-        const double error=std::abs(joined[i][j]-(i==j?1:0));
-        if(error>d.productError)d.productError=error;
-        if(error>1e-4)return reject("inverse product mismatch");
+        const double expected=i==j?1:0;
+        d.productError=(std::max)(d.productError,element.Error(expected));
+        d.productRelativeError=(std::max)(d.productRelativeError,element.RelativeError(expected));
+        productConsistent=element.Consistent(expected)&&productConsistent;
     }
+    if(!productConsistent)return reject("inverse product mismatch");
     const double dx=joined[3][0],dy=joined[3][1];
     const double x=-dx*width*.5,y=dy*height*.5;
     d.offsetX=x;d.offsetY=y;
     if(!std::isfinite(x)||!std::isfinite(y)||std::abs(x)>2||std::abs(y)>2)return reject("jitter outside supported range");
     Matrix raster=current;
     for(unsigned i=0;i<4;++i){raster[i][0]-=dx*current[i][3];raster[i][1]-=dy*current[i][3];}
+    d.rasterExamined=true;bool rasterConsistent=true;
     for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j) {
-        double left=0,right=0;for(unsigned k=0;k<4;++k){left+=raster[i][k]*inverse[k][j];right+=inverse[i][k]*raster[k][j];}
-        const double error=(std::max)(std::abs(left-(i==j?1:0)),std::abs(right-(i==j?1:0)));
-        if(error>d.rasterError)d.rasterError=error;
-        if(error>1e-4)return reject("raster inverse mismatch");
+        const auto left=Dot(raster,inverse,i,j),right=Dot(inverse,raster,i,j);
+        const double expected=i==j?1:0;
+        d.rasterError=(std::max)({d.rasterError,left.Error(expected),right.Error(expected)});
+        d.rasterRelativeError=(std::max)({d.rasterRelativeError,left.RelativeError(expected),right.RelativeError(expected)});
+        rasterConsistent=left.Consistent(expected)&&right.Consistent(expected)&&rasterConsistent;
     }
+    if(!rasterConsistent)return reject("raster inverse mismatch");
     d.reason="accepted";
-    return ProjectionContract{{float(x),float(y)},true};
+    return ProjectionContract{{float(x),float(y)},true,input_camera::FromProjection(current)};
 }
 struct Sample {
     ComPtr<ID3D11Texture2D> motion,depth;
@@ -140,6 +181,7 @@ struct Sample {
     DXGI_FORMAT motionFormat=DXGI_FORMAT_UNKNOWN;
     Offset offset;
     std::optional<bool> validatedDepthConvention;
+    std::optional<input_camera::Perspective> camera;
     bool Matches(ID3D11DeviceContext* c,uint64_t r,ID3D11Texture2D* m,ID3D11Texture2D* d,
         unsigned w,unsigned h,DXGI_FORMAT format) const {
         const auto& owner=DrawObservationDx11::owner;
@@ -190,6 +232,7 @@ class Tracker final {
         if(!contract)return Reject(packedDiagnostics_.reason);
         sample.context=context;sample.frame=owner.frame;sample.epoch=owner.epoch;sample.thread=owner.thread;sample.revision=revision;
         sample.width=md.Width;sample.height=md.Height;sample.motionFormat=rt.Format;sample.offset=contract->offset;
+        sample.camera=contract->camera;
         sample.validatedDepthConvention=contract->depthInverted;pending_=std::move(sample);error_="ready after physical producer returns";return ++serial_;
     }
 public:
@@ -233,7 +276,7 @@ public:
         if(!constants::Snapshot(buffer.Get(),first*16,592,bytes,known,&sample.writeSerial,&sample.constantEpoch)||
             !sample.writeSerial||std::find(known.begin(),known.end(),0)!=known.end())return 0;
         std::array<float,148> values{};std::memcpy(values.data(),bytes.data(),sizeof(values));
-        const auto offset=Projection(values,md.Width,md.Height);if(!offset)return 0;
+        const auto offset=Projection(values,md.Width,md.Height,&sample.camera);if(!offset)return 0;
         sample.context=context;sample.frame=owner.frame;sample.epoch=owner.epoch;sample.thread=owner.thread;
         sample.revision=revision;sample.width=md.Width;sample.height=md.Height;sample.motionFormat=rt.Format;sample.offset=*offset;
         pending_=std::move(sample);return ++serial_;

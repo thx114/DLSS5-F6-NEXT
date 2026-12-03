@@ -47,7 +47,8 @@ struct Profile {
     float motionScaleX = 0, motionScaleY = 0, jitterScaleX = 0, jitterScaleY = 0;
     bool motionJittered = false, depthInverted = false, hdr = false;
     // HDR is an SR create flag, not a declaration of the input transfer.
-    // Automatic recipes retain their existing fallback without claiming a source declaration.
+    // Only an identified source colour contract or explicit profile declares
+    // intent. Generic coordinate recipes retain an undeclared fallback.
     bool hdrDeclared = false;
     bool operator==(const Profile&) const = default;
 };

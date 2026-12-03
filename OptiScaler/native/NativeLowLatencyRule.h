@@ -80,6 +80,11 @@ inline Decision Decide(const Inputs& in)
     return Decision::Run;
 }
 
+constexpr bool SourceReflexSelected(Setting setting, bool fgEnabled, bool explicitReflex, bool nvidiaAuto)
+{
+    return setting == Setting::On && !fgEnabled && (explicitReflex || nvidiaAuto);
+}
+
 // Which Reflex surface a call goes through: the D3D-flavoured NVAPI entry points (NvAPI_D3D_*, also what XeFG's routing
 // to XeLL hangs off) or the Vulkan-flavoured ones (NvAPI_Vulkan_*). Each call carries its own: nothing is remembered
 // between calls, so a D3D12 device pointer can never reach a Vulkan entry point or the other way round.

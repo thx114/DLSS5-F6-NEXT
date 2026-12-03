@@ -64,6 +64,11 @@ bool FSR31FeatureDx11::CopyTexture(ID3D11Resource* InResource, D3D11_TEXTURE2D_R
 
     if (desc.BindFlags == bindFlags)
     {
+        if (!OutTextureRes->usingOriginal)
+        {
+            SAFE_RELEASE(OutTextureRes->Texture);
+        }
+
         ASSIGN_DESC(OutTextureRes->Desc, desc);
         OutTextureRes->Texture = originalTexture;
         OutTextureRes->usingOriginal = true;
@@ -74,13 +79,12 @@ bool FSR31FeatureDx11::CopyTexture(ID3D11Resource* InResource, D3D11_TEXTURE2D_R
         desc.Height != OutTextureRes->Desc.Height || desc.Format != OutTextureRes->Desc.Format ||
         desc.BindFlags != OutTextureRes->Desc.BindFlags)
     {
-        if (OutTextureRes->Texture != nullptr)
+        if (!OutTextureRes->usingOriginal)
         {
-            if (!OutTextureRes->usingOriginal)
-                OutTextureRes->Texture->Release();
-            else
-                OutTextureRes->Texture = nullptr;
+            SAFE_RELEASE(OutTextureRes->Texture);
         }
+        else
+            OutTextureRes->Texture = nullptr;
 
         OutTextureRes->usingOriginal = false;
         ASSIGN_DESC(OutTextureRes->Desc, desc);

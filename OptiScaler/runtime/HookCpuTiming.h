@@ -32,6 +32,7 @@ enum class Hook : unsigned {
     hkClearDepthStencilView,
     Present,
     Present1,
+    ExecuteCommandLists,
     Count
 };
 enum class Stage : unsigned {
@@ -53,6 +54,19 @@ enum class Stage : unsigned {
     FgFrameLimitSleep,
     FgSdkPresent,
     FgPclMarker,
+    MiRaster,
+    MiDispatch,
+    MiDispatchWrites,
+    ExecuteSourceNotices,
+    ExecuteGuideBefore,
+    ExecuteGuideAfter,
+    ExecutePreviewBefore,
+    ExecutePreviewAfter,
+    Dx11ContextChange,
+    Dx11ContextSignal,
+    Dx11ContextFlush,
+    Dx11ContextEnqueueWait,
+    InputHealthDebugLog,
     Count
 };
 enum Field : unsigned {
@@ -92,9 +106,15 @@ inline const char* HookName(unsigned i) noexcept {
         "hkOMSetRenderTargetsAndUAV",
         "hkClearDepthStencilView",
         "Present",
-        "Present1"};
+        "Present1",
+        "ExecuteCommandLists"};
     static_assert(std::size(names)==HookCount);
     return names[i];
+}
+inline constexpr const char* HookPathName(Hook hook, unsigned path) noexcept {
+    constexpr const char* generic[]={"external","external_non_target","internal"};
+    constexpr const char* execute[]={"tracking_off","tracking_on","unknown"};
+    return (hook==Hook::ExecuteCommandLists?execute:generic)[path];
 }
 inline const char* StageName(unsigned i) noexcept {
     static constexpr const char* names[]={
@@ -115,7 +135,20 @@ inline const char* StageName(unsigned i) noexcept {
         "FgReflexSleep",
         "FgFrameLimitSleep",
         "FgSdkPresent",
-        "FgPclMarker"};
+        "FgPclMarker",
+        "MiRaster",
+        "MiDispatch",
+        "MiDispatchWrites",
+        "ExecuteSourceNotices",
+        "ExecuteGuideBefore",
+        "ExecuteGuideAfter",
+        "ExecutePreviewBefore",
+        "ExecutePreviewAfter",
+        "Dx11ContextChange",
+        "Dx11ContextSignal",
+        "Dx11ContextFlush",
+        "Dx11ContextEnqueueWait",
+        "InputHealthDebugLog"};
     static_assert(std::size(names)==StageCount);
     return names[i];
 }
@@ -244,14 +277,14 @@ class Scope final {
     unsigned id_=BucketCount;bool sampled_=false;int64_t begin_=0;
 public:
     explicit Scope(Stage stage,bool collect=true) noexcept {
-        const auto mode=control.load(std::memory_order_relaxed);
-        if(!collect || !(mode&1))return;local.Claim();if(local.slot<0)return;
+        if(!collect || !Enabled())return;local.Claim();if(local.slot<0)return;
         id_=HookCount*PathCount+static_cast<unsigned>(stage);
         auto& v=local.values[id_];++v[Calls];
         const bool blocking=stage==Stage::CpuEventWait || stage==Stage::AllocatorCpuEventWait || stage==Stage::InitCpuEventWait;
         sampled_=blocking || (v[Calls]&(Stride-1))==1;
         if(sampled_)begin_=Tick();
     }
+    bool Sampled() const noexcept {return id_<BucketCount && sampled_;}
     void Returned(uint64_t raw,ResultKind kind) noexcept {if(id_<BucketCount)Result(local.values[id_],raw,kind);}
     template<class T> T Return(T result,ResultKind kind=ResultKind::Hresult) noexcept {
         Returned(static_cast<uint64_t>(result),kind);return result;
@@ -292,6 +325,7 @@ public:
     bool InOriginal() const noexcept {return inOriginal_;}
     void Internal(bool internal) noexcept {if(internal)path_=2;}
     void NonTarget(bool refused) noexcept {refused_=refused;if(refused && path_!=2)path_=1;}
+    void ExecuteTracked(bool tracked) noexcept {if(hook_==static_cast<unsigned>(Hook::ExecuteCommandLists))path_=tracked?1:0;}
     template<class F> decltype(auto) Original(F&& f) {
         if(!Active())return std::forward<F>(f)();
         ++originalCalls_;
@@ -562,8 +596,7 @@ template<class Clock=PresentClock,class Emit> void OnPresent(bool on,Emit&& emit
             if(before!=c.version.load(std::memory_order_acquire)){++deferred;continue;}
             if(!v[Calls])continue;
             const bool hook=id<HookCount*PathCount;
-            static constexpr const char* paths[]={"external","external_non_target","internal"};
-            const char* path=hook?paths[id%PathCount]:"stage";
+            const char* path=hook?HookPathName(static_cast<Hook>(id/PathCount),id%PathCount):"stage";
             reported[t][id]=before;
             emit(tid,hook?HookName(id/PathCount):StageName((id-HookCount*PathCount)),path,v,frequency.load(std::memory_order_relaxed),deferred,refusedThreads.load(),on);
         }

@@ -2,17 +2,19 @@
 
 #include "GimiCommands.h"
 #include "GimiDebugOverlay.h"
+#include "GimiDrawCache.h"
 #include "GimiIdentity.h"
 #include "GimiIniParams.h"
 #include <wrl/client.h>
 #include <atomic>
+#include <optional>
 
 namespace gimi
 {
 struct PreloadLimits
 {
     std::uint64_t perFileBytes = 256ull * 1024 * 1024;
-    std::uint64_t totalBytes = 512ull * 1024 * 1024;
+    std::uint64_t totalBytes = 2048ull * 1024 * 1024;
 };
 struct StaticResource
 {
@@ -24,6 +26,8 @@ struct StaticResource
     D3D11_TEXTURE2D_DESC texture{};
     DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
     std::uint32_t stride = 0;
+    // Exact range minima and maxima over blocks of immutable index data.
+    std::vector<std::array<std::uint32_t, 2>> indexTree;
 };
 class ResourceFiles final
 {
@@ -37,7 +41,7 @@ public:
     const auto& PlanOwner() const noexcept { return plan_; }
     const auto& Resources() const noexcept { return resources_; }
     const auto& Parameters() const noexcept { return parameters_; }
-    std::uint64_t NativePageCapacity() const noexcept
+    std::uint64_t ParameterPageCapacity() const noexcept
     { return byteLimit_ >= totalBytes_ ? (byteLimit_ - totalBytes_) / (IniParameterScalars * sizeof(float)) : 0; }
 };
 struct FilePreloadResult
@@ -46,9 +50,8 @@ struct FilePreloadResult
     std::vector<Diagnostic> diagnostics;
     explicit operator bool() const noexcept { return files != nullptr; }
 };
-// Full required set or nothing. Proves a finite parameter-value closure before
-// creating shader-visible immutable pages; unknown/unbounded input is rejected
-// at its actual command/expression source. No CPU-only parameter fallback.
+// Full required file set and parameter ABI validation. GPU parameter versions
+// are prepared separately by the actual execution flights, off the draw path.
 FilePreloadResult PreloadResources(std::shared_ptr<const Plan> plan, PreloadLimits limits = {});
 
 struct Dx11LeaseView
@@ -78,43 +81,39 @@ class Dx11StaticResources final
     };
     std::shared_ptr<const ResourceFiles> files_;
     std::vector<Lease> leases_;
-    struct ParameterPage
-    {
-        Microsoft::WRL::ComPtr<ID3D11Texture1D> texture;
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-    };
-    std::vector<ParameterPage> parameters_;
-    mutable std::atomic<unsigned> nativeParameterPages_{0};
+    mutable std::atomic<unsigned> parameterPages_{0};
     std::shared_ptr<const DebugOverlayLibrary> debugOverlay_;
     std::array<Microsoft::WRL::ComPtr<ID3D11RasterizerState>, 2> raster_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11BlendState>> blendStates_;
     std::uint64_t firstLease_ = 0, deviceGeneration_ = 0;
 public:
     // O(1), no AddRef/GetDesc/GetResource/IO/hash/allocation or upload.
     ID3D11RasterizerState* Raster(unsigned n) const noexcept { return n && n <= raster_.size() ? raster_[n - 1].Get() : nullptr; }
     const auto& DebugOverlay() const noexcept { return debugOverlay_; }
-    bool ClaimNativeParameterPage() const noexcept
+    ID3D11BlendState* BlendState(Id id) const noexcept { return id < blendStates_.size() ? blendStates_[id].Get() : nullptr; }
+    bool ClaimParameterPages(unsigned pages) const noexcept
     {
-        auto count = nativeParameterPages_.load(std::memory_order_relaxed);
+        auto count = parameterPages_.load(std::memory_order_relaxed);
         for (;;)
         {
-            if (parameters_.size() >= IniParameterPageLimit || count >= IniParameterPageLimit - parameters_.size() ||
-                count >= files_->NativePageCapacity()) return false;
-            if (nativeParameterPages_.compare_exchange_weak(count, count + 1, std::memory_order_relaxed)) return true;
+            if (count > files_->ParameterPageCapacity() || pages > files_->ParameterPageCapacity() - count ||
+                pages > UINT32_MAX - count) return false;
+            if (parameterPages_.compare_exchange_weak(count, count + pages, std::memory_order_relaxed)) return true;
         }
     }
-    void ReleaseNativeParameterPages(unsigned count) const noexcept
-    { if (count) nativeParameterPages_.fetch_sub(count, std::memory_order_relaxed); }
+    void ReleaseParameterPages(unsigned count) const noexcept
+    { if (count) parameterPages_.fetch_sub(count, std::memory_order_relaxed); }
     bool Resolve(Binding binding, Dx11LeaseView& out) const noexcept;
+    Id SourceId(const Dx11LeaseView& view) const noexcept
+    {
+        Dx11LeaseView owned;
+        return view.binding.object && Resolve(view.binding, owned) && owned.buffer == view.buffer && owned.resource == view.resource ?
+            static_cast<Id>(view.binding.object - firstLease_) : InvalidId;
+    }
     bool Get(Id resource, Dx11LeaseView& out) const noexcept;
+    bool Indices(const Dx11LeaseView&, DXGI_FORMAT, std::uint32_t offset,
+                 std::uint32_t first, std::uint32_t count, IndexWindow&) const noexcept;
     bool Initialize(CommandState& state) const noexcept;
-    // Page selection is a finite-state CPU operation. Returned SRV is borrowed
-    // from this owner; the submitted packet retains the entire immutable set.
-    ID3D11ShaderResourceView* ParameterView(std::uint32_t state) const noexcept
-    { return state < parameters_.size() ? parameters_[state].srv.Get() : nullptr; }
-    bool ReadParameter(std::uint32_t state, Id scalar, float& value) const noexcept
-    { return files_->Parameters().Read(state, scalar, value); }
-    bool WriteParameter(std::uint32_t state, Id scalar, float value, std::uint32_t& next) const noexcept
-    { return files_->Parameters().Write(state, scalar, value, next); }
     std::uint64_t DeviceGeneration() const noexcept { return deviceGeneration_; }
     const auto& Files() const noexcept { return files_; }
 };
@@ -133,4 +132,29 @@ struct Dx11PreloadResult
 Dx11PreloadResult CreateDx11Resources(std::shared_ptr<const ResourceFiles> files,
                                     ID3D11Device* device, std::uint64_t deviceGeneration,
                                     std::uint64_t firstLease, HashPolicy policy = {});
+
+struct Dx11ApmiCopyTarget
+{
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+};
+
+struct ApmiCopyCreateCalls { std::uint64_t buffers = 0, srvs = 0; };
+
+class Dx11ApmiCopySource final
+{
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer_;
+    UINT firstByte_ = 0, bytes_ = 0;
+    ResourceKind destination_ = ResourceKind::Alias;
+    static Dx11ApmiCopySource RawWindow(ID3D11Device*, ID3D11ShaderResourceView*, std::optional<UINT> poseBackingBytes) noexcept;
+public:
+    static Dx11ApmiCopySource Raw(ID3D11Device*, ID3D11ShaderResourceView*) noexcept;
+    static Dx11ApmiCopySource Pose(ID3D11Device*, ID3D11ShaderResourceView*, UINT capturedBackingBytes) noexcept;
+    static Dx11ApmiCopySource Vertex(ID3D11Device*, ID3D11Buffer*, ID3D11UnorderedAccessView*, UINT producedBytes) noexcept;
+    explicit operator bool() const noexcept { return bytes_ != 0; }
+    UINT Bytes() const noexcept { return bytes_; }
+    ID3D11Buffer* Buffer() const noexcept { return buffer_.Get(); }
+    bool Allocate(ID3D11Device*, Dx11ApmiCopyTarget&, ApmiCopyCreateCalls* calls = nullptr) const noexcept;
+    void Submit(ID3D11DeviceContext*, const Dx11ApmiCopyTarget&) const noexcept;
+};
 } // namespace gimi

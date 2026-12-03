@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <runtime/DeferredDestroy.h>
 
 namespace Util
 {
@@ -59,7 +60,7 @@ std::map<Luid, std::filesystem::path> GetDriverStore();
 
 template <typename T> void DelayedDestroy(std::unique_ptr<T> ptr)
 {
-    std::thread([p = std::move(ptr)]() mutable { std::this_thread::sleep_for(std::chrono::seconds(2)); }).detach();
+    DeferredDestroy::Enqueue(std::move(ptr));
 }
 
 }; // namespace Util

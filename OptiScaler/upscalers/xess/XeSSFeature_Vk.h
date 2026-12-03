@@ -16,7 +16,7 @@ class XeSSFeature_Vk : public virtual IFeature_Vk
 
     // From IFeature_Vk
     bool InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter* InParameters) override;
-    bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
+    FeatureEvaluation EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
 
   public:
     // version is above 1.3 if we can use vulkan

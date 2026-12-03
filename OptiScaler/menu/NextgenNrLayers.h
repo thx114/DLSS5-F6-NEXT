@@ -17,7 +17,7 @@ inline bool IsVisiblePage(MenuPages::Page page)
     case Page::NrLayer2: return IsVisible(2u);
     case Page::NrLayer3: return IsVisible(3u);
     case Page::NrUnsorted: return IsVisible(4u);
-    default: return true;
+    default: return MenuPages::IsVisiblePage(page);
     }
 }
 
@@ -27,7 +27,7 @@ inline void UnavailableDetails()
     ImGui::BeginDisabled();
     MenuText::Checkbox("启用本层独立细节", &enabled);
     ImGui::EndDisabled();
-    MenuText::TextWrapped("待实现：当前细节调整仅支持全局最终合成；共享细节设置保留在 NR 未整理，模型分辨率在 NR 全局，共享上采样在第一层。 ");
+    MenuText::TextWrapped("当前细节调整仅支持全局最终合成；模型分辨率默认跟随 NR 核心，多层时可逐层覆盖。共享上采样在第一层。");
 }
 
 template <typename DrawControls> bool SecondLayerControls(DrawControls drawControls)

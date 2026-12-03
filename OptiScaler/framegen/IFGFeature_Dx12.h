@@ -2,9 +2,11 @@
 #include "SysUtils.h"
 #include "IFGFeature.h"
 #include "FGHookRetirement.h"
+#include "FgRetiredCopyQueue.h"
 #include "FgPacingLease.h"
 #include "DlssgPacingLifetime.h"
 #include "FgRuntimeStatus.h"
+#include "FgProviderIdentity.h"
 
 #include <upscalers/IFeature.h>
 
@@ -16,6 +18,8 @@
 #include <d3d12.h>
 #include <mutex>
 #include <utility>
+#include <vector>
+#include <wrl/client.h>
 
 enum class FGExecutionScope { Inputs, Present, Lifecycle };
 
@@ -80,7 +84,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     framegen::RuntimeSnapshot RuntimeIdentity(HRESULT result) const;
     framegen::RuntimeSnapshot RuntimeObservation(UINT flags, HRESULT result) const;
     void InvalidateRuntimeObservation()
-    { framegen::RuntimeState().Invalidate(reinterpret_cast<uintptr_t>(static_cast<IFGFeature*>(this)), _runtimeInstance); }
+    { framegen::RuntimeState().Invalidate(framegen::ProviderIdentity(this), _runtimeInstance); }
     std::atomic_bool _preparedRasterGuides{false};
 
     enum class UIAllocatorStatus { Ready, Busy, Invalid };
@@ -102,6 +106,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     virtual bool CanSubmitInputs() { return true; }
     virtual bool CompletePendingTeardown() { return true; }
     virtual bool PrepareForSwapchainChange(bool terminal = false) { return true; }
+    virtual bool CompletePendingSwapchainResize(IDXGISwapChain*) { return true; }
     // Called exactly once after the real SDK Present, while its owner is guarded.
     virtual void ObservePresentReturned(IDXGISwapChain* chain, UINT flags, HRESULT result);
     // Separate opt-in contract: old bool/empty guard defaults are never completion receipts.
@@ -128,6 +133,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     ID3D12CommandAllocator* _uiCommandAllocator[BUFFER_COUNT] {};
     bool _uiCommandListResetted[BUFFER_COUNT] { false, false, false, false };
     UINT64 _uiAllocatorFenceValues[BUFFER_COUNT] {};
+    UINT64 _uiLastSignaledFenceValues[BUFFER_COUNT] {};
     UINT64 _uiFenceValue = 0;
     ID3D12Fence* _uiFence = nullptr;
     HANDLE _uiFenceEvent = nullptr;
@@ -136,15 +142,22 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
 
+    framegen::RetiredCopyQueue<ID3D12Resource, BUFFER_COUNT> _retiredCopies;
+    void RetireBufferResource(ID3D12Resource* oldResource, UINT ownerSlot = UINT_MAX) noexcept;
+    void ObserveRetiredCopySubmission(UINT slot, UINT64 signaledFenceValue) noexcept;
+    void CollectRetiredCopies() noexcept;
+
     std::unique_ptr<RF_Dx12> _mvFlip;
     std::unique_ptr<RF_Dx12> _depthFlip;
     std::unique_ptr<HC_Dx12> _hudlessCompare;
     std::unique_ptr<RUI_Dx12> _renderUI;
 
     bool CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState,
-                              ID3D12Resource** OutResource, bool UAV = false, bool depth = false);
+                              ID3D12Resource** OutResource, bool UAV = false, bool depth = false,
+                              UINT ownerSlot = UINT_MAX);
     bool CreateBufferResourceWithSize(ID3D12Device* device, ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-                                      ID3D12Resource** target, UINT width, UINT height, bool UAV, bool depth);
+                                      ID3D12Resource** target, UINT width, UINT height, bool UAV, bool depth,
+                                      UINT ownerSlot = UINT_MAX);
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
                          D3D12_RESOURCE_STATES InBeforeState, D3D12_RESOURCE_STATES InAfterState);
     bool CopyResource(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* source, ID3D12Resource** target,
@@ -182,6 +195,6 @@ class IFGFeature_Dx12 : public virtual IFGFeature
 
     bool HasResource(FG_ResourceType type, int index = -1) override final;
 
-    IFGFeature_Dx12() { framegen::RuntimeState().Invalidate(reinterpret_cast<uintptr_t>(static_cast<IFGFeature*>(this)), 0); }
+    IFGFeature_Dx12() { framegen::RuntimeState().Invalidate(framegen::ProviderIdentity(this), 0); }
     virtual ~IFGFeature_Dx12() { InvalidateRuntimeObservation(); }
 };

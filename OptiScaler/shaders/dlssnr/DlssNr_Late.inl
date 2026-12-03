@@ -1,10 +1,11 @@
-﻿#include <runtime/ComIdentity.h>
-// Included inside namespace DlssNr. All entry points share g_nrMutex.
+﻿// Included inside namespace DlssNr. All entry points share g_nrMutex.
 // The private helper must declare its integration dependencies at global scope.
 } // namespace DlssNr (resumed below)
+#include <runtime/ComIdentity.h>
 #include <native/NrConsumerFilter.h>
 #include <runtime/NrResident.h>
 #include <runtime/F6InputPolicy.h>
+#include <runtime/SourcePresent.h>
 namespace DlssNr
 {
 namespace Late
@@ -24,8 +25,9 @@ struct Slot
     // Ordinary ZZZ receipt metadata is independent of Present and model epochs.
     uint64_t zzzAttempt = 0, zzzOrdinal = 0;
     UpscaleSource zzzSource {};
-    uintptr_t zzzOutput = 0;
+    ComPtr<ID3D12Resource> zzzOutput;
     ComPtr<ID3D12CommandList> zzzProducer;
+    DlssNrGpuLifetime::Use guideCopy;
     uint64_t ready = 0, done = 0, serial = 0, nativeCaptureAttempt = 0, sourceEpoch = 0;
     uintptr_t bridgeHistoryOwner = 0; // history owner at capture; identity only
     uintptr_t backBufferIdentity = 0; // bound by this private recording; identity only, never dereferenced
@@ -33,6 +35,7 @@ struct Slot
     bool dx11Bridge = false, bridgeOutputHandoff = false, quarantined = false;
 };
 std::array<Slot, 4> slots;
+DlssNrGpuLifetime::Registry guideCopies;
 // Separate from capture slots: no stale capture content or producer fence is borrowed.
 std::array<Slot, 4> freshColorSlots;
 FramePipeline::NrResident::Recovery residentRecovery;
@@ -47,7 +50,7 @@ struct NativeSizing
 NativeSizing nativeSizing;
 bool freshColorActive = false;
 ComPtr<ID3D12Device> device;
-uint64_t serial = 0, successes = 0, stillRendering = 0;
+uint64_t serial = 0, lateCaptureAttempt = 0, successes = 0, stillRendering = 0;
 uint64_t sourceDiagnosticGeneration = 1; // passive calibration isolation across same-size resize attempts
 uint64_t nativeCaptureAttempt = 0, nativeCaptureAttemptEpoch = 0;
 bool loggedCrossQueue = false;
@@ -67,7 +70,6 @@ inline bool ComposeOnGameFg()
 std::string status = "Waiting for a finished picture.";
 bool reset = true;
 std::atomic<bool> tracking { false };
-inline constexpr GUID colorSpaceKey = SwapchainColorSpace::Key;
 
 void Say(const char* message)
 {
@@ -80,8 +82,17 @@ void Say(const char* message)
 
 bool Finished(const Slot& slot)
 {
-    return slot.nrFilter.DepthSourceFinished() && (!slot.fence ||
-        (slot.fence->GetCompletedValue() != UINT64_MAX && slot.fence->GetCompletedValue() >= slot.done));
+    if (!slot.nrFilter.DepthSourceFinished()) return false;
+    if (!slot.fence) return true;
+    const auto completed = slot.fence->GetCompletedValue();
+    return completed != UINT64_MAX && completed >= slot.done;
+}
+
+void CollectOutputIdentity(Slot& slot)
+{
+    if (slot.zzzOutput && !slot.pending && !slot.quarantined && Finished(slot) &&
+        (!slot.guideCopy || slot.guideCopy->Complete()))
+        slot.zzzOutput.Reset();
 }
 
 // One final-colour history, shared across capture slots. Never sample NR-modified colour.
@@ -92,11 +103,19 @@ ComPtr<ID3D12CommandQueue> pictureQueue;
 // not relabel old flow textures as belonging to a new shape/queue.
 ComPtr<ID3D12CommandQueue> pictureFlowQueue;
 D3D12_RESOURCE_DESC pictureFlowDesc {};
+bool pictureFlowFinishedVariant = false;
 uint64_t pictureFlowSourceEpoch = 0;
 uintptr_t pictureFlowOwner = 0;
 uint32_t pictureFlowEncoding = 0;
-struct PictureCompletion { ComPtr<ID3D12Fence> fence; uint64_t value = 0; };
-std::array<PictureCompletion, 4> pictureCompletion;
+struct PictureCompletion
+{
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+    uint64_t debugSource = 0, debugOwner = 0, debugConfiguration = 0;
+    ID3D12CommandList* debugList = nullptr;
+    mutable bool debugFenceObserved = false;
+};
+std::array<PictureCompletion, PresentFb16::Pass::RecordingCount> pictureCompletion;
 uint64_t pictureSequence = 0;
 UINT64 pictureWidth = 0;
 UINT pictureHeight = 0;
@@ -147,6 +166,7 @@ void RetireCapture(Slot& slot, uint64_t now, uintptr_t owner)
         reset = true;
     }
     slot.pending = false;
+    CollectOutputIdentity(slot);
 }
 
 void CommitBridgeCoverage(const Slot& slot, bool persistentBridge, bool ran, bool pictureUpdated, uintptr_t owner)
@@ -189,6 +209,13 @@ bool IsZzzProcess()
         return _wcsicmp(name ? name + 1 : path, L"ZenlessZoneZero.exe") == 0;
     }();
     return zzz;
+}
+
+bool NativeDisplayReceiptSelected()
+{
+    return IsZzzProcess() ||
+        (ZzzFinishedResidual::SelectedRoute() == ZzzFinishedResidual::Route::NativeDx12 &&
+         Config::Instance()->DlssNrReconstruction.value_or_default());
 }
 
 // CPU admission only: source callbacks are not GPU completions or loading-screen signals.
@@ -280,12 +307,181 @@ struct ZzzSourceClock
     bool succeeded = false, routeActive = false;
 };
 ZzzSourceClock zzzSource;
+
+bool ReconstructionFilterEnabled(const Config& cfg)
+{
+    return !cfg.DlssNrHoldFrame.value_or_default() && ZzzFinishedResidual::WantsFilter(
+        cfg.DlssNrReconstruction.value_or_default(), cfg.DlssNrApplyModel.value_or_default(),
+        cfg.DlssNrCompare.value_or_default() || cfg.DlssNrDebugView.value_or_default() ||
+            cfg.DlssNrShowSkinMask.value_or_default(), cfg.DlssNrReconstructionStrength.value_or_default(),
+        cfg.DlssNrReconstructionHistoryMs.value_or_default());
+}
+
+struct ReconstructionTiming
+{
+    std::unique_ptr<DlssNrGpuTime> timer;
+    PublishedNrGpuTiming published;
+    ZzzFinishedResidual::Source source;
+    uint64_t eligible = 0;
+
+    void Clear()
+    {
+        if (!source.ordinal) return;
+        source = {};
+        if (timer) timer->ClearLast();
+        published.Store(std::nullopt);
+    }
+
+    bool Track(const ZzzFinishedResidual::Source& current)
+    {
+        if (!current.AdjacentTo(source)) Clear();
+        source = current;
+        ++eligible;
+        return eligible <= 3 || eligible % 64 == 0;
+    }
+
+    void Poll()
+    {
+        if (!timer || !source.ordinal) return;
+        timer->ReadGpuTime(nullptr);
+        const auto fresh = timer->TakeFreshEvidence();
+        const auto& latest = timer->LatestEvidence();
+        if (fresh.empty() || !latest || fresh.back().sequence != latest->sequence) return;
+        const auto now = GetTickCount64();
+        if (latest->recordedMs && now >= latest->recordedMs && now - latest->recordedMs <= PublishedNrGpuTiming::MaxAgeMs)
+            published.Store(latest->milliseconds, latest->dispatch);
+    }
+} reconstructionTiming;
+
+struct ReconstructionTimingAttempt
+{
+    bool invalidate = false;
+    ~ReconstructionTimingAttempt() { if (invalidate) reconstructionTiming.Clear(); }
+};
+
+struct NativeFb16Observation
+{
+    bool publish = false, packed = false;
+    uintptr_t endpoint = 0, queue = 0;
+    ZzzFinishedResidual::PresentReason reason = ZzzFinishedResidual::PresentReason::InputUnavailable;
+    ~NativeFb16Observation()
+    {
+        using namespace ZzzFinishedResidual;
+        if (!publish) return;
+        static uintptr_t lastEndpoint = 0, lastQueue = 0;
+        const auto last = endpoint == lastEndpoint && queue == lastQueue ?
+            PresentObservation::Decode(nativePresentObservation.load(std::memory_order_relaxed)) : PresentObservation{};
+        lastEndpoint = endpoint;
+        lastQueue = queue;
+        nativePresentObservation.store(last.WithResult(reason, packed).Encode(), std::memory_order_relaxed);
+    }
+};
 struct ZzzPictureHistory
 {
     UpscaleSource source {};
+    uintptr_t owner = 0;
     uint64_t ordinal = 0, guideEpoch = 1;
     uint32_t encoding = 0;
 } zzzPicture;
+
+bool PictureComplete(const PictureCompletion& completion);
+
+struct ZzzDisplayHistory
+{
+    std::array<ComPtr<ID3D12Resource>, 2> raw;
+    PresentFb16::Pass bucket;
+    ZzzFinishedResidual::Source published;
+    unsigned index = 0;
+    UINT64 failedWidth = 0;
+    UINT failedHeight = 0;
+    DXGI_FORMAT failedFormat = DXGI_FORMAT_UNKNOWN;
+    PresentFb16::Pass::Variant failedVariant = PresentFb16::Pass::Variant::Legacy;
+
+    bool Prepare(ID3D12Resource* color, PresentFb16::Pass::Variant variant)
+    {
+        if (!color) return false;
+        const auto desc = color->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 ||
+            desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+            !desc.Width || !desc.Height || desc.Width > 16384 || desc.Height > 16384 ||
+            desc.Width * desc.Height > 8'388'608ull) return false;
+        if (auto* corrected = bucket.Corrected())
+        {
+            const auto old = corrected->GetDesc();
+            if (old.Width == desc.Width && old.Height == desc.Height && old.Format == desc.Format &&
+                bucket.ShaderVariant() == variant) return true;
+            for (const auto& last : pictureCompletion)
+                if (!PictureComplete(last)) return false;
+        }
+        if (failedWidth == desc.Width && failedHeight == desc.Height && failedFormat == desc.Format && failedVariant == variant) return false;
+        failedWidth = desc.Width; failedHeight = desc.Height; failedFormat = desc.Format; failedVariant = variant;
+        ZzzDisplayHistory replacement;
+        const auto width = static_cast<unsigned>(desc.Width);
+        if (!replacement.bucket.Prepare(device.Get(), width, desc.Height, desc.Format, variant)) return false;
+        for (auto& picture : replacement.raw)
+        {
+            picture.Attach(CreateScratch(device.Get(), desc.Format, width, desc.Height));
+            if (!picture) return false;
+        }
+        *this = std::move(replacement);
+        return true;
+    }
+} zzzDisplay;
+
+void CaptureZzzFinishedHistory(ID3D12GraphicsCommandList* cmd,
+    const DlssNrDetailReuseConstants& constants, const ZzzFinishedResidual::Source& source,
+    ID3D12Resource* fresh, ID3D12Resource* motion)
+{
+    const bool offline = GuideCapture::OfflineSampleDue(GuideCapture::Stream::History);
+    GuideCapture::SampleToken token;
+    const bool preview = GuideCapture::TryBeginSample(GuideCapture::Stream::History, token);
+    if (!offline && !preview) return;
+    struct Cancel { GuideCapture::SampleToken& token; ~Cancel() { GuideCapture::CancelSample(token); } } cancel{token};
+    auto* real = static_cast<ID3D12GraphicsCommandList*>(DetailReuse::RealTemporalCommands(cmd));
+    if (!real || !source.ordinal) return;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    const GuideDiagnostics::Rect rect{0, 0, constants.WorkWidth, constants.WorkHeight};
+    GuideDiagnostics::Snapshot stamp;
+    stamp.source = source.ordinal; stamp.epoch = source.guideEpoch; stamp.picture = source.ordinal;
+    stamp.owner = source.endpoint; stamp.feature = source.endpoint; stamp.configuration = source.configuration;
+    stamp.tick = GuideDiagnostics::Now(); stamp.stage = GuideDiagnostics::Stage::Recorded;
+    stamp.historyAvailable = constants.FeedbackHistoryValid != 0;
+    stamp.historySource = stamp.historyAvailable ? zzzDisplay.published.ordinal : 0;
+    stamp.accepted = true; stamp.modelSuccess = true; stamp.fusionRecorded = stamp.historyAvailable;
+    stamp.colour = DlssNrGuideObservation::Resource(fresh, rect);
+    stamp.motion = DlssNrGuideObservation::Resource(motion, rect);
+    stamp.opticalFlow = true;
+    stamp.reason = "Presented FB16: same-source corrected versus fresh before final writeback";
+    GuideCapture::Inputs compare;
+    compare.independentRecording = true;
+    compare.colour = zzzDisplay.bucket.Corrected(); compare.colourState = uav; compare.colourRect = rect;
+    compare.contribution = fresh; compare.contributionState = srv; compare.contributionRect = rect;
+    compare.compareFreshAnswer = true;
+    if (offline && GuideCapture::RecordOffline(GuideCapture::Stream::History, real, compare, stamp))
+        DlssNrWatchedLists::Add(real);
+    if (!preview) return;
+    if (token.historyView == 0)
+    {
+        if (GuideCapture::TryRecord(token, real, compare, stamp)) DlssNrWatchedLists::Add(real);
+        return;
+    }
+    GuideCapture::Inputs image;
+    image.independentRecording = true; image.historyDiagnostic = true;
+    image.historyView = token.historyView; image.colourRect = rect;
+    if (token.historyView == 4 || token.historyView == 5)
+    {
+        image.colour = token.historyView == 4 ? fresh : zzzDisplay.bucket.Corrected();
+        image.colourState = token.historyView == 4 ? srv : uav;
+        image.colourHdr = (constants.SceneColourContract & 1u) != 0u;
+    }
+    else
+    {
+        GuideCapture::PreviewUnavailable("Selected view is not produced by Presented FB16");
+        return;
+    }
+    if (GuideCapture::TryRecord(token, real, image, stamp)) DlssNrWatchedLists::Add(real);
+}
 // Only the immediately enclosing live NGX call can attach the before-SR capture.
 // A concurrent or nested newer call invalidates the older endpoint association.
 struct ZzzSourceCall
@@ -294,6 +490,9 @@ struct ZzzSourceCall
     ID3D12CommandList* commands = nullptr; // comparison only
     NVSDK_NGX_Parameter* params = nullptr; // comparison only
     UpscaleSource source {};
+    ID3D12Resource* expectedOutput = nullptr;
+    ID3D12Resource* gateDepth = nullptr;
+    ID3D12Resource* gateMotion = nullptr;
 };
 thread_local ZzzSourceCall zzzSourceCall;
 
@@ -305,6 +504,9 @@ void InvalidateZzzSource()
     zzzSource.completedAttempt = 0;
     zzzSourceCall = {};
     zzzPicture.ordinal = 0;
+    zzzDisplay.published = {};
+    reconstructionTiming.Clear();
+    ZzzFinishedResidual::status.store(ZzzFinishedResidual::Status::Off, std::memory_order_relaxed);
 }
 
 bool DirectDlssSceneBridgeEnabled()
@@ -335,14 +537,21 @@ bool PictureComplete(const PictureCompletion& c)
 {
     if (!c.fence) return true;
     const auto value = c.fence->GetCompletedValue();
-    return value != UINT64_MAX && value >= c.value;
+    const bool complete = value != UINT64_MAX && value >= c.value;
+    if ((complete || value == UINT64_MAX) && c.debugSource && !c.debugFenceObserved)
+    {
+        NrHistoryDebug::Lifecycle(c.debugSource, c.debugOwner, c.debugConfiguration, false, complete, false, !complete);
+        c.debugFenceObserved = true;
+    }
+    return complete;
 }
 
-bool PictureHistoryReady(ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& desc)
+bool PictureHistoryReady(ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& desc, bool finishedVariant = false)
 {
     if (pictureQuarantined) return false;
     const bool changed = pictureFlowQueue.Get() != queue || pictureFlowDesc.Width != desc.Width ||
-                         pictureFlowDesc.Height != desc.Height || pictureFlowDesc.Format != desc.Format;
+                         pictureFlowDesc.Height != desc.Height || pictureFlowDesc.Format != desc.Format ||
+                         pictureFlowFinishedVariant != finishedVariant;
     if (changed)
     {
         // Shape/queue changes cannot release any texture still read by a submitted list.
@@ -350,6 +559,7 @@ bool PictureHistoryReady(ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& d
             if (!PictureComplete(c)) return false; // defer, never stall Present on a shape change
         pictureFlow.reset(); pictureTrust.reset();
         pictureFlowQueue = queue; pictureFlowDesc = desc;
+        pictureFlowFinishedVariant = finishedVariant;
         pictureFlowSourceEpoch = 0; pictureFlowOwner = 0;
         pictureQueue = queue; pictureWidth = desc.Width; pictureHeight = desc.Height; pictureFormat = desc.Format;
         pictureCompletion = {}; pictureSequence = 0;
@@ -360,7 +570,8 @@ bool PictureHistoryReady(ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& d
     {
         auto flow = std::make_unique<OpticalFlowDx12>();
         auto trust = std::make_unique<TrustMaskDx12>();
-        if (!flow->Init(device.Get()) || !trust->Init(device.Get())) return false;
+        if (!(finishedVariant ? flow->InitForFinishedPicture(device.Get(), true) : flow->Init(device.Get())) ||
+            !trust->Init(device.Get())) return false;
         pictureFlow = std::move(flow); pictureTrust = std::move(trust);
     }
     return true;
@@ -405,7 +616,7 @@ bool ZzzGameFrameGenerationStale()
 
 void Cancel(bool resetHistory = true)
 {
-    if (IsZzzProcess()) InvalidateZzzSource();
+    InvalidateZzzSource();
     // Submitted copies may still be in flight; their fences still protect reuse.
     for (auto* group : { &slots, &freshColorSlots })
         for (auto& slot : *group)
@@ -413,6 +624,7 @@ void Cancel(bool resetHistory = true)
             slot.nrFilter.CollectDepth(); // poll; Cancel cannot erase either GPU reader
             if (slot.submitted && !slot.quarantined)
                 slot.pending = false;
+            CollectOutputIdentity(slot);
         }
     nativeSizing.valid = false;
     freshColorActive = false;
@@ -432,6 +644,9 @@ bool FreshColorSafeToRelease()
             if (!slot.nrFilter.DepthSafeToRelease()) return false;
     for (const auto& slot : freshColorSlots)
         if (slot.quarantined || (slot.submitted && !Finished(slot))) return false;
+    if (pictureQuarantined) return false;
+    for (const auto& completion : pictureCompletion)
+        if (!PictureComplete(completion)) return false;
     return true;
 }
 
@@ -688,6 +903,7 @@ void PopulateNativeSceneContract(DlssNrFrameInfo& frame, const Slot& slot, uint6
                                  ID3D12CommandQueue* orderedProducer)
 {
     frame.SourceCaptureSerial = slot.serial;
+    frame.SourceAttemptSerial = slot.frame.SourceAttemptSerial;
     frame.SourceCaptureEpoch = slot.frame.SubmissionEpoch;
     frame.NativePresentQueueIdentity = presentQueue;
     frame.NativeBaseIdentityVerified = NativeCaptureIdentityMatches(slot, epoch,
@@ -729,6 +945,7 @@ void PopulateNativeSceneContract(DlssNrFrameInfo& frame, const Slot& slot, uint6
 void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool rr, bool dx11Bridge = false,
              unsigned retainedFlags = 0, bool retainedFlagsKnown = false, UpscaleSource source = {})
 {
+    const uint64_t lateAttempt = ++lateCaptureAttempt;
     const bool nativeCapture = dx11Bridge && (DirectDlssSceneBridgeEnabled() || IsStarRailProcess());
     const auto attempt = nativeCapture ? ++nativeCaptureAttempt : 0;
     if (nativeCapture) nativeCaptureAttemptEpoch = CaptureEpoch(dx11Bridge);
@@ -739,6 +956,7 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     // Defer before capture-slot allocation, guide copies or any NR recording.
     if (!dx11Bridge && IsZzzProcess() && !zzzPreparation.Observe(params, output, motion, depth, rr, source))
     {
+        reconstructionTiming.Clear();
         Say("Deferring ZZZ NR preparation until the SR source is stable.");
         return;
     }
@@ -755,12 +973,25 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     if (!next) return;
     auto& slot = *next;
     slot.nativeCaptureAttempt = attempt;
+    if (slot.guideCopy && !slot.guideCopy->Complete())
+    {
+        slot.depth.Reset();
+        slot.motion.Reset();
+    }
+    slot.guideCopy.reset();
     if (!depth) slot.depth.Reset(); // no stale depth from an earlier frame
     if ((depth && !Clone(slot.depth, depth)) || !Clone(slot.motion, motion))
     { Say("The game's depth or movement data is not supported."); return; }
     slot.residualOnly = false;
     slot.dx11Bridge = dx11Bridge;
     slot.bridgeOutputHandoff = false;
+    if (!dx11Bridge && IsZzzProcess() && Config::Instance()->DlssNrReconstruction.value_or_default())
+    {
+        auto* list = DetailReuse::RealSubmittedCommands(cmd);
+        slot.guideCopy = guideCopies.Recording(device.Get(), list);
+        if (!DlssNrGpuLifetime::Retain(slot.guideCopy, {depth, motion, slot.depth.Get(), slot.motion.Get()})) return;
+        DlssNrWatchedLists::Add(list);
+    }
     // Copy at the NGX seam, where guide states and lifetimes are defined. Keep typed,
     // shader-readable copies until both the producing queue and NR have finished.
     for (auto pair : { std::pair { depth, slot.depth.Get() }, std::pair { motion, slot.motion.Get() } })
@@ -774,6 +1005,7 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     }
     slot.frame = {};
     auto& frame = slot.frame;
+    frame.SourceAttemptSerial = lateAttempt;
     frame.GuideObservationTick=GuideDiagnostics::Now();
     frame.SceneGuideOwner[0] = source.ngxHandle;
     frame.SceneGuideOwner[1] = reinterpret_cast<uintptr_t>(source.virtualContext);
@@ -911,6 +1143,19 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     // Physical/generated output clocks cannot certify its current NGX capture.
     frame.SubmissionEpoch = dx11Bridge ? CaptureEpoch(true) : State::Instance().frameCount;
     Arm(slot, cmd);
+    const auto& warmConfig = *Config::Instance();
+    if (g_reconstructV2.NeedsPrewarm(device.Get()) && warmConfig.DlssNrReconstruction.value_or_default() && ComposeOnGameFg() &&
+        warmConfig.DlssNrApplyModel.value_or_default() && !warmConfig.DlssNrHoldFrame.value_or_default() &&
+        State::Instance().api != Vulkan && State::Instance().swapchainApi != Vulkan &&
+        State::Instance().swapchainInteropApi != SwapchainInteropApi::VkwDx12)
+        g_reconstructV2.RequestPrewarm(device.Get(), [](auto work) {
+            if (!ModuleLifetime::CleanupAllowed()) return false;
+            return DlssNr::CpuJobs::Submit([work = std::move(work)]() noexcept {
+                if (!ModuleLifetime::CleanupAllowed()) return;
+                PrivateGraphics::Scope scope;
+                work();
+            });
+        });
     GuideDiagnostics::ObserveConsumers([&] {
     auto observation=DlssNrGuideObservation::Source(frame);
     observation.colour=DlssNrGuideObservation::Resource(output,{0,0,frame.OutputWidth,frame.OutputHeight});
@@ -922,17 +1167,43 @@ void Capture(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool r
     GuideDiagnostics::Publish(GuideDiagnostics::Consumer::NrModel,observation);
     });
     slot.zzzAttempt = slot.zzzOrdinal = 0;
-    slot.zzzSource = {};
-    slot.zzzOutput = 0;
+    slot.zzzSource = nativeCapture && source.ngxHandle && source.virtualContext && source.virtualGeneration ? source : UpscaleSource {};
+    slot.zzzOutput.Reset();
     slot.zzzProducer.Reset();
-    if (!dx11Bridge && IsZzzProcess() && zzzSourceCall.attempt &&
+    if (!dx11Bridge && NativeDisplayReceiptSelected() && zzzSourceCall.attempt &&
         zzzSourceCall.attempt == zzzSource.attempt && zzzSourceCall.params == params &&
         zzzSourceCall.source == source && zzzSourceCall.commands == slot.producer)
     {
         slot.zzzAttempt = zzzSourceCall.attempt;
         slot.zzzSource = source;
-        slot.zzzOutput = reinterpret_cast<uintptr_t>(output);
+        slot.zzzOutput = output;
         slot.zzzProducer = slot.producer;
+        if (IsZzzProcess() && depth && zzzSourceCall.gateDepth == depth && zzzSourceCall.gateMotion == motion &&
+            zzzSourceCall.expectedOutput == output && source.virtualContext && source.virtualGeneration)
+        {
+            try
+            {
+                auto raw = std::make_shared<GuideSourceMetadata::Descriptor>();
+                raw->feature = source.ngxHandle; raw->context = reinterpret_cast<uintptr_t>(source.virtualContext);
+                raw->generation = source.virtualGeneration; raw->evaluateFrame = slot.zzzAttempt;
+                raw->tick = frame.GuideObservationTick; raw->provenance = frame.GuideProvenance;
+                raw->inputDepth = raw->translatedDepth = reinterpret_cast<uintptr_t>(depth);
+                raw->inputMotion = raw->translatedMotion = reinterpret_cast<uintptr_t>(motion);
+                raw->depth = DlssNrGuideObservation::Resource(depth, {frame.DepthSubrectBaseX,frame.DepthSubrectBaseY,
+                    frame.RenderSubrectWidth,frame.RenderSubrectHeight});
+                raw->motion = DlssNrGuideObservation::Resource(motion, {frame.MotionSubrectBaseX,frame.MotionSubrectBaseY,
+                    motionWidth,motionHeight});
+                raw->renderWidth = frame.RenderSubrectWidth; raw->renderHeight = frame.RenderSubrectHeight;
+                raw->outputWidth = frame.OutputWidth; raw->outputHeight = frame.OutputHeight;
+                raw->flags = frame.NativeFeatureFlags; raw->flagsKnown = frame.NativeFeatureFlagsKnown;
+                raw->jitterKnown = frame.NativeCurrentJitterKnown; raw->jittered = frame.NativeMotionVectorsJittered;
+                raw->lowRes = frame.MotionVectorsLowResolution; raw->depthInverted = frame.DepthInverted; raw->rr = rr;
+                raw->scaleX = frame.MvScaleX; raw->scaleY = frame.MvScaleY;
+                raw->jitterX = frame.NativeJitterX; raw->jitterY = frame.NativeJitterY;
+                frame.ZzzGateObservation = std::move(raw);
+            }
+            catch (const std::bad_alloc&) {}
+        }
         slot.sourceEpoch = 0; // not a successful source until the real SR returns
     }
 }
@@ -965,10 +1236,10 @@ bool CaptureResidual(ID3D12GraphicsCommandList* cmd, ID3D12Resource* clean, ID3D
 uint64_t BeginZzzFinishedPictureSource(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
                                       UpscaleSource source)
 {
-    if (!Late::IsZzzProcess()) return 0;
+    if (!Late::NativeDisplayReceiptSelected()) return 0;
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     const auto& cfg = *Config::Instance();
-    if (!cmd || !params || !source.ngxHandle || !cfg.DlssNrEnabled.value_or_default() ||
+    if (!cmd || !params || !source.ngxHandle || UsesSourceOutput() || !cfg.DlssNrEnabled.value_or_default() ||
         !cfg.DlssNrFinishedPicture.value_or_default() || cfg.DlssNrRunBeforeSr.value_or_default() ||
         cfg.DlssNrDeferredDlss.value_or_default() ||
         State::Instance().swapchainInteropApi != SwapchainInteropApi::None)
@@ -984,6 +1255,12 @@ uint64_t BeginZzzFinishedPictureSource(ID3D12GraphicsCommandList* cmd, NVSDK_NGX
     clock.succeeded = false;
     clock.routeActive = true;
     Late::zzzSourceCall = {attempt, DetailReuse::RealSubmittedCommands(cmd), params, source};
+    if (Late::IsZzzProcess() && GuideCapture::OfflineSampleDue(GuideCapture::Stream::SceneGates))
+    {
+        Late::zzzSourceCall.expectedOutput = GetResource(params, NVSDK_NGX_Parameter_Output, "DLSSD.Output");
+        Late::zzzSourceCall.gateDepth = GetResource(params, NVSDK_NGX_Parameter_Depth, "DLSSD.Depth");
+        Late::zzzSourceCall.gateMotion = GetResource(params, NVSDK_NGX_Parameter_MotionVectors, "DLSSD.MotionVectors");
+    }
     return attempt;
 }
 
@@ -1001,18 +1278,19 @@ void CompleteZzzFinishedPictureSource(uint64_t attempt, ID3D12GraphicsCommandLis
     {
         // Overlapping/nested source order is unknown; do not borrow a previous success.
         clock.succeeded = false;
+        Late::reconstructionTiming.Clear();
         Late::reset = true;
         return;
     }
     clock.completedAttempt = attempt;
     clock.succeeded = succeeded;
-    if (!succeeded) { Late::reset = true; return; }
+    if (!succeeded) { Late::reconstructionTiming.Clear(); Late::reset = true; return; }
     ++clock.ordinal; // successful SR only; capture readiness/Present cannot increment it
     auto* output = GetResource(params, NVSDK_NGX_Parameter_Output, "DLSSD.Output");
     const auto desc = output ? output->GetDesc() : D3D12_RESOURCE_DESC {};
     for (auto& slot : Late::slots)
         if (slot.pending && slot.zzzAttempt == attempt && slot.zzzSource == source &&
-            slot.producer == call.commands && slot.zzzOutput == reinterpret_cast<uintptr_t>(output) &&
+            slot.producer == call.commands && slot.zzzOutput.Get() == output &&
             slot.frame.OutputWidth == desc.Width && slot.frame.OutputHeight == desc.Height)
         {
             slot.zzzOrdinal = clock.ordinal;
@@ -1030,22 +1308,38 @@ void FinishedPictureResetCommandList(ID3D12CommandList* cmd)
 
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     DlssNrWatchedLists::Remove(1, &list);
+    for (auto& completion : Late::pictureCompletion)
+        if (completion.debugList == cmd && completion.debugSource)
+        {
+            Late::PictureComplete(completion);
+            NrHistoryDebug::Lifecycle(completion.debugSource, completion.debugOwner, completion.debugConfiguration,
+                false, false, true, false);
+            completion.debugList = nullptr;
+        }
     g_nrGpuWork.ResetRecording(cmd);
+    Late::guideCopies.ResetRecording(cmd);
+    {
+        std::lock_guard timerLock(g_externalSrMutex);
+        g_externalSrPublished.Reset(cmd);
+        if (g_externalSrTime) g_externalSrTime->ResetRecording(cmd);
+    }
     DlssNrGuideObservation::Poll();
     DlssNrCurrentOutput::Capture::Instance().Reset(DetailReuse::RealSubmittedCommands(cmd));
     if (g_gpuTime) g_gpuTime->ResetRecording(cmd);
+    if (Late::reconstructionTiming.timer) Late::reconstructionTiming.timer->ResetRecording(cmd);
     if (g_ngxTime) g_ngxTime->ResetRecording(cmd);
     for (auto& timer : g_layerTime) if (timer) timer->ResetRecording(cmd);
     // Reuse's coverage readbacks: a recording thrown away frees its slot, since no fence will ever be signalled for it.
     DetailReuse::ResetRecording(cmd);
     DetailHistory::ResetRecording(cmd);
+    g_reconstructV2.OnReset(DetailReuse::RealSubmittedCommands(cmd));
     SceneCut::ResetRecording(cmd); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)
         if (slot.pending && !slot.submitted && slot.producer == cmd)
         {
-            Late::RetireCapture(slot, Late::CaptureEpoch(slot.dx11Bridge && !slot.residualOnly), Late::pictureOwner);
             slot.done = slot.ready - 1; // discarded recording: no GPU signal was promised
+            Late::RetireCapture(slot, Late::CaptureEpoch(slot.dx11Bridge && !slot.residualOnly), Late::pictureOwner);
         }
 }
 
@@ -1136,6 +1430,20 @@ void PrepareDirectEvaluation(bool sourceOutput)
     if (sourceOutput && g_nr.feature == nullptr)
         RetireCompletedPrivateRecordings();
 }
+
+bool AcquireExclusiveModel(const DlssNrGpuLifetime::Use& recording)
+{
+    if (g_exclusiveModelRecording && g_exclusiveModelRecording != recording && !g_exclusiveModelRecording->Complete())
+        return false;
+    if (!DlssNrGpuLifetime::ExclusiveRecording(g_modelRecordings, recording))
+    {
+        RetireCompletedPrivateRecordings();
+        if (!DlssNrGpuLifetime::ExclusiveRecording(g_modelRecordings, recording)) return false;
+    }
+    g_exclusiveModelRecording = recording;
+    return true;
+}
+
 } // namespace Late
 
 bool WaitForFinishedPicture()
@@ -1147,7 +1455,8 @@ bool WaitForFinishedPicture()
     // Resize may replace every buffer even when its dimensions are unchanged.
     // Restart only preparation eligibility; all existing waits/owners remain below.
     ++Late::sourceDiagnosticGeneration; // no resource or work-admission authority
-    if (Late::IsZzzProcess()) { Late::zzzPreparation.Restart(); Late::InvalidateZzzSource(); }
+    if (Late::IsZzzProcess()) Late::zzzPreparation.Restart();
+    Late::InvalidateZzzSource();
     if (Late::pictureQuarantined) return false;
     constexpr size_t ownedCount = std::tuple_size_v<decltype(Late::slots)> +
                                   std::tuple_size_v<decltype(Late::freshColorSlots)>;
@@ -1262,6 +1571,7 @@ bool WaitForFinishedPicture()
     }
     for (const auto& use : uses)
         if (!use->Complete()) return false;
+    for (auto& slot : Late::slots) slot.zzzOutput.Reset();
     Late::Cancel();
     return true;
 }
@@ -1272,7 +1582,8 @@ std::string FinishedPictureStatus()
     return Late::status;
 }
 
-static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
+                                        const ExternalSrTiming::Batch& sr)
 {
     // Every submit in the process comes here, on any thread: only one with a list NR recorded on takes the lock NR
     // holds while it records (DlssNr_WatchedLists.h)
@@ -1287,7 +1598,8 @@ static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, 
     // Never unwatch an executable tracked generation between callbacks: another
     // thread's real Execute must not slip through a transient Remove/Add window.
     for (UINT i = 0; i < count; ++i)
-        if (!g_nrGpuWork.Watches(lists[i])) DlssNrWatchedLists::Remove(1, watched + i);
+        if (!g_nrGpuWork.Watches(lists[i]) && !Late::guideCopies.Watches(lists[i])) DlssNrWatchedLists::Remove(1, watched + i);
+    Late::guideCopies.Submitted(queue, count, lists);
     g_nrGpuWork.Submitted(queue, count, lists);
     DlssNrGuideObservation::Poll();
     // Keep observing this executable generation until an actual successful Reset,
@@ -1296,11 +1608,20 @@ static void FinishedPictureSubmittedReal(ID3D12CommandQueue* queue, UINT count, 
         if (g_nrGpuWork.Watches(lists[i])) DlssNrWatchedLists::Add(lists[i]);
     DlssNrCurrentOutput::Capture::Instance().Submitted(Late::RealQueue(queue), count, lists);
     if (g_gpuTime) g_gpuTime->Submitted(queue, count, lists);
+    if (g_externalSrTime)
+    {
+        std::lock_guard timerLock(g_externalSrMutex);
+        for (const auto& stamp : sr)
+            if (stamp.generation && std::find(lists, lists + count, stamp.list) != lists + count)
+                g_externalSrTime->Submitted(queue, 1, &stamp.list, stamp.generation);
+    }
     if (g_ngxTime) g_ngxTime->Submitted(queue, count, lists);
     for (auto& timer : g_layerTime) if (timer) timer->Submitted(queue, count, lists);
     // Reuse's coverage readbacks: a copy is safe to read once the list it was recorded on has been executed.
     DetailReuse::Submitted(queue, count, lists);
     DetailHistory::Submitted(queue, count, lists);
+    g_reconstructV2.OnSubmitted(Late::RealQueue(queue), count, lists,
+        [](ID3D12CommandList* l) { return DetailReuse::RealSubmittedCommands(l); });
     SceneCut::Submitted(queue, count, lists); // the scene-cut flag's readbacks, the same way
     if (!Late::tracking.load()) return;
     for (auto& slot : Late::slots)
@@ -1334,6 +1655,7 @@ GuideCapture::ExecutionReceipt FinishedPictureSubmitting(ID3D12CommandQueue* que
         const UINT batch=(std::min)(count-offset,static_cast<UINT>(realLists.size()));
         for(UINT i=0;i<batch;++i)realLists[i]=DetailReuse::RealSubmittedCommands(lists[offset+i]);
         const auto part=GuideCapture::Executing(queue,batch,realLists.data());
+        ExternalSrSubmitting(realLists.data(), batch, receipt.sr);
         for(size_t n=0;n<receipt.preview.size();++n)if(part.preview[n])receipt.preview[n]=part.preview[n];
         for(size_t n=0;n<receipt.offline.size();++n)if(part.offline[n])receipt.offline[n]=part.offline[n];
         offset+=batch;
@@ -1360,7 +1682,7 @@ void FinishedPictureSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12Comma
         // Sampler ownership is independent of NR watchers (including FG-only
         // recordings and a delayed post arriving after successful Reset).
         GuideCapture::Submitted(queue,batch,realLists.data(),receipt);
-        FinishedPictureSubmittedReal(queue, batch, realLists.data());
+        FinishedPictureSubmittedReal(queue, batch, realLists.data(), receipt.sr);
         offset += batch;
     }
 }
@@ -1371,9 +1693,16 @@ void FinishedPictureColorSpace(IDXGISwapChain* swapchain, DXGI_COLOR_SPACE_TYPE 
 }
 
 static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue, bool dx11Bridge,
-                                          ID3D12CommandQueue* orderedProducerQueue = nullptr)
+                                          ID3D12CommandQueue* orderedProducerQueue = nullptr,
+                                          IDXGISwapChain* unmodifiedCopySource = nullptr,
+                                          const GuideSourceMetadata::Ptr& selectedSource = nullptr,
+                                          DlssNrCurrentOutput::BridgeSourceObservation* observation = nullptr)
 {
+    const auto endpointMicroseconds = ZzzFinishedResidual::TickMicroseconds();
+    if (observation) observation->endpointUs = endpointMicroseconds;
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
+    using Fb16Reason = ZzzFinishedResidual::PresentReason;
+    Late::NativeFb16Observation fb16Observation;
     const bool resident = Late::ForceNRResident();
     // Only the source bridge owns recovery. Child Presents cannot consume it.
     if (dx11Bridge) Late::residentRecovery.Enable(resident);
@@ -1390,6 +1719,11 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     Late::finishedPictureOutcome.queue = DlssNrFgTrace::Identity(queue);
     Late::finishedPictureOutcome.producerQueue = DlssNrFgTrace::Identity(orderedProducerQueue);
     Late::finishedPictureOutcome.reason = FinishedPictureReason::InvalidEndpoint;
+    const bool nativeZzzSourcePresent = !dx11Bridge && SourcePresent::Scope::Active() && Late::IsZzzProcess();
+    auto& reconstructionTiming = Late::reconstructionTiming;
+    Late::ReconstructionTimingAttempt timingAttempt {nativeZzzSourcePresent &&
+        reconstructionTiming.source.endpoint == Late::finishedPictureOutcome.owner &&
+        Late::zzzSource.attempt != Late::zzzSource.claimedAttempt};
     // Physical quarantine outlives stage selection and is checked before any
     // current-color capture, native-return shortcut or later NR read.
     if (HoYoShade::ColorConsumers(swapchain) != HoYoShade::ConsumerAccess::Safe)
@@ -1457,6 +1791,21 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     if (!swapchain || !queue || (dx11Bridge ? api != SwapchainInteropApi::Dx11wDx12 : api != SwapchainInteropApi::None)) {
         Late::finishedPictureOutcome.reason=FinishedPictureReason::InvalidEndpoint;return;
     }
+    const auto& fb16Config = *Config::Instance();
+    const auto& sourceClock = Late::zzzSource;
+    const bool observeNativeFb16 = nativeZzzSourcePresent &&
+        ZzzFinishedResidual::SelectedRoute() == ZzzFinishedResidual::Route::NativeDx12 &&
+        Late::ReconstructionFilterEnabled(fb16Config);
+    fb16Observation.queue = reinterpret_cast<uintptr_t>(Late::RealQueue(queue));
+    const bool ownsNativeFb16Observation = Late::zzzPreparation.endpointKnown &&
+        Late::zzzPreparation.endpoint == DlssNrFgTrace::Identity(swapchain) &&
+        Late::zzzPreparation.queue == fb16Observation.queue;
+    fb16Observation.endpoint = Late::finishedPictureOutcome.owner;
+    const bool observeKnownNativeEndpoint = ZzzFinishedResidual::ObserveNativeEndpoint(observeNativeFb16,
+        ownsNativeFb16Observation, sourceClock.attempt, sourceClock.claimedAttempt);
+    if (observeKnownNativeEndpoint && !FreshSuccessfulSource(sourceClock.attempt, sourceClock.completedAttempt,
+                                                        sourceClock.claimedAttempt, sourceClock.succeeded))
+        fb16Observation.reason = Fb16Reason::SourceUnavailable;
     if (!dx11Bridge && Late::PausedForGameFrameGeneration() && !Late::ZzzGameFrameGenerationStale())
     {
         Late::Cancel(!Late::ComposeOnGameFg());
@@ -1467,8 +1816,9 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     Late::ComPtr<IDXGISwapChain3> sc;
     Late::ComPtr<ID3D12Resource> color;
     Late::ComPtr<ID3D12Device> currentDevice;
+    UINT bufferIndex = 0;
     if (FAILED(swapchain->QueryInterface(IID_PPV_ARGS(&sc))) ||
-        FAILED(sc->GetBuffer(sc->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color))) ||
+        FAILED(sc->GetBuffer(bufferIndex = sc->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color))) ||
         FAILED(queue->GetDevice(IID_PPV_ARGS(&currentDevice))) ||
         (Late::device && currentDevice != Late::device)) {
         Late::finishedPictureOutcome.reason=FinishedPictureReason::InvalidEndpoint;return;
@@ -1490,10 +1840,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     Late::finishedPictureOutcome.color = DlssNrFgTrace::Identity(color.Get());
     Late::finishedPictureOutcome.queue = DlssNrFgTrace::Identity(queue);
     const auto desc = color->GetDesc();
-    auto colorSpace = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
-        ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    UINT colorSpaceSize = sizeof(colorSpace);
-    swapchain->GetPrivateData(Late::colorSpaceKey, &colorSpaceSize, &colorSpace);
+    const auto colorSpace = SwapchainColorSpace::ForPicture(swapchain, desc.Format, unmodifiedCopySource);
     const bool screenPq = colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     const bool screenScrgb = colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     const bool screenSdr = colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -1508,6 +1855,8 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     DlssNr::ReportColourEncoding(screenChoice.choice, DiagFormatName(desc.Format), "finished picture");
     if (!screenChoice.supported)
     {
+        fb16Observation.publish = observeKnownNativeEndpoint;
+        fb16Observation.reason = Fb16Reason::Format;
         Late::finishedPictureOutcome.reason=FinishedPictureReason::UnsupportedColour;
         Late::Cancel();
         Late::Say("This screen colour format is not supported.");
@@ -1522,7 +1871,12 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     const bool directDlssScene = dx11Bridge && !residualOnly && Late::DirectDlssSceneBridgeEnabled();
     const bool bridgeScene = nativeStarRail || directDlssScene;
     const bool nativeZzz = !dx11Bridge && !residualOnly && Late::IsZzzProcess();
-    const bool zzzReceiptRoute = nativeZzz && Late::zzzSource.routeActive;
+    using ResidualRoute = ZzzFinishedResidual::Route;
+    const auto residualRoute = ZzzFinishedResidual::SelectedRoute();
+    const auto endpointRoute = dx11Bridge ? ResidualRoute::Dx11Bridge : ResidualRoute::NativeDx12;
+    const bool displayRoute = residualRoute == endpointRoute;
+    const bool zzzReceiptRoute = !dx11Bridge && !residualOnly && Late::NativeDisplayReceiptSelected() && Late::zzzSource.routeActive;
+    if (zzzReceiptRoute) Late::finishedPictureOutcome.sceneAttempt = Late::zzzSource.attempt;
     const auto captureEpoch = zzzReceiptRoute ? Late::zzzSource.ordinal :
         persistentBridge && !residualOnly ? Late::bridgeSourceEpoch : epoch;
     const bool nativeFreshColorRoute = nativeStarRail || nativeZzz;
@@ -1537,6 +1891,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         Late::finishedPictureOutcome.reason = FinishedPictureReason::InvalidEndpoint;
         return;
     }
+    fb16Observation.publish = observeKnownNativeEndpoint;
     // StarRail can leave a completed fresh-color list idle after native guides
     // return. Its executable recording still pins old model/reuse allocations,
     // even while the current model remains active. Close only owned,
@@ -1550,13 +1905,15 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     // caller continues the original SR/FG inputs and its normal Present sequence.
     if (nativeZzz && !Late::zzzPreparation.AtEndpoint(DlssNrFgTrace::Identity(swapchain), presentQueue, desc))
     {
+        if (nativeZzzSourcePresent) reconstructionTiming.Clear();
+        fb16Observation.reason = Fb16Reason::Preparation;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::InputNotReady;
         Late::reset = true;
         Late::Say("Deferring ZZZ NR preparation until the SR source is stable.");
         return;
     }
-    if (zzzReceiptRoute && (Late::zzzSource.completedAttempt != Late::zzzSource.attempt ||
-                            Late::zzzSource.claimedAttempt == Late::zzzSource.attempt))
+    if (zzzReceiptRoute && !FreshSuccessfulSource(Late::zzzSource.attempt, Late::zzzSource.completedAttempt,
+                                                  Late::zzzSource.claimedAttempt, Late::zzzSource.succeeded))
     {
         // A physical/generated Present is not a new successful source. No second
         // NR/flow recording on the same source, and no guess during an active SR.
@@ -1678,6 +2035,20 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     }
     Late::stillRendering = 0;
     auto& slot = selected ? *selected : Late::slots[index];
+    const bool currentBridgeCapture = dx11Bridge && bridgeScene && !freshColorFallback &&
+        Late::NativeCaptureIdentityMatches(slot, captureEpoch,
+            BridgeProducerOrdered(slot.dx11Bridge, slot.bridgeOutputHandoff, orderedProducer != nullptr,
+                                  slot.producerQueue.Get() == orderedProducer));
+    const auto slotBridgeSource = dx11Bridge && !freshColorFallback ? slot.frame.RawSourceMetadata : GuideSourceMetadata::Ptr{};
+    const auto capturedBridgeSource = currentBridgeCapture ? slotBridgeSource : GuideSourceMetadata::Ptr{};
+    if (ZzzFinishedResidual::ConflictingBridgeSource(selectedSource.get(), slotBridgeSource.get()))
+    {
+        Late::reset = true;
+        Late::finishedPictureOutcome.reason = FinishedPictureReason::NoCurrentInput;
+        auto& stageCapture = DlssNrCurrentOutput::Capture::Instance();
+        if (stageCapture.Mode101Requested()) stageCapture.Mode101NotReady("bridge selected a different source");
+        return;
+    }
     Late::finishedPictureOutcome.submissionSerial=slot.serial;
     Late::finishedPictureOutcome.fence=slot.fence;
     Late::finishedPictureOutcome.fenceValue=slot.ready; // captured work only; not a fabricated new completion
@@ -1804,6 +2175,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         g_compose = std::make_unique<DlssNr_Dx12>("Neural Rendering", Late::device.Get());
     const auto before = g_nr.successfulDispatches;
     bool appliedResidual = false;
+    bool pqOutputWritten = false;
     bool pictureRecorded = false;
     bool pictureUpdated = false;
     bool pictureFlowValid = false, pictureGuidesBuilt = false;
@@ -1813,12 +2185,63 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     // producer readiness were checked above; feedback only reads THIS raw color.
     const bool zzzExactPicture = zzzReceiptRoute && !freshColorFallback &&
         slot.zzzOrdinal == captureEpoch && slot.zzzAttempt == Late::zzzSource.completedAttempt;
+    const bool exactBridgePicture = currentBridgeCapture && unmodifiedCopySource && slot.zzzSource.ngxHandle;
+    const bool exactDisplayPicture = ZzzFinishedResidual::AdmitsSource(residualRoute, endpointRoute,
+        dx11Bridge ? exactBridgePicture : zzzExactPicture,
+        presentQueue && presentQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT);
+    if (observeNativeFb16 && exactDisplayPicture) fb16Observation.publish = true;
     const auto zzzInterval = Config::Instance()->DlssNrDetailReuseInterval.value_or_default();
-    const bool zzzFlowReuseRequested = zzzExactPicture &&
+    const auto& reconstructionConfig = *Config::Instance();
+    const bool zzzReconstruction = displayRoute && Late::ReconstructionFilterEnabled(reconstructionConfig);
+    if (!zzzReconstruction)
+    {
+        Late::zzzDisplay.published = {};
+        ZzzFinishedResidual::status.store(ZzzFinishedResidual::Status::Off, std::memory_order_relaxed);
+    }
+    ZzzFinishedResidual::Source displaySource;
+    uint64_t reconstructionTimingGeneration = 0;
+    bool displayRecorded = false, displayHistoryUsed = false, displayIncompleteCurrent = false;
+    const bool observeZzzHistory = exactDisplayPicture && NrHistoryDebug::Wanted();
+    NrHistoryDebug::Frame displayDebug;
+    if (observeZzzHistory)
+    {
+        for (const auto& completion : Late::pictureCompletion)
+            if (completion.debugSource && !completion.debugFenceObserved) Late::PictureComplete(completion);
+        displayDebug.source = captureEpoch;
+        displayDebug.owner = DlssNrFgTrace::Identity(swapchain);
+        displayDebug.tick = NrHistoryDebug::Now();
+        displayDebug.width = static_cast<unsigned>(desc.Width); displayDebug.height = desc.Height;
+        displayDebug.requested = zzzReconstruction;
+        displayDebug.reason = reconstructionConfig.DlssNrHoldFrame.value_or_default() ? "mode101-hold-frame" :
+            zzzReconstruction ? "mode101-no-current-flow-or-model" : "mode101-off";
+    }
+    const bool zzzFlowReuseRequested = nativeZzz && zzzExactPicture && !zzzReconstruction &&
         Config::Instance()->DlssNrDetailReuse.value_or_default() && zzzInterval > 1 && zzzInterval <= 8;
-    const bool zzzFlowRequested = zzzExactPicture &&
-        ((Config::Instance()->DlssNrPresentedTemporalDetail.value_or_default() && zzzInterval == 1) ||
-         zzzFlowReuseRequested) &&
+    const bool zzzLegacyFlowRequested = !zzzReconstruction &&
+        ((reconstructionConfig.DlssNrPresentedTemporalDetail.value_or_default() && zzzInterval == 1) || zzzFlowReuseRequested);
+    const bool bucketFormat = screenChoice.choice.encoding == DlssNrColourEncoding::Encoding::Srgb &&
+        PresentFb16::Pass::SupportedFormat(desc.Format) && !(desc.Width & 1) && !(desc.Height & 1);
+    // Unified NR Reconstruction (ReconstructV2) runs inside g_compose->Dispatch() at model working
+    // resolution using NR's own captured depth and motion vectors (zero optical flow, zero full-res copies).
+    // Do not engage the legacy bidirectional-optical-flow Present FB16 bypass for NR reconstruction.
+    const bool zzzDisplayRequest = false;
+    const bool measureReconstruction = observeNativeFb16 && zzzDisplayRequest;
+    timingAttempt.invalidate |= measureReconstruction;
+    static const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
+    using RejectionVariant = NrRejection::EndpointVariant;
+    const auto rejectionVariant = NrRejection::SelectEndpoint(rejectionGame, zzzDisplayRequest, dx11Bridge);
+    const bool genshinRejection = rejectionVariant == RejectionVariant::Genshin;
+    const bool tuneRejection = rejectionVariant != RejectionVariant::Legacy;
+    const auto rejection = tuneRejection ? NrRejection::Read(rejectionGame) : NrRejection::Snapshot{};
+    const bool textureHistory = genshinRejection && rejection.textureHistory;
+    ID3D12Resource* genshinExplanation = nullptr;
+    auto& stageCapture = DlssNrCurrentOutput::Capture::Instance();
+    const bool stageCaptureRequested = stageCapture.Mode101Requested();
+    const bool encodeGuideReasons = rejection.mode != 0 || (genshinRejection && stageCaptureRequested);
+    if (observation) { observation->exactPicture = exactDisplayPicture; observation->requestedFb16 = zzzDisplayRequest; }
+    if (stageCaptureRequested && !zzzDisplayRequest)
+        stageCapture.Mode101NotReady("mode 101 inactive or no authenticated current source");
+    const bool zzzFlowRequested = (zzzDisplayRequest || (nativeZzz && zzzExactPicture && zzzLegacyFlowRequested)) &&
         !(desc.Width & 1) && !(desc.Height & 1); // half-size flow has an exact 2x pixel pitch
     if (slot.residualOnly)
     {
@@ -1854,6 +2277,32 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     else
     {
         auto frame = slot.frame;
+        // The private StarRail list is submitted and fenced on the ordered
+        // bridge queue before FG consumes the full-size picture.
+        const bool starRailBridgeCompression = nativeStarRail && persistentBridge &&
+            orderedProducer && orderedProducer == presentQueue && slot.fence && frame.IndependentCommands;
+        const auto* privateRecording = DetailReuse::RealSubmittedCommands(cmd);
+        const bool currentDirectBridgeSource = directDlssScene && persistentBridge &&
+            exactBridgePicture && capturedBridgeSource && (!selectedSource || selectedSource == capturedBridgeSource) &&
+            slot.fence && native::nrfilter::ReadyValueValid(slot.ready, slot.fence->GetCompletedValue());
+        const bool orderedBridgeCopy = currentDirectBridgeSource && native::nrfilter::BridgeScope::HasOrderedOriginalCopy(
+            swapchain, color.Get(), orderedProducerQueue, queue, epoch);
+        const bool privateBridgeList = frame.IndependentCommands && privateRecording && privateRecording != slot.producer;
+        const bool sameBridgeQueue = orderedProducer && orderedProducer == presentQueue;
+        const bool externalFg = State::Instance().externalFrameGeneration;
+        frame.FrameGenerationInput |= dx11Bridge;
+        frame.FgCompressionRecording = starRailBridgeCompression || DirectBridgeCompressionRecording(
+            currentDirectBridgeSource, privateBridgeList, orderedBridgeCopy, sameBridgeQueue, externalFg);
+        if (dx11Bridge && reconstructionConfig.DlssNrSpatialCompression.value_or_default())
+        {
+            const unsigned mask = unsigned(currentDirectBridgeSource) | (unsigned(privateBridgeList) << 1) |
+                (unsigned(orderedBridgeCopy) << 2) | (unsigned(sameBridgeQueue) << 3) | (unsigned(!externalFg) << 4);
+            static unsigned lastMask = ~0u;
+            if (mask != lastMask)
+                LOG_INFO("NR bridge edge admission: sourceEpoch={} globalEpoch={} currentCapture={} privateList={} originalCopyOrdered={} sameRealQueue={} externalFG={} admitted={}",
+                    captureEpoch, epoch, currentDirectBridgeSource, privateBridgeList, orderedBridgeCopy, sameBridgeQueue, externalFg, frame.FgCompressionRecording);
+            lastMask = mask;
+        }
         frame.ColourIsLinearHdr = pq || scrgb;
         frame.InputEncoding = screenChoice.shaderConversion; // gamma 2.2 re-encoded as sRGB by the shared pass
         frame.ColourEncoding = (uint32_t) screenChoice.choice.encoding;
@@ -1926,32 +2375,34 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
             // Reset-only fallback has no native authority. Measured current-picture
             // flow below may replace its ABI zeros, without issuing native identity.
         }
-        const bool zzzHistoryChanged = nativeZzz && (Late::pictureQueue.Get() != presentQueue ||
-            Late::pictureWidth != desc.Width || Late::pictureHeight != desc.Height ||
-            Late::pictureFormat != desc.Format);
+        const bool orderedDisplayFlow = nativeZzz || zzzDisplayRequest;
+        const bool zzzHistoryChanged = orderedDisplayFlow && (Late::pictureFlowQueue.Get() != presentQueue ||
+            Late::pictureFlowDesc.Width != desc.Width || Late::pictureFlowDesc.Height != desc.Height ||
+            Late::pictureFlowDesc.Format != desc.Format || Late::pictureFlowFinishedVariant != zzzDisplayRequest);
         // ZZZ measures the actual final color here, before NR mutates it. Scene
         // depth keeps its independent SR subrect and encoding for the model; it
         // never qualifies postprocess/HUD depth; any geometry veto is separate.
         const bool residentFlowRequested = resident && freshColorFallback && !(desc.Width & 1) && !(desc.Height & 1);
-        if (((!bridgeScene && (slot.dx11Bridge || zzzFlowRequested)) || residentFlowRequested) && colorReady &&
-            Late::PictureHistoryReady(presentQueue, desc))
+        bool displayFlow = false;
+        if ((zzzFlowRequested || (!bridgeScene && slot.dx11Bridge) || residentFlowRequested) && colorReady &&
+            Late::PictureHistoryReady(presentQueue, desc, zzzDisplayRequest))
         {
             const auto owner = DlssNrFgTrace::Identity(swapchain);
-            const bool zzzGap = nativeZzz && (zzzHistoryChanged || !Late::zzzPicture.ordinal ||
+            const bool zzzGap = orderedDisplayFlow && (zzzHistoryChanged || Late::zzzPicture.owner != owner || !Late::zzzPicture.ordinal ||
                 Late::zzzPicture.ordinal + 1 != captureEpoch || Late::zzzPicture.source != slot.zzzSource ||
                 Late::zzzPicture.encoding != frame.ColourEncoding || slot.frame.Reset);
             const bool flowReset = residentFlowRequested ?
                 (!Late::freshColorActive || Late::pictureFlowOwner != owner || !Late::pictureFlowSourceEpoch ||
                  Late::pictureFlowSourceEpoch + 1 != captureEpoch || Late::pictureFlowEncoding != frame.ColourEncoding) :
-                Late::pictureOwner != owner || (nativeZzz ? zzzGap :
-                    Late::pictureLastBridgePresent + 1 != bridgePresent);
+                orderedDisplayFlow ? zzzGap :
+                    Late::pictureOwner != owner || Late::pictureLastBridgePresent + 1 != bridgePresent;
             if (flowReset)
             {
                 Late::TraceResetReason(Late::pictureOwner != owner ? "picture-owner-changed" : "picture-endpoint-gap",
                                        Late::endpointGapEvents, slot);
                 Late::pictureFlow->Reset();
                 Late::pictureTrust->Reset();
-                if (nativeZzz && Late::zzzPicture.guideEpoch != UINT64_MAX) ++Late::zzzPicture.guideEpoch;
+                if (orderedDisplayFlow && Late::zzzPicture.guideEpoch != UINT64_MAX) ++Late::zzzPicture.guideEpoch;
                 frame.Reset = true;
             }
             // A real source reset restarts ZZZ flow above. Model-only warm-up/reset
@@ -1965,19 +2416,28 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                                                           nullptr, DXGI_FORMAT_UNKNOWN, frame.DepthInverted, encoding);
             pictureUpdated = flowRan; // a successful warm-up also updates the current raw picture
             pictureFlowValid = flowRan && Late::pictureFlow->FlowValid();
+            if (zzzDisplayRequest && flowRan && !pictureFlowValid && Late::zzzPicture.guideEpoch != UINT64_MAX)
+                displayFlow = Late::pictureFlow->BuildFinishedPictureGuide(cmd, nullptr,nullptr,DXGI_FORMAT_R8_UNORM,
+                    tuneRejection ? rejection.values.data() : nullptr, encodeGuideReasons);
             if (flowRan && Late::pictureFlow->FlowValid() &&
-                ((!nativeZzz && !residentFlowRequested) || Late::pictureFlow->SceneCutFlag()))
+                ((!orderedDisplayFlow && !residentFlowRequested) || Late::pictureFlow->SceneCutFlag()))
             {
                 TrustMaskDx12::Inputs in {};
                 in.flow = Late::pictureFlow->Flow();
                 in.flowWidth = Late::pictureFlow->FlowWidth(); in.flowHeight = Late::pictureFlow->FlowHeight();
-                in.fullPerFlow = nativeZzz ? 2.0f : (float) desc.Width / (float) in.flowWidth;
+                in.fullPerFlow = orderedDisplayFlow ? 2.0f : (float) desc.Width / (float) in.flowWidth;
                 in.lumaNow = Late::pictureFlow->LumaOfLastFrame();
                 in.lumaBefore = Late::pictureFlow->LumaOfFrameBefore();
                 in.sceneCut = Late::pictureFlow->SceneCutFlag();
-                if (Late::pictureTrust->Dispatch(cmd, in) &&
-                    Late::pictureTrust->BuildGuides(cmd, in, (unsigned) desc.Width, desc.Height))
+                if (Late::pictureTrust->Dispatch(cmd, in))
                 {
+                    displayFlow = zzzDisplayRequest && !flowReset && Late::zzzPicture.guideEpoch != UINT64_MAX &&
+                        Late::pictureFlow->ReverseFlowValid() && Late::pictureFlow->BuildFinishedPictureGuide(cmd,
+                            Late::pictureTrust->Mask(),nullptr,DXGI_FORMAT_R8_UNORM,
+                            tuneRejection ? rejection.values.data() : nullptr, encodeGuideReasons);
+                    if (((!orderedDisplayFlow || (nativeZzz && zzzLegacyFlowRequested && !zzzReconstruction)) ||
+                         residentFlowRequested) && Late::pictureTrust->BuildGuides(cmd, in, (unsigned) desc.Width, desc.Height))
+                    {
                     modelMotion = Late::pictureTrust->GuideMotion();
                     frame.MotionIsPictureFlow = true; // canonical final-picture flow; depth retains its capture provenance
                     frame.MotionMatchesPicture = true;
@@ -2025,16 +2485,169 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                         // Use the real source clock, never physical/generated Present counts.
                         frame.SubmissionEpoch = captureEpoch;
                     }
+                    }
                 }
             }
             Barrier(cmd, nrColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state);
         }
         effectiveModelReset = frame.Reset;
         effectiveNativeAuthority = frame.NativeGuideContractVerified;
+        auto& display = Late::zzzDisplay;
+        const auto colorState = static_cast<D3D12_RESOURCE_STATES>(frame.OutputArrivalState);
+        bool displayRaw = displayFlow && colorReady && modelMotion && display.Prepare(nrColor, rejectionVariant);
+        const auto& previousRaw = display.raw[display.index];
+        const auto& currentRaw = display.raw[display.index ^ 1u];
+        DlssNr_Dx12::FullCurrentResult currentModel;
+        if (observation) observation->guideReady = displayFlow;
+        if (displayRaw)
+            displayRaw = DlssNrGpuLifetime::Retain(NrRecording(Late::device.Get(), cmd), {nrColor, currentRaw.Get()}) &&
+                NrPresentation::RecordCopy(cmd, nrColor, colorState, currentRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (colorReady && modelMotion)
         {
+            struct PreviewDomain {
+                bool previous;
+                explicit PreviewDomain(bool finished) : previous(zzzFinishedHistoryPreview) { zzzFinishedHistoryPreview = finished; }
+                ~PreviewDomain() { zzzFinishedHistoryPreview = previous; }
+            } previewDomain(zzzDisplayRequest || (displayRoute && reconstructionConfig.DlssNrHoldFrame.value_or_default()));
+            frame.FullModelRequired |= zzzReconstruction;
             DlssNrCurrentOutput::DeferEndpoint captureAtFinalEndpoint;
-            g_compose->Dispatch(cmd, nrColor, modelDepth, modelMotion, nrColor, frame, queue);
+            g_compose->Dispatch(cmd, nrColor, modelDepth, modelMotion, nrColor, frame, queue,
+                (displayRaw || fb16Observation.publish || observation) ? &currentModel : nullptr);
+            if (observation) observation->modelStage = !frame.FullModelRequired ? "full-current-not-requested" :
+                currentModel.complete ? "full-current-recorded" : "full-current-not-complete";
+        }
+        const bool fullCurrentAnswer = currentModel.complete;
+        displayIncompleteCurrent = displayRaw && !fullCurrentAnswer;
+        if (fb16Observation.publish)
+        {
+            fb16Observation.reason = !bucketFormat ? Fb16Reason::Format : !exactDisplayPicture ? Fb16Reason::InputUnavailable :
+                !displayFlow ? Fb16Reason::PictureGuideUnavailable : !displayRaw ? Fb16Reason::BucketUnavailable :
+                !fullCurrentAnswer ? Fb16Reason::BaseIncomplete : Fb16Reason::BucketUnavailable;
+            fb16Observation.packed = currentModel.packed;
+        }
+        if (observeZzzHistory && displayIncompleteCurrent)
+            displayDebug.reason = "mode101-incomplete-current-model";
+        if (stageCaptureRequested && zzzDisplayRequest && !displayRaw)
+            stageCapture.Mode101NotReady("actual picture flow, distrust mask or raw snapshot unavailable");
+        else if (stageCaptureRequested && displayIncompleteCurrent)
+            stageCapture.Mode101NotReady("no full current NR answer recorded");
+        if (displayRaw && fullCurrentAnswer)
+        {
+            DlssNrDetailReuseConstants constants {};
+            constants.Mode = ZzzFinishedResidual::Mode;
+            constants.WorkWidth = static_cast<unsigned>(desc.Width);
+            constants.WorkHeight = desc.Height;
+            const bool displayFp16 = nrColor->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            constants.SceneColourContract = ((pq || scrgb) ? 1u : 0u) | (displayFp16 ? 2u : 0u) |
+                (nrColor->GetDesc().Format == DXGI_FORMAT_R10G10B10A2_UNORM ? 4u : 0u) | (textureHistory ? 8u : 0u);
+            constants.ClipGamma = HistoryThresholds::Colour(reconstructionConfig);
+            constants.ReconstructionStrength = reconstructionConfig.DlssNrReconstructionStrength.value_or_default();
+            constants.ReconstructionSpatial = reconstructionConfig.DlssNrReconstructionSpatial.value_or_default();
+            constants.ReconstructionResponse = reconstructionConfig.DlssNrReconstructionResponse.value_or_default();
+            constants.FeedbackStrength = std::clamp(constants.ReconstructionStrength / 0.85f, 0.0f, 1.0f);
+            constants.FeedbackStabilitySeconds = reconstructionConfig.DlssNrReconstructionHistoryMs.value_or_default() / 1000.0f;
+            auto configuration = ZzzFinishedResidual::HistoryConfiguration(zzzFinishedLookRevision, frame.ColourEncoding,
+                constants.ClipGamma, constants.ReconstructionStrength, constants.ReconstructionSpatial,
+                constants.ReconstructionResponse, constants.FeedbackStabilitySeconds);
+            if (rejectionVariant == RejectionVariant::Tuned) configuration = rejection.HistoryKey(configuration);
+            if (textureHistory) configuration ^= 0x5354414952534231ull;
+            displaySource = {DlssNrFgTrace::Identity(swapchain), reinterpret_cast<uintptr_t>(presentQueue),
+                captureEpoch, Late::zzzPicture.guideEpoch, configuration, endpointMicroseconds};
+            constants.FeedbackDeltaSeconds = frame.Reset ? 0.0f : displaySource.SecondsSinceAdjacent(display.published);
+            constants.FeedbackHistoryValid = Late::pictureFlow->ReverseFlowValid() && constants.FeedbackDeltaSeconds > 0.0f &&
+                constants.FeedbackDeltaSeconds < constants.FeedbackStabilitySeconds && constants.FeedbackDeltaSeconds <= 0.54f;
+            constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (measureReconstruction && constants.FeedbackHistoryValid && reconstructionTiming.Track(displaySource) &&
+                !stageCaptureRequested && !rejection.mode && !GuideCapture::PreviewWanted(GuideCapture::Stream::History) &&
+                !GuideCapture::OfflineWanted(GuideCapture::Stream::History))
+            {
+                if (!reconstructionTiming.timer)
+                    reconstructionTiming.timer = std::make_unique<DlssNrGpuTime>(Late::device.Get(), "FB16 reconstruction", false, true);
+                const auto recording = NrRecording(Late::device.Get(), cmd);
+                if (reconstructionTiming.timer->Start(cmd, recording, epoch, displaySource.guideEpoch,
+                        displaySource.ordinal, 0, GetTickCount64()))
+                    reconstructionTimingGeneration = recording->generation;
+            }
+            Barrier(cmd, nrColor, colorState, srv);
+            Barrier(cmd, currentRaw.Get(), uav, srv);
+            auto* const pictureGuide = Late::pictureFlow->FinishedPictureGuide();
+            auto* const pictureDistrust = Late::pictureTrust->Mask();
+            const auto recordingSlot = unsigned(Late::pictureSequence % Late::pictureCompletion.size());
+            displayRecorded = display.bucket.Record(cmd, recordingSlot, display.index, constants, currentRaw.Get(), nrColor,
+                pictureGuide,tuneRejection ? &rejection : nullptr);
+            const bool bucketRecorded = displayRecorded;
+            if (bucketRecorded)
+                Late::CaptureZzzFinishedHistory(cmd, constants, displaySource, nrColor, pictureGuide);
+            bool restored = false;
+            const auto restoreAndWriteback = [&] {
+                if (!restored)
+                {
+                    restored = true;
+                    Barrier(cmd, currentRaw.Get(), srv, uav);
+                    Barrier(cmd, nrColor, srv, colorState);
+                    if (bucketRecorded && constants.FeedbackHistoryValid)
+                    {
+                        displayHistoryUsed = NrPresentation::RecordCopy(cmd, display.bucket.Corrected(), uav, nrColor, colorState);
+                        displayRecorded = displayHistoryUsed;
+                    }
+                }
+                return displayHistoryUsed;
+            };
+            if (stageCaptureRequested)
+            {
+                if (!bucketRecorded || !constants.FeedbackHistoryValid)
+                    stageCapture.Mode101NotReady("mode 101 did not record correction from adjacent picture history");
+                else
+                {
+                    DlssNrCurrentOutput::Mode101Stamp stamp;
+                    stamp.ordinal = displaySource.ordinal; stamp.previousOrdinal = display.published.ordinal;
+                    stamp.attempt = dx11Bridge ? slot.nativeCaptureAttempt : slot.zzzAttempt;
+                    stamp.generation = slot.zzzSource.virtualGeneration; stamp.feature = slot.zzzSource.ngxHandle;
+                    stamp.context = reinterpret_cast<uintptr_t>(slot.zzzSource.virtualContext);
+                    stamp.guideEpoch = displaySource.guideEpoch; stamp.configuration = displaySource.configuration;
+                    stamp.captureSerial = slot.serial; stamp.swapchain = displaySource.endpoint;
+                    stamp.backbuffer = slot.backBufferIdentity; stamp.bufferIndex = bufferIndex; stamp.backbufferFormat = desc.Format;
+                    stamp.producerQueue = reinterpret_cast<uintptr_t>(slot.producerQueue.Get());
+                    stamp.producerList = reinterpret_cast<uintptr_t>(slot.producer);
+                    stamp.producerFence = reinterpret_cast<uintptr_t>(slot.fence.Get()); stamp.producerTarget = slot.ready;
+                    stamp.sourceEncoding = frame.ColourEncoding;
+                    stamp.workingEncoding = pq ? unsigned(DlssNrColourEncoding::Encoding::LinearHdr) : frame.ColourEncoding;
+                    stamp.dx11Bridge = dx11Bridge;
+                    stamp.genshinTextureHistory = textureHistory;
+                    stamp.guideReasonsEncoded = tuneRejection && encodeGuideReasons;
+                    auto* real = static_cast<ID3D12GraphicsCommandList*>(DetailReuse::RealTemporalCommands(cmd));
+                    Barrier(cmd, previousRaw.Get(), uav, srv);
+                    auto* postCopyTarget = nrColor == color.Get() && colorState == D3D12_RESOURCE_STATE_PRESENT ? color.Get() : nullptr;
+                    stageCapture.RecordMode101(real, Late::device.Get(), presentQueue, NrRecording(Late::device.Get(), cmd), stamp,
+                        {currentRaw.Get(), nrColor, display.bucket.Corrected(), pictureGuide, pictureDistrust, previousRaw.Get()},
+                        postCopyTarget, restoreAndWriteback);
+                    Barrier(cmd, previousRaw.Get(), srv, uav);
+                }
+            }
+            if (observeZzzHistory)
+            {
+                displayDebug.configuration = displaySource.configuration;
+                displayDebug.admitted = displayDebug.phase = displayDebug.motion = true;
+                const auto motionDesc = pictureGuide->GetDesc();
+                displayDebug.motionWidth = static_cast<unsigned>(motionDesc.Width); displayDebug.motionHeight = motionDesc.Height;
+                displayDebug.delta = constants.FeedbackDeltaSeconds;
+                displayDebug.duration = displayDebug.stabilitySeconds = constants.FeedbackStabilitySeconds;
+                displayDebug.strength = constants.ReconstructionStrength; displayDebug.colourTolerance = constants.ClipGamma;
+                displayDebug.history = constants.FeedbackHistoryValid != 0;
+                displayDebug.historySource = displayDebug.history ? display.published.ordinal : 0;
+                displayDebug.recorded = bucketRecorded;
+                displayDebug.reason = !bucketRecorded ? "mode101-dispatch-unavailable" :
+                    displayDebug.history ? "mode101-reprojection-recorded" : "mode101-current-seed";
+            }
+            restoreAndWriteback();
+            if (reconstructionTimingGeneration &&
+                (!displayHistoryUsed || reconstructionTiming.timer->End(cmd, reconstructionTimingGeneration) < 0))
+                reconstructionTimingGeneration = 0;
+            if (genshinRejection && displayRecorded && nrColor == color.Get() && colorState == D3D12_RESOURCE_STATE_PRESENT)
+                genshinExplanation = display.bucket.Explanation();
+            else if (!genshinRejection && displayHistoryUsed && rejection.mode && display.bucket.Explanation())
+                NrPresentation::RecordCopy(cmd,display.bucket.Explanation(),uav,nrColor,colorState);
         }
         if (pq && colorReady && g_nr.successfulDispatches > before && Config::Instance()->DlssNrApplyModel.value_or_default())
         {
@@ -2049,6 +2662,11 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                 cmd->CopyResource(color.Get(), slot.encoded.Get());
                 Barrier(cmd, color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 Barrier(cmd, slot.encoded.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                pqOutputWritten = true;
+            }
+            else if (displayRecorded)
+            {
+                displayRecorded = displayHistoryUsed = false;
             }
             Barrier(cmd, color.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT);
             Barrier(cmd, slot.linear.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2058,13 +2676,42 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
             if (slot.depth) Barrier(cmd, slot.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         }
     }
+    if (observeZzzHistory)
+    {
+        if (displayDebug.recorded && !displayRecorded) displayDebug.reason = "mode101-writeback-unavailable";
+        displayDebug.recorded = displayRecorded;
+        NrHistoryDebug::Observe(displayDebug);
+    }
+    if (displayRoute && GuideCapture::PreviewWanted(GuideCapture::Stream::History) && !displayRecorded)
+    {
+        if (reconstructionConfig.DlssNrHoldFrame.value_or_default())
+            GuideCapture::PreviewUnavailable("Mode 101 unavailable while Hold Frame is on");
+        else if (displayIncompleteCurrent)
+            GuideCapture::PreviewUnavailable("mode101-incomplete-current-model");
+        else if (zzzReconstruction)
+            GuideCapture::PreviewUnavailable("Mode 101 waiting for a same-source model and picture-flow recording");
+    }
+    if (zzzReconstruction && displaySource.ordinal && GuideCapture::OfflineWanted(GuideCapture::Stream::History))
+    {
+        static uint64_t lastLoggedSample = 0;
+        GuideCapture::ContributionSample measured;
+        const auto now = GuideDiagnostics::Now();
+        if (GuideCapture::ReadHistoryMeasurement(measured) &&
+            measured.Matches(displaySource.endpoint, displaySource.configuration, displaySource.ordinal, now) &&
+            measured.completedTick > lastLoggedSample && measured.completedTick - lastLoggedSample >= 2'000)
+        {
+            lastLoggedSample = measured.completedTick;
+            LOG_INFO("NR mode 101 contribution: ordinal={} tick={} completedTick={} ageMs={} changed={} coverage={}",
+                measured.source, measured.tick, measured.completedTick, now - measured.tick, measured.changed, measured.coverage);
+        }
+    }
     if (State::Instance().swapchainApi != DX12 && State::Instance().api != Vulkan &&
         State::Instance().swapchainApi != Vulkan && State::Instance().swapchainInteropApi != SwapchainInteropApi::VkwDx12 &&
         DlssNrCurrentOutput::Capture::Instance().Requested())
     {
         DlssNrCurrentOutput::Metadata metadata;
         metadata.epoch = epoch; metadata.dispatch = g_frames;
-        metadata.encoding = pq ? 4u : scrgb ? 1u : 3u;
+        metadata.encoding = static_cast<unsigned>(screenChoice.choice.encoding);
         metadata.hdr = pq || scrgb; metadata.debugView = Config::Instance()->DlssNrDebugView.value_or_default();
         metadata.guidePreview = Config::Instance()->DlssNrGuidePreview.value_or_default();
         metadata.modelApplied = g_nr.successfulDispatches > before && Config::Instance()->DlssNrApplyModel.value_or_default();
@@ -2075,8 +2722,12 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
             metadata, NrRecording(Late::device.Get(), cmd), Late::RealQueue(queue), nullptr, false,
             DetailReuse::RealTemporalCommands(cmd));
     }
+    if (genshinExplanation)
+        NrPresentation::RecordCopy(cmd, genshinExplanation, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            color.Get(), D3D12_RESOURCE_STATE_PRESENT);
     if (FAILED(cmd->Close()))
     {
+        fb16Observation.reason = Fb16Reason::SubmissionFailed;
         Late::finishedPictureOutcome.result = FinishedPictureResult::FailedUncertain;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::RecordingFailed;
         if (persistentBridge) Late::bridgeSubmission.Quarantine();
@@ -2102,6 +2753,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         FinishedPictureSubmitted(queue, 1, lists,previewReceipt); // queues without the global submit hook
     if (FAILED(queue->Signal(slot.fence.Get(), slot.done)))
     {
+        fb16Observation.reason = Fb16Reason::SubmissionFailed;
         Late::finishedPictureOutcome.result = FinishedPictureResult::FailedUncertain;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::SubmissionFailed;
         if (persistentBridge) Late::bridgeSubmission.Quarantine();
@@ -2112,14 +2764,59 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     }
     if (persistentBridge && !Late::bridgeSubmission.Commit(modelEpoch))
     {
+        fb16Observation.reason = Fb16Reason::SubmissionFailed;
+        if (pictureRecorded) Late::pictureQuarantined = true;
         Late::finishedPictureOutcome.result = FinishedPictureResult::FailedUncertain;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::SubmissionFailed;
         return;
     }
+    if (measureReconstruction && displayHistoryUsed && displayRecorded)
+    {
+        if (reconstructionTimingGeneration)
+        {
+            auto* realList = DetailReuse::RealSubmittedCommands(cmd);
+            reconstructionTiming.timer->Submitted(presentQueue, 1, &realList, reconstructionTimingGeneration,
+                slot.fence.Get(), slot.done);
+        }
+        reconstructionTiming.Poll();
+        timingAttempt.invalidate = false;
+    }
+    if (zzzReconstruction)
+    {
+        using Status = ZzzFinishedResidual::Status;
+        if (displayRecorded)
+        {
+            fb16Observation.reason = displayHistoryUsed ? Fb16Reason::HistorySubmitted : Fb16Reason::SeedOnly;
+            Late::zzzDisplay.published = displaySource;
+            Late::zzzDisplay.index ^= 1u;
+        }
+        else Late::zzzDisplay.published = {};
+        const auto status = !bucketFormat ? Status::UnsupportedFormat : displayHistoryUsed ? Status::Reprojected :
+            displayRecorded ? Status::Seeded : Status::CurrentOnly;
+        const auto previous = ZzzFinishedResidual::status.exchange(status, std::memory_order_relaxed);
+        if (previous != status || captureEpoch % 300 == 0)
+            LOG_INFO("NR mode 101 finished reconstruction: algorithm=FB16 implementation=endpoint-cross ordinal={} status={} width={} height={} encoding={} route={} "
+                "endpointSerial={} owner={} color={} queue={} fence={} fenceValue={} captureSerial={} "
+                     "sourceAuthenticated={} flowValid={} incompleteModel={} configuration={}",
+                captureEpoch, unsigned(status), desc.Width, desc.Height, unsigned(screenChoice.choice.encoding),
+                dx11Bridge ? "dx11-bridge" : "native-dx12", Late::finishedPictureOutcome.endpointSerial,
+                DlssNrFgTrace::Identity(swapchain), DlssNrFgTrace::Identity(color.Get()), DlssNrFgTrace::Identity(presentQueue),
+                DlssNrFgTrace::Identity(slot.fence.Get()), slot.done, slot.serial, exactDisplayPicture,
+                     pictureFlowValid, displayIncompleteCurrent, displaySource.configuration);
+    }
     if (pictureRecorded)
     {
         auto& completion = Late::pictureCompletion[Late::pictureSequence++ % Late::pictureCompletion.size()];
-        completion.fence = slot.fence; completion.value = slot.done;
+        completion = {slot.fence, slot.done};
+        if (observeZzzHistory && displayDebug.recorded)
+        {
+            NrHistoryDebug::Lifecycle(displayDebug.source, displayDebug.owner, displayDebug.configuration, true, false, false, false);
+            completion.debugSource = displayDebug.source;
+            completion.debugOwner = displayDebug.owner;
+            completion.debugConfiguration = displayDebug.configuration;
+            completion.debugList = DetailReuse::RealTemporalCommands(cmd);
+            DlssNrWatchedLists::Add(completion.debugList);
+        }
         if (pictureUpdated)
         {
             Late::pictureLastBridgePresent = bridgePresent;
@@ -2132,8 +2829,9 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
                 Late::pictureFlowOwner = DlssNrFgTrace::Identity(swapchain);
                 Late::pictureFlowEncoding = (uint32_t) screenChoice.choice.encoding;
             }
-            if (nativeZzz)
+            if (nativeZzz || zzzDisplayRequest)
             {
+                Late::zzzPicture.owner = DlssNrFgTrace::Identity(swapchain);
                 Late::zzzPicture.ordinal = captureEpoch;
                 Late::zzzPicture.source = slot.zzzSource;
                 Late::zzzPicture.encoding = (uint32_t) screenChoice.choice.encoding;
@@ -2149,7 +2847,12 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
         Late::pictureWidth = desc.Width; Late::pictureHeight = desc.Height; Late::pictureFormat = desc.Format;
         Late::pictureLastBridgePresent = bridgePresent;
     }
-    const bool ran = slot.residualOnly ? appliedResidual : g_nr.successfulDispatches > before;
+    const bool ran = slot.residualOnly ? appliedResidual : ZzzFinishedResidual::HasFinalWrite(
+        g_nr.successfulDispatches > before, pq, pqOutputWritten);
+    if (zzzExactPicture && (captureEpoch <= 180 || captureEpoch % 120 == 0))
+        LOG_INFO("ZZZ NR source Present: attempt={} ordinal={} generation={} metadata={} ran={} list={} queue={} target={}",
+                 slot.zzzAttempt, captureEpoch, slot.zzzSource.virtualGeneration, slot.frame.NativeGuideMetadataKnown, ran,
+                 (void*)cmd, (void*)presentQueue, slot.done);
     if (directDlssScene && (bridgePresents <= 3 || bridgePresents % 300 == 0))
         LOG_INFO("F6 NR direct NGX scene: sourceEpoch={} modelEpoch={} captureSerial={} captureEpoch={} "
                  "sourceQueue={} presentQueue={} color={} depth={} motion={} ran={} motionSource=NGX "
@@ -2164,6 +2867,7 @@ static void ApplyToFinishedPictureInternal(IDXGISwapChain* swapchain, ID3D12Comm
     {
         Late::finishedPictureOutcome.result = FinishedPictureResult::WrittenOrdered;
         Late::finishedPictureOutcome.reason = FinishedPictureReason::None;
+        if (unmodifiedCopySource) Late::finishedPictureOutcome.source = capturedBridgeSource;
     }
     else
     {
@@ -2220,6 +2924,7 @@ FinishedPictureOutcome ApplyToFinishedPicture(IDXGISwapChain* swapchain, ID3D12C
 {
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
     if (UsesSourceOutput()) {
+        if (Late::IsZzzProcess()) Late::reconstructionTiming.Clear();
         // Physical/generated Presents cannot run a second source NR model.
         FinishedPictureOutcome result;
         result.reason = FinishedPictureReason::InvalidEndpoint;
@@ -2279,13 +2984,26 @@ void FinishedPictureDx11BridgeOutputHandoff(ID3D12CommandQueue* queue, ID3D12Gra
 }
 
 FinishedPictureOutcome ApplyToFinishedPictureDx11Bridge(IDXGISwapChain* swapchain, ID3D12CommandQueue* queue,
-                                     ID3D12CommandQueue* orderedProducerQueue,
+                                     ID3D12CommandQueue* orderedProducerQueue, IDXGISwapChain* unmodifiedCopySource,
                                      GuideSourceMetadata::Ptr selectedSource)
 {
     // Return this exact invocation under the owning lock, including invalid,
     // disabled, no-input and uncertain paths. Never reuse a later generic result.
     std::lock_guard<std::recursive_mutex> lock(g_nrMutex);
-    ApplyToFinishedPictureInternal(swapchain, queue, true, orderedProducerQueue);
+    auto& capture = DlssNrCurrentOutput::Capture::Instance();
+    static const bool genshin = GameRouting::IsGenshinExecutable(Util::ExePath().native());
+    const bool observe = genshin && capture.Mode101Requested() && Late::BridgeContinuationEnabled();
+    DlssNrCurrentOutput::BridgeSourceObservation source;
+    ApplyToFinishedPictureInternal(swapchain, queue, true, orderedProducerQueue, unmodifiedCopySource, selectedSource,
+                                   observe ? &source : nullptr);
+    if (observe)
+    {
+        source.ordinal = Late::bridgeSourceEpoch;
+        source.owner = Late::finishedPictureOutcome.owner;
+        source.result = unsigned(Late::finishedPictureOutcome.result);
+        source.reason = unsigned(Late::finishedPictureOutcome.reason);
+        capture.ObserveGenshinSource(source);
+    }
     // This entry follows the actual source copy/order, before hidden, physical
     // or generated Presents. A skipped NR picture also consumes its boundary.
     if (Late::BridgeContinuationEnabled() && Late::bridgeSourceEpoch != UINT64_MAX)
@@ -2296,14 +3014,7 @@ FinishedPictureOutcome ApplyToFinishedPictureDx11Bridge(IDXGISwapChain* swapchai
 
 DXGI_COLOR_SPACE_TYPE NativeInputColourSpace(IDXGISwapChain* swapchain, DXGI_FORMAT format)
 {
-    auto colorSpace = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                                                                : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    UINT colorSpaceSize = sizeof(colorSpace);
-
-    if (swapchain != nullptr)
-        swapchain->GetPrivateData(Late::colorSpaceKey, &colorSpaceSize, &colorSpace);
-
-    return colorSpace;
+    return SwapchainColorSpace::ForPicture(swapchain, format);
 }
 
 bool NativeInputBlockedBySwapChainInterop()
@@ -2457,21 +3168,17 @@ bool ApplyNativeInput(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* cmd,
 
 namespace
 {
-// All private textures return to UAV after each evaluate, including model warm-up.
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeScratch;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeClean;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposePresent;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeOutput;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeGain;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeDepth;
-Microsoft::WRL::ComPtr<ID3D12Resource> fgComposeMotion;
-bool fgComposeLogged = false;
-
-void RetireFgTexture(Microsoft::WRL::ComPtr<ID3D12Resource>& texture)
+// Colour targets return to UAV and captured guides return to COPY_DEST. A
+// borrowed FG list can still execute again after its first fence completes.
+struct FgComposeSurfaces
 {
-    auto* resource = texture.Detach();
-    ParkNrResource(resource);
-}
+    Late::ComPtr<ID3D12Resource> scratch, clean, present, output, gain, depth, motion;
+};
+constexpr unsigned fgComposeSlotCount = 3;
+FgComposeSurfaces fgComposeSlots[fgComposeSlotCount];
+DlssNrGpuLifetime::Use fgComposeUses[fgComposeSlotCount];
+unsigned nextFgComposeSlot = 0;
+bool fgComposeLogged = false;
 
 bool EnsureFgTexture(Microsoft::WRL::ComPtr<ID3D12Resource>& texture, ID3D12Device* device,
                      DXGI_FORMAT format, unsigned width, unsigned height)
@@ -2480,7 +3187,7 @@ bool EnsureFgTexture(Microsoft::WRL::ComPtr<ID3D12Resource>& texture, ID3D12Devi
     {
         const auto desc = texture->GetDesc();
         if (desc.Format != format || desc.Width != width || desc.Height != height)
-            RetireFgTexture(texture);
+            texture.Reset(); // acquired slot has retired on every executing queue
     }
     if (!texture) texture.Attach(CreateScratch(device, format, width, height));
     return texture != nullptr;
@@ -2565,30 +3272,44 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     const bool scrgb = screenChoice.screen == Screen::Scrgb;
     const bool separateHud = color != present;
     const unsigned width = (unsigned) desc.Width, height = desc.Height;
+    if (!DlssNrGpuLifetime::AvailableSlots(fgComposeUses))
+    {
+        Late::Say("Waiting for the game's DLSS-G recordings to retire.");
+        return false;
+    }
+    ResTrack_Dx12::HookLateNrQueue(currentDevice.Get());
+    const auto recording = NrRecording(currentDevice.Get(), cmdList);
+    const int slot = DlssNrGpuLifetime::AcquireSlot(fgComposeUses, nextFgComposeSlot, recording);
+    if (slot < 0) return false;
+    auto& surfaces = fgComposeSlots[slot];
     auto ensure = [&](Late::ComPtr<ID3D12Resource>& texture, DXGI_FORMAT f) {
         return EnsureFgTexture(texture, currentDevice.Get(), f, width, height);
     };
-    if (!ensure(fgComposeScratch, format) ||
-        (separateHud && (!ensure(fgComposeClean, format) || !ensure(fgComposePresent, presentFormat) ||
-                         !ensure(fgComposeOutput, presentFormat) ||
-                         !ensure(fgComposeGain, DXGI_FORMAT_R16G16B16A16_FLOAT))))
+    if (!ensure(surfaces.scratch, format) ||
+        (separateHud && (!ensure(surfaces.clean, format) || !ensure(surfaces.present, presentFormat) ||
+                         !ensure(surfaces.output, presentFormat) ||
+                         !ensure(surfaces.gain, DXGI_FORMAT_R16G16B16A16_FLOAT))))
     {
         Late::Say("Could not allocate the DLSS-G finished-picture textures.");
         return false;
     }
-    const auto clone = [&](Late::ComPtr<ID3D12Resource>& target, ID3D12Resource* source) {
-        if (target)
-        {
-            const auto have = target->GetDesc(), want = source->GetDesc();
-            if (have.Width != want.Width || have.Height != want.Height || have.Format != TypedGuideFormat(want.Format))
-                RetireFgTexture(target);
-        }
-        return Late::Clone(target, source);
-    };
-    if (!clone(fgComposeMotion, motion) || (depth && !clone(fgComposeDepth, depth)))
+    if (!Late::Clone(surfaces.motion, motion) || (depth && !Late::Clone(surfaces.depth, depth)))
     {
         Late::Say("The game's depth or movement data is not supported.");
         return false;
+    }
+    if (!DlssNrGpuLifetime::Retain(recording, {color, present, depth, motion, surfaces.scratch.Get(),
+            surfaces.clean.Get(), surfaces.present.Get(), surfaces.output.Get(), surfaces.gain.Get(),
+            surfaces.depth.Get(), surfaces.motion.Get()})) return false;
+
+    const bool compress = Config::Instance()->DlssNrSpatialCompression.value_or_default();
+    if (compress)
+    {
+        if (!Late::AcquireExclusiveModel(recording))
+        {
+            Late::Say("Waiting for prior GPU work before compressing the native DLSS-G input.");
+            return false;
+        }
     }
 
     // The existing native FG adapter uses COPY_DEST for HUDLess and shader-read
@@ -2601,13 +3322,13 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
         Barrier(cmdList, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Barrier(cmdList, source, D3D12_RESOURCE_STATE_COPY_SOURCE, arrival);
     };
-    capture(color, fgComposeScratch.Get(), colorArrival);
+    capture(color, surfaces.scratch.Get(), colorArrival);
     if (separateHud)
     {
-        capture(color, fgComposeClean.Get(), colorArrival);
-        capture(present, fgComposePresent.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        capture(color, surfaces.clean.Get(), colorArrival);
+        capture(present, surfaces.present.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    for (auto pair : { std::pair { depth, fgComposeDepth.Get() }, std::pair { motion, fgComposeMotion.Get() } })
+    for (auto pair : { std::pair { depth, surfaces.depth.Get() }, std::pair { motion, surfaces.motion.Get() } })
     {
         if (pair.first == nullptr)
             continue;
@@ -2625,6 +3346,7 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     frame.MotionVectorsLowResolution = motion->GetDesc().Width < width || motion->GetDesc().Height < height;
     frame.FinishedPicture = true;
     frame.FrameGenerationInput = true;
+    frame.FgCompressionRecording = compress;
     // Explicit experimental opt-in: scene-only (HUDLess) input, never the UI backbuffer.
     // This permits game-vector detail transport; it does not certify postprocess motion.
     frame.MotionMatchesPicture = hudless != nullptr && Config::Instance()->DlssNrGameMotionReuse.value_or_default();
@@ -2650,9 +3372,9 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     frame.SubmissionEpoch = State::Instance().frameCount;
 
     if (depth)
-        Barrier(cmdList, fgComposeDepth.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+        Barrier(cmdList, surfaces.depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Barrier(cmdList, fgComposeMotion.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+    Barrier(cmdList, surfaces.motion.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     DlssNrNative::SetPrecision(Config::Instance()->DlssNrPrecision.value_or_default());
 
@@ -2661,14 +3383,14 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     const auto before = g_nr.successfulDispatches;
     {
         DlssNrCurrentOutput::DeferEndpoint captureAtFinalEndpoint;
-        g_compose->Dispatch(cmdList, fgComposeScratch.Get(), depth ? fgComposeDepth.Get() : nullptr,
-                            fgComposeMotion.Get(), fgComposeScratch.Get(), frame, nullptr);
+        g_compose->Dispatch(cmdList, surfaces.scratch.Get(), depth ? surfaces.depth.Get() : nullptr,
+                            surfaces.motion.Get(), surfaces.scratch.Get(), frame, nullptr);
     }
 
-    Barrier(cmdList, fgComposeMotion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    Barrier(cmdList, surfaces.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST);
     if (depth)
-        Barrier(cmdList, fgComposeDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        Barrier(cmdList, surfaces.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COPY_DEST);
 
     bool ran = g_nr.successfulDispatches > before;
@@ -2676,7 +3398,7 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     if (ran && applyModel && separateHud)
     {
         ScopedNrStateEnvelope stateEnvelope(cmdList);
-        for (auto* texture : { fgComposeClean.Get(), fgComposeScratch.Get(), fgComposePresent.Get() })
+        for (auto* texture : { surfaces.clean.Get(), surfaces.scratch.Get(), surfaces.present.Get() })
             Barrier(cmdList, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         DlssNrConstants transfer {};
         transfer.Mode = 5; // existing finished-colour shader: bounded log-gain
@@ -2684,15 +3406,15 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
         transfer.WhitePoint = 1.0f;
         transfer.TransferStrength = scrgb ? 1.0f : 0.0f;
         transfer.MaxRatio = std::clamp(Config::Instance()->DlssNrMaxRatio.value_or_default(), 1.0f, 8.0f);
-        ran = g_compose->DispatchResidualPass(cmdList, transfer, fgComposeClean.Get(), fgComposeScratch.Get(),
-                                              nullptr, nullptr, fgComposeGain.Get());
-        Barrier(cmdList, fgComposeGain.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ran = g_compose->DispatchResidualPass(cmdList, transfer, surfaces.clean.Get(), surfaces.scratch.Get(),
+                                              nullptr, nullptr, surfaces.gain.Get());
+        Barrier(cmdList, surfaces.gain.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transfer.Mode = scrgb ? 3 : 2;
         if (ran)
-            ran = g_compose->DispatchResidualPass(cmdList, transfer, fgComposePresent.Get(), nullptr,
-                                                  fgComposeGain.Get(), nullptr, fgComposeOutput.Get());
-        Barrier(cmdList, fgComposeGain.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        for (auto* texture : { fgComposeClean.Get(), fgComposeScratch.Get(), fgComposePresent.Get() })
+            ran = g_compose->DispatchResidualPass(cmdList, transfer, surfaces.present.Get(), nullptr,
+                                                  surfaces.gain.Get(), nullptr, surfaces.output.Get());
+        Barrier(cmdList, surfaces.gain.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        for (auto* texture : { surfaces.clean.Get(), surfaces.scratch.Get(), surfaces.present.Get() })
             Barrier(cmdList, texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     const auto writeBack = [&](ID3D12Resource* target, ID3D12Resource* edited, D3D12_RESOURCE_STATES arrival) {
@@ -2704,9 +3426,9 @@ bool ApplyToFgInput(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* par
     };
     if (ran && applyModel)
     {
-        writeBack(color, fgComposeScratch.Get(), colorArrival);
+        writeBack(color, surfaces.scratch.Get(), colorArrival);
         if (separateHud)
-            writeBack(present, fgComposeOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            writeBack(present, surfaces.output.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     Late::bridgeCoverage = {};
     Late::reset = !ran;

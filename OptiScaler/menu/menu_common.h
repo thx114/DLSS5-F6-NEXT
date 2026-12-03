@@ -1,6 +1,8 @@
 #pragma once
 
 #include "SysUtils.h"
+#include "F6Motion.h"
+#include "NextgenSection.h"
 #include <Config.h>
 
 #include <imgui/imgui.h>
@@ -69,23 +71,29 @@ class ScopedCollapsingHeader
         const bool modern = MenuStyle::IsModern();
         const bool nextgen = MenuStyle::IsNextgen();
         const bool card = modern && !nextgen && _depth == 0;
-        ImGuiChildFlags childFlags = ImGuiChildFlags_AutoResizeY;
 
-        if (card)
+        // NEXT sections draw directly into the page sheet. An auto-resizing child per header is
+        // created hidden for one frame and measured a frame late (nested headers: one frame per
+        // level), which made every first page visit blank out and re-flow. Only legacy cards need
+        // the framed child surface.
+        _child = !nextgen;
+        if (_child)
         {
-            childFlags |= ImGuiChildFlags_AlwaysUseWindowPadding;
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, MenuStyle::CardColor());
-        }
-        else if (modern || nextgen)
-        {
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        }
+            ImGuiChildFlags childFlags = ImGuiChildFlags_AutoResizeY;
+            if (card)
+            {
+                childFlags |= ImGuiChildFlags_AlwaysUseWindowPadding;
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, MenuStyle::CardColor());
+            }
+            else
+            {
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            }
 
-        ImGui::BeginChild("##CollapsingHeaderChild", ImVec2(0, 0), childFlags,
-                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-
-        if (modern || nextgen)
+            ImGui::BeginChild("##CollapsingHeaderChild", ImVec2(0, 0), childFlags,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::PopStyleColor();
+        }
 
         if (card)
         {
@@ -94,10 +102,15 @@ class ScopedCollapsingHeader
             ImGui::PushStyleColor(ImGuiCol_HeaderActive, MenuStyle::CardHeaderActiveColor());
         }
 
+        if (nextgen) NextgenSection::ApplyBulk();
         _headerOpen = ImGui::CollapsingHeader(label, flags);
 
         if (card)
             ImGui::PopStyleColor(3);
+        if (nextgen && _depth == 0)
+            NextgenSection::Marker(_headerOpen);
+        if (nextgen)
+            NextgenSection::ContextMenu();
         if (nextgen && _headerOpen)
         {
             _indent = ImGui::GetFontSize() * .5f;
@@ -118,14 +131,19 @@ class ScopedCollapsingHeader
         {
             _depth--;
             if (_indent > 0.f) ImGui::Unindent(_indent);
-            ImGui::EndChild();
+            if (_child)
+                ImGui::EndChild();
             ImGui::PopID();
+            // Open top-level NEXT sections get a little breathing room before the next header.
+            if (!_child && _depth == 0 && _headerOpen)
+                ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * .35f));
         }
     }
 
   private:
     inline static int _depth = 0;
     bool _active = false;
+    bool _child = false;
     bool _headerOpen = false;
     float _indent = 0.f;
 };
@@ -169,15 +187,9 @@ class MenuCommon
     inline static bool _isInited = false;
     inline static bool _isUWP = false;
 
-    // mipmap calculations
-    inline static bool _showMipmapCalcWindow = false;
+    // mipmap override state (manual numeric override lives in Diagnostics)
     inline static bool _showHudlessWindow = false;
     inline static float _mipBias = 0.0f;
-    inline static float _mipBiasCalculated = 0.0f;
-    inline static uint32_t _mipmapUpscalerQuality = 0;
-    inline static float _mipmapUpscalerRatio = 0;
-    inline static uint32_t _displayWidth = 0;
-    inline static uint32_t _renderWidth = 0;
 
     inline static UINT64 _frameCount = 0;
 
@@ -226,7 +238,7 @@ class MenuCommon
 
     // RenderMenu orchestration helpers. These keep the public RenderMenu() flow short
     // while preserving the original ImGui layout and draw order.
-    static void UpdateRenderTiming(RenderMenuContext& ctx);
+    static void UpdateRenderTiming(RenderMenuContext& ctx, bool inputSampled);
     static void UpdateMenuInputMode(RenderMenuContext& ctx);
     static void HandleMenuShortcuts(RenderMenuContext& ctx);
     static void UpdateVersionAndStartupNotifications(RenderMenuContext& ctx);
@@ -268,7 +280,6 @@ class MenuCommon
     static void RenderKeybindSettings(RenderMenuContext& ctx);
     static void RenderMainMenuGraphs(RenderMenuContext& ctx);
     static void RenderMainMenuBottomBar(RenderMenuContext& ctx);
-    static void RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags);
     static void RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags);
 
     static void UpdateManualInput(HWND targetHwnd);
@@ -281,7 +292,9 @@ class MenuCommon
     static bool IsVisible() { return _isVisible; }
     static HWND Handle() { return _handle; }
 
-    static bool RenderMenu();
+    static bool RenderMenu(bool inputSampled = false);
+    static bool SamplePhysicalInput();
+    static void RecordPhysicalFrameTiming();
     static void Init(HWND InHwnd, bool isUWP);
     static void Shutdown();
     static void HideMenu();

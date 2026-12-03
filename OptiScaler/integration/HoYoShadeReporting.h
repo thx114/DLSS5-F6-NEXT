@@ -42,9 +42,12 @@ class ChangeReports
     bool initialized = false;
 };
 
-// Two process-lifetime scalar streams, never partitioned by object address.
+// Process-lifetime scalar streams, never partitioned by object address.
 // Logging only: callers must execute GPU work/collection before consulting this.
-enum class ExecutionStream : unsigned { OwnedSubmit, NativeSubmit, Count };
+enum class ExecutionStream : unsigned {
+    OwnedSubmit, BeforeSrEffectSubmit, NativeSubmit, BeforeSrDlssOutput, BeforeSrBatchWait, BeforeSrBatchWaitMiss,
+    BeforeSrGpu, ExternalBeforeSrWall, Count
+};
 class ExecutionReports
 {
   public:

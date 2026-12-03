@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "Util.h"
 #include <runtime/ModuleLifetime.h>
 #include "Config.h"
@@ -10,6 +10,7 @@
 #include "dlssnr/DlssNr.h"
 #include "dlssnr/DlssNr_ExposureScan.h"
 #include <runtime/GuideDiagnostics.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
 #include <upscalers/dlss/DLSSFeature_Dx12.h>
 #include <shaders/output_scaling/OS_Dx12.h>
 
@@ -725,11 +726,6 @@ static bool EnsureD3D12Device(ID3D12GraphicsCommandList* cmdList)
     return true;
 }
 
-static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdList,
-                                               const NVSDK_NGX_Handle* InFeatureHandle,
-                                               NVSDK_NGX_Parameter* InParameters,
-                                               PFN_NVSDK_NGX_ProgressCallback InCallback);
-
 static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Feature InFeatureID,
                                              NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle)
 {
@@ -1034,6 +1030,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_GetFeatureRequirements(
     IDXGIAdapter* Adapter, const NVSDK_NGX_FeatureDiscoveryInfo* FeatureDiscoveryInfo,
     NVSDK_NGX_FeatureRequirement* OutSupported)
 {
+    if (!FeatureDiscoveryInfo) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    NVSDK_NGX_FeatureRequirement ignored{};
+    if (!OutSupported) OutSupported = &ignored;
     LOG_DEBUG("for ({0})", (int) FeatureDiscoveryInfo->FeatureID);
 
     const bool isUpscaling = FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling;
@@ -1042,12 +1041,6 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_GetFeatureRequirements(
 
     if (isUpscaling || (isFG && dlssgAdjacent))
     {
-        if (OutSupported == nullptr)
-        {
-            static auto tmp = NVSDK_NGX_FeatureRequirement();
-            OutSupported = &tmp;
-        }
-
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         OutSupported->MinHWArchitecture = 0;
 
@@ -1084,8 +1077,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_GetFeatureRequirements(
 static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdList,
                                                const NVSDK_NGX_Handle* InFeatureHandle,
                                                NVSDK_NGX_Parameter* InParameters,
-                                               PFN_NVSDK_NGX_ProgressCallback InCallback)
+                                               PFN_NVSDK_NGX_ProgressCallback InCallback,
+                                               const DlssNr::UpscaleSource* nrSource, bool rayReconstruction,
+                                               ID3D12Resource*& recordedOutput, uint64_t nrSourceAttempt)
 {
+    recordedOutput = nullptr;
     State& state = State::Instance();
     const Config& cfg = *Config::Instance();
     const uint32_t handleId = InFeatureHandle->Id;
@@ -1175,9 +1171,11 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
         }
     }
 
-    // Phase one returned above after successful preflight; it must never
-    // Evaluate the old native handle whose ownership has just been released.
-    D3D12Hooks::SetRootSignatureTracking(false);
+    if (!feature)
+    {
+        D3D12Hooks::SetRootSignatureTracking(true);
+        return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+    }
 
     // Fallback to FSR 2.1.2 if feature failed to initialize and user didn't explicitly request it
     if (!feature->IsInited() && cfg.Dx12Upscaler.value_or_default() != Upscaler::FSR21)
@@ -1195,30 +1193,29 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
 
     state.currentFeature = feature;
 
+    // Rebuild/skip paths above must not record NR work against an unused input.
+    if (nrSource)
+        DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, *nrSource);
+    if (nrSource) NgxInput::FilterExternalSrInput(InCmdList, InParameters, reinterpret_cast<uintptr_t>(nrSource->virtualContext),
+        nrSource->featureFlagsKnown ? std::optional<int>(nrSource->featureFlags) : std::nullopt);
+    D3D12Hooks::SetRootSignatureTracking(false);
+
     // Prepare upscaling inputs
-    auto* nativeGuideOwner=dynamic_cast<DLSSG_Dx12*>(state.currentFG);
-    const auto fgSource=UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature);
-    const auto colourSource=nativeGuideOwner && state.currentFG==nativeGuideOwner ?
-        nativeGuideOwner->CurrentUpscalerColourSource() : DLSSG_Dx12::UpscalerColourSourcePtr{};
+    const auto fgInputs = UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature, feature->FrameCount());
     FSR3FG::SetUpscalerInputs(InCmdList, InParameters, feature);
 
     // Evaluate the feature
     bool evalSuccess = false;
     {
         ScopedSkipHeapCapture skip {};
-        evalSuccess = feature->Evaluate(InCmdList, InParameters);
+        evalSuccess = feature->Evaluate(InCmdList, InParameters, &recordedOutput);
     }
-    ID3D12Resource* actualOutput=nullptr;
-    if (fgSource)
-    {
-        if (InParameters->Get(NVSDK_NGX_Parameter_Output,&actualOutput)!=NVSDK_NGX_Result_Success)
-            InParameters->Get(NVSDK_NGX_Parameter_Output,(void**)&actualOutput);
-        if (auto* fg=dynamic_cast<DLSSG_Dx12*>(state.currentFG); fg && fg==nativeGuideOwner && fg->TracksNativeGuides())
-            fg->CompleteNativeGuideSource(InCmdList,fgSource,actualOutput,evalSuccess);
-    }
-    // Capture the current successful write, never the contents preceding SR.
-    // CompleteNativeGuideSource first certifies this exact selected transaction.
-    UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature,evalSuccess,colourSource,actualOutput);
+    if (!evalSuccess) recordedOutput = nullptr;
+    if (recordedOutput && nrSource && nrSourceAttempt)
+        DlssNr::EvaluateZzzSourceOutput(nrSourceAttempt, InCmdList, InParameters, recordedOutput, *nrSource, rayReconstruction,
+            feature->GetUpscalerType() == Upscaler::DLSS || feature->GetUpscalerType() == Upscaler::DLSSD
+                ? std::optional{D3D12_RESOURCE_STATE_UNORDERED_ACCESS} : std::nullopt);
+    UpscalerInputsDx12::UpscaleEnd(InCmdList, InParameters, feature, recordedOutput, fgInputs);
 
     if (!evalSuccess)
     {
@@ -1255,6 +1252,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         LOG_ERROR("InCmdList is null");
         return NVSDK_NGX_Result_Fail;
     }
+    if (!InParameters)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
 
     const uint32_t handleId = InFeatureHandle->Id;
     LOG_DEBUG("EvaluateFeature - Handle: {}, CmdList: {:p}", handleId, (void*) InCmdList);
@@ -1265,7 +1264,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
     const auto tracked = HandleToFeature.Read(handleId);
     const auto feature = tracked.feature;
     DlssNr::UpscaleSource nrSource { handleId };
-    nrSource.virtualContext = InParameters;
+    // The caller may rotate its parameter block on consecutive frames of the
+    // same feature. Begin/Complete still match that exact block within the call.
+    nrSource.virtualContext = InFeatureHandle;
     nrSource.virtualGeneration = tracked.generation;
     if (tracked.flags) { nrSource.featureFlags = unsigned(*tracked.flags); nrSource.featureFlagsKnown = true; }
     bool nrUpscale = feature == NVSDK_NGX_Feature_SuperSampling || feature == NVSDK_NGX_Feature_RayReconstruction;
@@ -1285,6 +1286,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
         nrSource.effectiveColorCreateFlags=it->second.feature->GetNativeDlssCreateFlags();
         rayReconstruction |= it->second.feature->GetUpscalerType() == Upscaler::DLSSD;
     }
+    ZzzSourceCpuTimeline::Evaluate sourceCpu(nrUpscale);
     GuideDiagnostics::EvaluationScope evaluateObservation(FrameTrace::Api::D3D12, handleId,
         reinterpret_cast<uint64_t>(InCmdList), nrUpscale);
     if (!tracked.feature && !nrUpscale)
@@ -1345,6 +1347,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
             if (nrUpscale)
                 DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, nrSource);
 
+            if (nrUpscale) NgxInput::FilterExternalSrInput(InCmdList, InParameters, reinterpret_cast<uintptr_t>(InFeatureHandle), tracked.flags);
             NVSDK_NGX_Result result =
                 NVNGXProxy::D3D12_EvaluateFeature()(InCmdList, InFeatureHandle, InParameters, InCallback);
             LOG_DEBUG("Native DLSS EvaluateFeature result: 0x{:X}", (uint32_t) result);
@@ -1354,12 +1357,16 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
             // rendered frame. The feature check is the point: frame generation is handed depth and
             // motion vectors too, and its handle can reach here because the branch above does not
             // return, so filtering on the parameter block alone would run the model twice a frame.
+            if (result == NVSDK_NGX_Result_Success && nrSourceAttempt)
+                DlssNr::EvaluateZzzSourceOutput(nrSourceAttempt, InCmdList, InParameters, nullptr, nrSource, rayReconstruction,
+                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             DlssNr::CompleteZzzFinishedPictureSource(nrSourceAttempt, InCmdList, InParameters,
                                                   nrSource, result == NVSDK_NGX_Result_Success);
             if (result == NVSDK_NGX_Result_Success && nrUpscale)
                 DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, nrSource);
 
             evaluateObservation.Result(result);
+            sourceCpu.Result(result == NVSDK_NGX_Result_Success);
             return result;
         }
 
@@ -1385,19 +1392,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
 
     const auto nrSourceAttempt = nrUpscale
         ? DlssNr::BeginZzzFinishedPictureSource(InCmdList, InParameters, nrSource) : 0;
-    if (nrUpscale)
-        DlssNr::EvaluateBeforeUpscale(InCmdList, InParameters, nullptr, 0, rayReconstruction, nrSource);
+    ID3D12Resource* recordedOutput = nullptr;
+    const auto optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback,
+        nrUpscale ? &nrSource : nullptr, rayReconstruction, recordedOutput, nrSourceAttempt);
+    const bool currentOutput = optiResult == NVSDK_NGX_Result_Success && recordedOutput;
 
-    // OptiScaler internal handling
-    const NVSDK_NGX_Result optiResult = TryEvaluateOptiFeature(InCmdList, InFeatureHandle, InParameters, InCallback);
-
-    // Same pass, for OptiScaler's own upscalers rather than native DLSS.
-    DlssNr::CompleteZzzFinishedPictureSource(nrSourceAttempt, InCmdList, InParameters,
-                                          nrSource, optiResult == NVSDK_NGX_Result_Success);
-    if (optiResult == NVSDK_NGX_Result_Success && nrUpscale)
+    DlssNr::CompleteZzzFinishedPictureSource(nrSourceAttempt, InCmdList, InParameters, nrSource, currentOutput);
+    if (currentOutput && nrUpscale)
         DlssNr::EvaluateAfterUpscale(InCmdList, InParameters, nullptr, rayReconstruction, 0, nrSource);
 
     evaluateObservation.Result(optiResult);
+    sourceCpu.Result(currentOutput);
     return optiResult;
 }
 

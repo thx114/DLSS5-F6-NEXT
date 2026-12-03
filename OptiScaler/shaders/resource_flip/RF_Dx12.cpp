@@ -35,8 +35,6 @@ bool RF_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InR
         return false;
     }
 
-    LOG_DEBUG("[{0}] Start!", _name);
-
     ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
 
     _counter++;
@@ -55,14 +53,8 @@ bool RF_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InR
     constants.rowFlip = flipY ? 1 : 0;
     constants.negateMotionY = velocity && invertY ? 1 : 0;
 
-    LOG_DEBUG("Width: {}, Height: {}, Offset: {}, RowFlip: {}, NegateMotionY: {}", constants.width,
+    LOG_TRACE("Width: {}, Height: {}, Offset: {}, RowFlip: {}, NegateMotionY: {}", constants.width,
               constants.height, constants.offset, constants.rowFlip, constants.negateMotionY);
-
-    if (!CreateConstantsBuffer(_device, _constantBuffer, constants, currentHeap.GetCbvCPU(0)))
-    {
-        LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-        return false;
-    }
 
     ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
     InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
@@ -71,6 +63,7 @@ bool RF_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InR
     InCmdList->SetPipelineState(_pipelineState);
 
     InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
+    InCmdList->SetComputeRoot32BitConstants(1, RFConstantCount, &constants, 0);
 
     InCmdList->Dispatch(region.groupsX, region.groupsY, 1);
 
@@ -87,22 +80,9 @@ RF_Dx12::RF_Dx12(std::string InName, ID3D12Device* InDevice) : Shader_Dx12(InNam
 
     LOG_DEBUG("{0} start!", _name);
 
-    if (!SetupRootSignature(InDevice, 1, 1, 1))
+    if (!SetupRootSignature(InDevice, 1, 1, 0, 0, 0, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE, RFConstantCount))
     {
         LOG_ERROR("Failed to setup root signature");
-        return;
-    }
-
-    D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(RFConstants));
-    auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-
-    auto result =
-        InDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                          nullptr, IID_PPV_ARGS(&_constantBuffer));
-
-    if (result != S_OK)
-    {
-        LOG_ERROR("[{0}] CreateCommittedResource error {1:x}", _name, (unsigned int) result);
         return;
     }
 

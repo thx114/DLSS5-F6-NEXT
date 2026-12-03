@@ -2,6 +2,7 @@
 #include "DLSSFeature_Dx12.h"
 #include <dxgi1_4.h>
 #include <Config.h>
+#include <upscalers/CallerCpuTrace.h>
 #include <upscalers/FeatureLifecycleTrace.h>
 
 bool DLSSFeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters)
@@ -80,6 +81,7 @@ bool DLSSFeatureDx12::InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_N
 
     ReadVersion();
 
+    _calledProvider = false;
     SetInit(true);
     return true;
 }
@@ -96,11 +98,15 @@ FeatureEvaluation DLSSFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* I
 
     NVSDK_NGX_Result nvResult;
 
-    if (NVNGXProxy::D3D12_EvaluateFeature() != nullptr)
+    if (const auto evaluate = NVNGXProxy::D3D12_EvaluateFeature())
     {
         ProcessEvaluateParams(InParameters);
 
-        nvResult = NVNGXProxy::D3D12_EvaluateFeature()(InCommandList, _p_dlssHandle, InParameters, NULL);
+        const auto op = _calledProvider ? CallerCpuTrace::Op::SrVendorEvaluate : CallerCpuTrace::Op::SrFirstVendorEvaluate;
+        _calledProvider = true;
+        CallerCpuTrace::Scope vendorCpu(op, this, Handle() ? Handle()->Id : 0, _frameCount);
+        nvResult = evaluate(InCommandList, _p_dlssHandle, InParameters, nullptr);
+        vendorCpu.Finish(nvResult, true);
 
         if (nvResult != NVSDK_NGX_Result_Success)
         {

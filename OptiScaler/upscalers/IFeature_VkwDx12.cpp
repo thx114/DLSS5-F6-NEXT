@@ -9,6 +9,7 @@
 #include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <native/NativeDriverVk.h>
 #include <native/VkPresentBridge.h>
+#include <runtime/PipelineTiming.h>
 #include <SysUtils.h>
 
 #include <proxies/DXGI_Proxy.h>
@@ -1012,15 +1013,38 @@ bool IFeature_VkwDx12::ProcessVulkanTextures(VkCommandBuffer InCmdList, const NV
 
     // Only wait if we're more than 1 frame behind (triple buffering protection)
     uint64_t lastFrameToWaitFor = (_frameCount > 1) ? (_frameCount - 1) : 0;
-    if (Dx12Fence->GetCompletedValue() < lastFrameToWaitFor)
+    const uint64_t completedBefore = Dx12Fence ? Dx12Fence->GetCompletedValue() : UINT64_MAX;
+    if (completedBefore == UINT64_MAX)
     {
-        // Only wait for N-1 frame, not current frame
-        Dx12Fence->SetEventOnCompletion(lastFrameToWaitFor, Dx12FenceEvent);
-        WaitForSingleObject(Dx12FenceEvent, INFINITE);
+        LOG_ERROR("VkwDx12 fence device removed before allocator reset (frame {})", _frameCount);
+        return false;
+    }
+    if (completedBefore < lastFrameToWaitFor)
+    {
+        if (Dx12FenceEvent == nullptr || FAILED(Dx12Fence->SetEventOnCompletion(lastFrameToWaitFor, Dx12FenceEvent)))
+        {
+            LOG_ERROR("VkwDx12 SetEventOnCompletion failed for fence {}", lastFrameToWaitFor);
+            return false;
+        }
+        const auto waitBegin = PipelineTiming::QpcNow();
+        const DWORD waitResult = WaitForSingleObject(Dx12FenceEvent, 5000);
+        PipelineTiming::RecordCpuBlock(PipelineTiming::BlockSource::VkwDx12FenceWait,
+                                       PipelineTiming::QpcDeltaMs(waitBegin, PipelineTiming::QpcNow()));
+        const uint64_t completedAfter = Dx12Fence->GetCompletedValue();
+        if (waitResult != WAIT_OBJECT_0 || completedAfter == UINT64_MAX || completedAfter < lastFrameToWaitFor)
+        {
+            LOG_ERROR("VkwDx12 fence wait incomplete: target {}, completed {}, wait {:X}", lastFrameToWaitFor,
+                      completedAfter, static_cast<UINT>(waitResult));
+            return false;
+        }
     }
 
-    Dx12CommandAllocator[frame]->Reset();
-    Dx12CommandList[frame]->Reset(Dx12CommandAllocator[frame], nullptr);
+    if (FAILED(Dx12CommandAllocator[frame]->Reset()) ||
+        FAILED(Dx12CommandList[frame]->Reset(Dx12CommandAllocator[frame], nullptr)))
+    {
+        LOG_ERROR("VkwDx12 failed to reset command allocator/list for frame slot {}", frame);
+        return false;
+    }
 
 #pragma region Extract Vulkan Resources
 
@@ -2110,6 +2134,7 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
     if (prep != S_OK)
         LOG_WARN("Init: command list reset before feature creation failed: {:X}", (UINT) prep);
 
+    dx12Feature->MarkBridgeOwned();
     const bool initialised = dx12Feature->Init(_dx11on12Device, Dx12CommandList[0], InParameters);
 
     SetInit(initialised);
@@ -2136,7 +2161,11 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
                 if (done != nullptr)
                 {
                     if (initFence->SetEventOnCompletion(1, done) == S_OK)
-                        WaitForSingleObject(done, INFINITE);
+                    {
+                        const DWORD waited = WaitForSingleObject(done, 5000);
+                        if (waited != WAIT_OBJECT_0)
+                            LOG_WARN("Init: feature creation fence wait timed out ({:X})", static_cast<UINT>(waited));
+                    }
 
                     CloseHandle(done);
                 }
@@ -2156,7 +2185,7 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
     return IsInited();
 }
 
-bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
+FeatureEvaluation IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
 
@@ -2164,8 +2193,8 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
     GenericDepthVk::NoteUpscalerCall();
     std::scoped_lock evaluateLock(EvaluateMutex);
 
-    if (!IsInited())
-        return false;
+    if (!IsInited() || !InParameters)
+        return FeatureEvaluation::Failed;
 
     auto frame = _frameCount % VKDX12_BUFFER_COUNT;
     auto cmdList = Dx12CommandList[frame];
@@ -2194,6 +2223,7 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
     };
 
     bool dx12EvalResult = false;
+    ID3D12Resource* recordedOutput = nullptr;
     bool interopPrepared = false;
     bool feedFrameGeneration = false;
     do
@@ -2226,13 +2256,6 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         // NON_PIXEL_SHADER_RESOURCE (ProcessVulkanTextures), the output a UAV. Frame generation copies them on this list.
         feedFrameGeneration = FeedsFrameGeneration();
 
-        if (feedFrameGeneration)
-        {
-            UpscalerInputsDx12::Init(_bridgeDevice);
-            UpscalerInputsDx12::UpscaleStart(cmdList, InParameters, dx12Feature.get());
-            UpscalerInputsDx12::UpscaleEnd(cmdList, InParameters, dx12Feature.get());
-        }
-
         static bool lastFed = false;
 
         if (feedFrameGeneration != lastFed)
@@ -2242,7 +2265,16 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
                      feedFrameGeneration ? "feeds" : "no longer feeds");
         }
 
-        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters);
+        const auto sourceFrame = dx12Feature->FrameCount();
+        dx12EvalResult = dx12Feature->Evaluate(cmdList, InParameters, &recordedOutput);
+        if (!dx12EvalResult || recordedOutput != vkOut.Dx12Resource)
+            recordedOutput = nullptr;
+        if (feedFrameGeneration && recordedOutput)
+        {
+            UpscalerInputsDx12::Init(_bridgeDevice);
+            const auto fgInputs = UpscalerInputsDx12::UpscaleStart(cmdList, InParameters, dx12Feature.get(), sourceFrame);
+            UpscalerInputsDx12::UpscaleEnd(cmdList, InParameters, dx12Feature.get(), recordedOutput, fgInputs);
+        }
 
         // The parameter block still holds the D3D12 resources written above -- the Vulkan handles are
         // not put back until after this -- so the pass reads exactly what the upscaler just wrote.
@@ -2255,19 +2287,19 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
                      dx12EvalResult, Config::Instance()->DlssNrEnabled.value_or_default());
         }
 
-        if (dx12EvalResult && Config::Instance()->DlssNrEnabled.value_or_default())
+        if (recordedOutput && Config::Instance()->DlssNrEnabled.value_or_default())
             DlssNr::EvaluateAfterUpscale(cmdList, InParameters, Dx12CommandQueue,
                                          dx12Feature->GetUpscalerType() == Upscaler::DLSSD,
                                          _frameCount);
 
     } while (false);
 
-    if (!dx12EvalResult)
+    if (!recordedOutput)
     {
         if (interopPrepared)
             AbortPendingInterop(InCmdBuffer, frame);
         RestoreVulkanParameters();
-        return false;
+        return dx12EvalResult ? FeatureEvaluation::NoOutput : FeatureEvaluation::Failed;
     }
 
     if (!CopyBackOutput(InCmdBuffer))
@@ -2275,25 +2307,18 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         LOG_ERROR("Can't copy output texture back!");
         AbortPendingInterop(InCmdBuffer, frame);
         RestoreVulkanParameters();
-        return false;
+        return FeatureEvaluation::Failed;
     }
 
     // Frame generation reads its copies on its own queue at the bridge's next D3D12 present: after this submission
     if (feedFrameGeneration)
         VkPresentBridge::FrameGenerationInputsQueued(_lastCompleteFence, _lastCompleteValue);
 
-    // Not restoring the original values of NVSDK_NGX_Parameter_Color etc.
-    // Unsure if that's a potential problem but in theory the game should only be setting those
-    InParameters->Set(NVSDK_NGX_Parameter_Color, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_MotionVectors, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_Output, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_Depth, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_ExposureTexture, (void*) nullptr);
-    InParameters->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, (void*) nullptr);
+    RestoreVulkanParameters();
 
     _frameCount++;
 
-    return true;
+    return FeatureEvaluation::OutputRecorded;
 }
 
 bool IFeature_VkwDx12::CreateSharedFenceSemaphore()

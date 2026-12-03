@@ -16,12 +16,17 @@ namespace framegen
 class DlssgPacingLifetime final
 {
     std::atomic<uint64_t> state_ {0}; // low bit: open, remaining bits: admitted leases
+    std::atomic<uint64_t> markerEpoch_ {1};
 public:
     bool OpenAdmission() noexcept {
         uint64_t expected=0;
         return state_.compare_exchange_strong(expected,1,std::memory_order_acq_rel) || expected==1;
     }
-    void CloseAdmission() noexcept {state_.fetch_and(~uint64_t{1},std::memory_order_acq_rel);}
+    void CloseAdmission() noexcept {
+        if (state_.fetch_and(~uint64_t{1},std::memory_order_acq_rel)&1)
+            markerEpoch_.fetch_add(1,std::memory_order_release);
+    }
+    uint64_t MarkerEpoch() const noexcept {return markerEpoch_.load(std::memory_order_acquire);}
     bool Idle() const noexcept {return (state_.load(std::memory_order_acquire)>>1)==0;}
     bool TryEnter() noexcept {
         auto value=state_.load(std::memory_order_acquire);

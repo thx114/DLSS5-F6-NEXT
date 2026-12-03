@@ -10,10 +10,15 @@
 #include <mutex>
 #include <atomic>
 #include <string>
+#include <array>
+#include <utility>
+#include <vector>
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
 #include "SharedInputRead.h"
+
+namespace taa { class SharedInputsDx11; }
 
 #define DX11_WITH_DX12_CACHED_FRAMES 2
 
@@ -22,6 +27,7 @@ class Dx11WithDx12
   private:
     inline static ID3D11Device5* Dx11Device = nullptr;
     inline static ID3D11DeviceContext4* Dx11DeviceContext = nullptr;
+    inline static Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ContextOwner;
 
     inline static ID3D12Device* Dx12Device = nullptr;
     inline static ID3D12CommandQueue* Dx12CommandQueue = nullptr;
@@ -37,6 +43,7 @@ class Dx11WithDx12
     // All cache mutations and reader acquisition share this lock. Nested
     // prepare/copy/reset helpers use the same operation, before SyncMutex.
     inline static std::recursive_mutex InputReadMutex;
+    inline static bool UpscalerContextInUse = false;
     inline static interop::SharedInputReadRef InputRead;
     static bool CanWriteUpscalerInputs() noexcept;
 
@@ -54,8 +61,89 @@ class Dx11WithDx12
     static void ReleaseSyncResources();
     static void ReleaseSyncResourcesLocked();
     static bool EnsureSyncResourcesLocked();
+    static bool OrderContextChangeLocked(ID3D11DeviceContext4* nextContext);
+
+    struct RetiredSharedAllocation
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> dx12Resource;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> dx11SharedTexture;
+        HANDLE dx11NtHandle = NULL;
+        std::unique_ptr<DepthTransfer_Dx11> depthTransfer;
+        Microsoft::WRL::ComPtr<ID3D12Fence> primaryFence;
+        UINT64 primaryValue = 0;
+        Microsoft::WRL::ComPtr<ID3D12Fence> secondaryFence;
+        UINT64 secondaryValue = 0;
+
+        RetiredSharedAllocation() = default;
+        RetiredSharedAllocation(const RetiredSharedAllocation&) = delete;
+        RetiredSharedAllocation& operator=(const RetiredSharedAllocation&) = delete;
+        RetiredSharedAllocation(RetiredSharedAllocation&& other) noexcept
+            : dx12Resource(std::move(other.dx12Resource)),
+              dx11SharedTexture(std::move(other.dx11SharedTexture)),
+              dx11NtHandle(std::exchange(other.dx11NtHandle, HANDLE{nullptr})),
+              depthTransfer(std::move(other.depthTransfer)),
+              primaryFence(std::move(other.primaryFence)),
+              primaryValue(std::exchange(other.primaryValue, 0)),
+              secondaryFence(std::move(other.secondaryFence)),
+              secondaryValue(std::exchange(other.secondaryValue, 0))
+        {
+        }
+        RetiredSharedAllocation& operator=(RetiredSharedAllocation&& other) noexcept
+        {
+            if (this != &other)
+            {
+                if (dx11NtHandle != NULL)
+                    CloseHandle(dx11NtHandle);
+                dx12Resource = std::move(other.dx12Resource);
+                dx11SharedTexture = std::move(other.dx11SharedTexture);
+                dx11NtHandle = std::exchange(other.dx11NtHandle, HANDLE{nullptr});
+                depthTransfer = std::move(other.depthTransfer);
+                primaryFence = std::move(other.primaryFence);
+                primaryValue = std::exchange(other.primaryValue, 0);
+                secondaryFence = std::move(other.secondaryFence);
+                secondaryValue = std::exchange(other.secondaryValue, 0);
+            }
+            return *this;
+        }
+        ~RetiredSharedAllocation()
+        {
+            if (dx11NtHandle != NULL)
+                CloseHandle(dx11NtHandle);
+        }
+    };
+
+    inline static Microsoft::WRL::ComPtr<ID3D12Fence> RetirementFence;
+    inline static ID3D12Device* RetirementFenceDevice = nullptr;
+    inline static ID3D12CommandQueue* RetirementFenceQueue = nullptr;
+    inline static UINT64 RetirementFenceValue = 0;
+    inline static Microsoft::WRL::ComPtr<ID3D12Fence> SecondaryRetirementFence;
+    inline static ID3D12Device* SecondaryRetirementDevice = nullptr;
+    inline static ID3D12CommandQueue* SecondaryRetirementQueue = nullptr;
+    inline static UINT64 SecondaryRetirementValue = 0;
+    inline static std::vector<RetiredSharedAllocation> RetiredAllocations;
+
+    static void CollectRetiredAllocationsLocked() noexcept;
+    static void RetireAllocationLocked(ID3D12Resource* dx12Resource, ID3D11Texture2D* dx11SharedTexture,
+                                       HANDLE ntHandle, std::unique_ptr<DepthTransfer_Dx11> dt) noexcept;
 
   public:
+    class UpscalerContextUse
+    {
+        friend class Dx11WithDx12;
+        bool active = false;
+
+      public:
+        UpscalerContextUse() = default;
+        UpscalerContextUse(const UpscalerContextUse&) = delete;
+        UpscalerContextUse& operator=(const UpscalerContextUse&) = delete;
+        ~UpscalerContextUse();
+    };
+
+    static bool IsImmediateContextForDevice(ID3D11DeviceContext* context, ID3D11Device* device);
+    static bool BindUpscalerContext(ID3D11Device5* device, ID3D11DeviceContext4* context,
+                                    ID3D12Device* workDevice, ID3D12CommandQueue* queue, UpscalerContextUse& use,
+                                    ID3D12Fence* featureFence = nullptr, UINT64 featureTarget = 0);
+
     enum class ResourceMask : uint32_t
     {
         None = 0,
@@ -125,23 +213,26 @@ class Dx11WithDx12
         D3D11_TEXTURE2D_RESOURCE_C Output[DX11_WITH_DX12_CACHED_FRAMES] = {};
         ID3D11Resource* ParamOutput[DX11_WITH_DX12_CACHED_FRAMES] = {};
         UINT64 frameId = 0;
+        bool DirectTaaInputs = false;
     };
 
     inline static D3D11_UPSCALER_RESOURCE_CACHE_C UpscalerResourceCache = {};
+    // Retain the upload cache when a TAA slot temporarily supplies its inputs.
+    inline static std::array<D3D11_TEXTURE2D_RESOURCE_C, 3> StagedInputs;
     inline static UINT UpscalerFrameIndex = 0;
     inline static UINT64 UpscalerLocalFrameId = 0;
     inline static UINT64 LastPreparedUpscalerFrameId = 0;
     inline static ResourceMask LastPreparedUpscalerMask = ResourceMask::None;
 
     static bool CopyTextureFrom11To12(ID3D11Resource* InResource, D3D11_TEXTURE2D_RESOURCE_C* OutResource, bool InCopy,
-                                      bool InDepth, bool InDontUseNTShared);
+                                      bool InDepth, bool InDontUseNTShared, bool forcePrivateCopy = false);
 
     static bool OpenHandle(std::string name, ID3D12Device* dx12Device, ID3D11Resource* resource,
                            D3D11_TEXTURE2D_RESOURCE_C* shared);
 
     static bool PrepareTextureFrom11To12(const std::string& name, ID3D12Device* dx12Device, ID3D11Resource* resource,
                                          D3D11_TEXTURE2D_RESOURCE_C* shared, bool copy, bool depth,
-                                         bool dontUseNTShared, UINT64 frameId);
+                                         bool dontUseNTShared, UINT64 frameId, bool forcePrivateCopy = false);
 
     static D3D11_UPSCALER_RESOURCE_CACHE_C& GetUpscalerResourceCache();
 
@@ -152,13 +243,16 @@ class Dx11WithDx12
     static void ResetUpscalerFrameId();
 
     static void ReleaseSharedResource(D3D11_TEXTURE2D_RESOURCE_C* resource);
+    static size_t PendingRetiredAllocationCount() noexcept;
     static bool ResetUpscalerResourceCache(bool releaseSyncResources = false);
     static interop::SharedInputReadRef AcquireUpscalerInputRead(ID3D12CommandQueue*, ID3D12Fence*, uint64_t ready,
         uint64_t stream, uint64_t generation, uint64_t frame) noexcept;
+    static bool ReturnUpscalerInputReadToDx11(const interop::SharedInputReadRef&);
 
     static bool SyncDx11ToDx12();
     static bool SyncDx12ToDx11(ID3D12CommandQueue* completedReaderQueue = nullptr);
     static void BlockFgGuideWrites() noexcept { FgGuideWritesBlocked.store(true, std::memory_order_release); }
+    static bool SharedWritesBlocked() noexcept { return FgGuideWritesBlocked.load(std::memory_order_acquire); }
     // Frozen after this call's successful preparation. Borrowed only until its
     // synchronous copy returns; this is neither a resource owner nor a fence.
     struct OutputCopy
@@ -182,7 +276,9 @@ class Dx11WithDx12
 
     static PrepareResourcesResult PrepareUpscalerResources(const NVSDK_NGX_Parameter* parameters, ResourceMask mask,
                                                            UINT frameIndex, UINT64 frameId, bool dontUseNTShared,
-                                                           bool reactiveRequired, bool syncAfterPrepare);
+                                                           bool reactiveRequired, bool syncAfterPrepare,
+                                                           bool taaInput = false, const taa::SharedInputsDx11* taaSlot = nullptr,
+                                                           const UpscalerContextUse* use = nullptr);
 
     static ID3D12Device* GetD3D12Device();
     static ID3D12CommandQueue* GetD3D12CommandQueue();

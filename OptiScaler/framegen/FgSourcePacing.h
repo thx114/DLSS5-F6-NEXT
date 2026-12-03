@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
 
 namespace framegen
 {
@@ -21,13 +22,16 @@ struct SourcePacingDecision
 class SourcePacingScope final
 {
     inline static thread_local bool active_ = false;
+    inline static std::atomic<uint64_t> sequence_ {0};
     bool owns_ = false;
+    uint64_t serial_ = 0;
 public:
     explicit SourcePacingScope(bool source) noexcept : owns_(source && !active_)
-    { if (owns_) active_ = true; }
+    { if (owns_) { active_ = true; serial_ = sequence_.fetch_add(1, std::memory_order_relaxed) + 1; } }
     ~SourcePacingScope() { if (owns_) active_ = false; }
     SourcePacingScope(const SourcePacingScope&) = delete;
     bool Owns() const noexcept { return owns_; }
+    uint64_t Sequence() const noexcept { return serial_; }
 };
 constexpr SourcePacingDecision SelectSourcePacing(const SourcePacingInput& input) noexcept
 {

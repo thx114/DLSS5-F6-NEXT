@@ -46,8 +46,38 @@ bool GameUpscalerCalledRecently()
 
 void DepthFinderCore::Start(LogFn log)
 {
+    std::lock_guard lock(_mutex);
+
+    if (Started())
+        return;
+
     _log = std::move(log);
+    _warmupStart = _presents;
+    _started = true;
     _active = true;
+}
+
+void DepthFinderCore::Stop()
+{
+    std::lock_guard lock(_mutex);
+
+    if (!Started())
+        return;
+
+    _active = false;
+    _started = false;
+    _armed = false;
+    _upscalerSeen = false;
+    _lastUpscalerCall = 0;
+    _snapshotsWanted = false;
+    _contexts.clear();
+    _stats.clear();
+    _frameCandidates.clear();
+    _selector.Reset();
+    _pick = {};
+    _snapshotFloor = 0;
+    _pictureWidth = 0.0f;
+    _warmupStart = _presents;
 }
 
 void DepthFinderCore::NoteUpscalerCall()
@@ -147,7 +177,8 @@ void DepthFinderCore::OnViewport(uint64_t context, float width)
         return;
 
     const auto lock = LockForDraw();
-    _contexts[context].viewportWidth = width;
+    if (Started())
+        _contexts[context].viewportWidth = width;
 }
 
 SnapshotRequest DepthFinderCore::OnDepthBound(uint64_t context, bool hadDepth, const DepthBuffer* bound)
@@ -158,6 +189,9 @@ SnapshotRequest DepthFinderCore::OnDepthBound(uint64_t context, bool hadDepth, c
         return request;
 
     std::lock_guard lock(_mutex);
+
+    if (!Started())
+        return request;
 
     Stats* boundStats = nullptr;
 
@@ -216,6 +250,9 @@ SnapshotRequest DepthFinderCore::OnDepthClear(uint64_t context, const DepthBuffe
         return request;
 
     std::lock_guard lock(_mutex);
+
+    if (!Started())
+        return request;
 
     auto& stats = _stats[buffer.id];
     stats.width = buffer.width;
@@ -339,6 +376,9 @@ uint64_t DepthFinderCore::BeginPresent(uint32_t pictureWidth, uint32_t pictureHe
 
     std::lock_guard lock(_mutex);
 
+    if (!Started())
+        return _presents;
+
     _pictureWidth = (float) pictureWidth;
 
     // Lists are recorded in no fixed order, so "the busiest stretch so far" picked a different copy from frame to frame (the
@@ -402,6 +442,9 @@ bool DepthFinderCore::EndPresent(uint32_t pictureWidth, uint32_t pictureHeight, 
 {
     {
         std::lock_guard lock(_mutex);
+
+        if (!Started())
+            return false;
 
         ++_presents;
         _presentsNow.store(_presents, std::memory_order_relaxed);

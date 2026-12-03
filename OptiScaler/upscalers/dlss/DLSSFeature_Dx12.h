@@ -9,6 +9,7 @@ class DLSSFeatureDx12 : public DLSSFeature, public IFeature_Dx12
 {
   private:
     bool _routedRelease = false;
+    bool _calledProvider = false;
     NgxInput::NativeFeatureRelease _nativeRelease;
   protected:
     bool InitDLSS(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters);

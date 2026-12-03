@@ -41,18 +41,28 @@ inline bool MatchesBeforeSrInput(const interop::BeforeSrInput* source, const Bef
 struct BeforeSrAdmission {
     BeforeSrColor color = BeforeSrColor::Legacy;
     ColorContract::InputFormats formats;
+    bool requiresNeoSourceValues = false;
 };
-inline BeforeSrAdmission ResolveBeforeSrInput(const interop::BeforeSrInput* source, const BeforeSrBinding& b) noexcept {
+inline BeforeSrAdmission ResolveBeforeSrInput(const interop::BeforeSrInput* source, const BeforeSrBinding& b,
+    BeforeSrUnknownTransfer unknown = BeforeSrUnknownTransfer::Reject) noexcept {
     if (!source || !source->HasDeclaration()) return {};
     if (source->query != interop::BeforeSrQuery::Matched) return {BeforeSrColor::InvalidSource};
     const auto& f = source->frame;
     if (f.context != b.context || f.color != b.color || f.depth != b.depth || f.motion != b.motion)
         return {BeforeSrColor::ResourceMismatch};
     if (!MatchesBeforeSrInput(source, b)) return {BeforeSrColor::RegionMismatch};
-    if (f.effect_domain == interop::EffectDomain::SourceValues) {
+    // An opted-in effect uses these exact stored values. A matching UNORM view
+    // specifies the numeric representation only; transfer stays unknown.
+    const bool neoSourceValues = unknown == BeforeSrUnknownTransfer::NeoRgba8SourceValues &&
+        source->origin == interop::SrInputOrigin::NeoBridge && f.frame && f.instance && f.guides_known &&
+        f.color_transfer == interop::ColorTransfer::unknown &&
+        f.color_view_format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+        (b.storage == DXGI_FORMAT_R8G8B8A8_TYPELESS || b.storage == DXGI_FORMAT_R8G8B8A8_UNORM) &&
+        (b.transport == DXGI_FORMAT_R8G8B8A8_TYPELESS || b.transport == DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (f.effect_domain == interop::EffectDomain::SourceValues || neoSourceValues) {
         const auto formats=ColorContract::ResolveInput(b.storage,f.color_view_format,b.transport,ColorContract::Domain::SourceValues);
         if (f.color_storage_format != b.storage || !formats) return {BeforeSrColor::FormatMismatch};
-        return {BeforeSrColor::SourceValues,formats};
+        return {BeforeSrColor::SourceValues, formats, f.effect_domain != interop::EffectDomain::SourceValues};
     }
     if (f.color_transfer == interop::ColorTransfer::unknown) return {BeforeSrColor::TransferUnknown};
     // API20's current pair of effect RTVs supports the declared SDR endpoint.
@@ -68,10 +78,11 @@ inline BeforeSrColor AdmitBeforeSrInput(const interop::BeforeSrInput* source, co
 // One production entry for declaration admission and endpoint publication.
 // The output swapchain describes a different image. Only this input can authorize SDR.
 inline BeforeSrColor BindBeforeSrInput(ColorEndpoint& endpoint, const interop::BeforeSrInput* source,
-                                      const BeforeSrBinding& binding) noexcept {
-    const auto admission = ResolveBeforeSrInput(source, binding);
+    const BeforeSrBinding& binding, BeforeSrUnknownTransfer unknown = BeforeSrUnknownTransfer::Reject) noexcept {
+    const auto admission = ResolveBeforeSrInput(source, binding, unknown);
     endpoint.sdr = admission.color == BeforeSrColor::DeclaredSdr;
     endpoint.colorMode = admission.color == BeforeSrColor::SourceValues ? ColorMode::SourceValuesBeforeSr : ColorMode::TransferQualified;
+    endpoint.requiresNeoSourceValues = admission.requiresNeoSourceValues;
     endpoint.declaredInput = ColorContract::DeclaredInput::Bind(admission.formats, endpoint);
     return admission.color;
 }

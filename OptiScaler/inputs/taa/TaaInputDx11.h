@@ -49,6 +49,7 @@ class ConsumerScope final {
 public:
     ConsumerScope(ID3D11DeviceContext*,const ConsumerCommand&,bool eligible) noexcept;
     ~ConsumerScope();
+    bool Active() const noexcept { return bool(transaction_); }
     void Returned() noexcept;
 };
 void ConsumerWrite(ID3D11DeviceContext*,ID3D11Resource*,std::string_view reason="untracked resource write") noexcept;

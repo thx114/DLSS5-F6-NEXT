@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -23,19 +24,23 @@ enum class InstallRequirement
     Optional
 };
 
-inline LONG BeginDetourTransaction() noexcept
+inline LONG BeginDetourTransaction(LONG* abortResult = nullptr) noexcept
 {
+    if (abortResult) *abortResult = ERROR_IO_PENDING;
     const auto result = DetourTransactionBegin();
     // Detours acquires transaction ownership before making trampoline pages writable.
     // ERROR_INVALID_OPERATION alone rejects Begin without acquiring ownership.
     if (result != NO_ERROR && result != ERROR_INVALID_OPERATION)
-        DetourTransactionAbort();
+    {
+        const auto cleanup = DetourTransactionAbort();
+        if (abortResult) *abortResult = cleanup;
+    }
     return result;
 }
 
-inline LONG Begin(InstallRequirement = InstallRequirement::Mandatory) noexcept
+inline LONG Begin(InstallRequirement = InstallRequirement::Mandatory, LONG* abortResult = nullptr) noexcept
 {
-    return BeginDetourTransaction();
+    return BeginDetourTransaction(abortResult);
 }
 
 inline LONG Abort() noexcept
@@ -138,11 +143,13 @@ namespace Own
 inline std::recursive_mutex PublicationMutex;
 struct Slot final
 {
+    static constexpr unsigned BusyBit = 1u << 31;
     PVOID transaction = nullptr, entry = nullptr, hook = nullptr;
     PVOID* executed = nullptr;
     PVOID* mirror = nullptr;
     bool live = false, detachReady = false;
-    unsigned readers = 0; // guarded by PublicationMutex; detachment never waits
+    std::atomic<unsigned> readers { 0 }; // bit 31 = attach/detach in flight; low bits = active readers
+    std::atomic<PVOID> publishedOriginal { nullptr };
     detail::Patch detachReceipt {};
     constexpr Slot() noexcept = default;
     Slot(const Slot&) = delete;
@@ -157,6 +164,10 @@ template <class Function> inline Function& Original(Slot& slot) noexcept
 
 class Batch final
 {
+  public:
+    enum class Phase { Begin, UpdateThread, Validate, Attach, Commit, Complete };
+
+  private:
     std::unique_lock<std::recursive_mutex> publication_{PublicationMutex};
     struct Item
     {
@@ -166,6 +177,8 @@ class Batch final
     std::array<Item, 32> items_ {};
     unsigned count_ = 0;
     LONG error_ = NO_ERROR;
+    LONG abortResult_ = ERROR_IO_PENDING;
+    Phase phase_ = Phase::Begin;
     bool begun_ = false, finished_ = false;
 
     void Restore() noexcept
@@ -174,27 +187,33 @@ class Batch final
         {
             auto& s = *items_[i].slot;
             InterlockedExchangePointer(s.executed, items_[i].prior);
-            s.transaction = items_[i].prior;
+            if (s.executed != &s.transaction)
+                s.transaction = items_[i].prior;
+            s.publishedOriginal.store(items_[i].prior, std::memory_order_release);
             s.entry = nullptr;
             s.hook = nullptr;
             s.executed = nullptr;
             s.mirror = nullptr;
+            s.readers.fetch_and(~Slot::BusyBit, std::memory_order_release);
         }
     }
 
     void AbortBatch() noexcept
     {
-        DetourTransactionAbort();
+        abortResult_ = DetourTransactionAbort();
         Restore();
     }
 
   public:
     explicit Batch(InstallRequirement requirement = InstallRequirement::Mandatory) noexcept
     {
-        error_ = Begin(requirement);
+        error_ = Begin(requirement, &abortResult_);
         begun_ = error_ == NO_ERROR;
         if (begun_)
+        {
+            phase_ = Phase::UpdateThread;
             error_ = DetourUpdateThread(GetCurrentThread());
+        }
     }
 
     ~Batch()
@@ -206,9 +225,29 @@ class Batch final
     Batch(const Batch&) = delete;
     Batch& operator=(const Batch&) = delete;
 
+    LONG Error() const noexcept { return error_; }
+    LONG AbortResult() const noexcept { return abortResult_; }
+    Phase FailurePhase() const noexcept { return phase_; }
+    const char* PhaseName() const noexcept
+    {
+        switch (phase_)
+        {
+        case Phase::Begin: return "begin";
+        case Phase::UpdateThread: return "update-thread";
+        case Phase::Validate: return "validate";
+        case Phase::Attach: return "attach";
+        case Phase::Commit: return "commit";
+        default: return "complete";
+        }
+    }
+
     LONG Fail(LONG error) noexcept
     {
-        if (error_ == NO_ERROR) error_ = error;
+        if (error_ == NO_ERROR && error != NO_ERROR)
+        {
+            phase_ = Phase::Validate;
+            error_ = error;
+        }
         return error_;
     }
 
@@ -218,6 +257,7 @@ class Batch final
     {
         if (error_ != NO_ERROR)
             return error_;
+        phase_ = Phase::Validate;
         if (!executed || !entry || !hook || count_ == items_.size())
             return error_ = ERROR_INVALID_PARAMETER;
         if (slot.live)
@@ -232,6 +272,8 @@ class Batch final
                 return error_ = ERROR_INVALID_PARAMETER;
 
         items_[count_++] = { &slot, *executed };
+        slot.readers.fetch_or(Slot::BusyBit, std::memory_order_acq_rel);
+        slot.publishedOriginal.store(entry, std::memory_order_release);
         slot.entry = entry;
         slot.hook = hook;
         slot.executed = executed;
@@ -240,6 +282,7 @@ class Batch final
 
         PDETOUR_TRAMPOLINE trampoline = nullptr;
         PVOID target = nullptr, detour = nullptr;
+        phase_ = Phase::Attach;
         error_ = DetourAttachEx(executed, hook, &trampoline, &target, &detour);
 
         auto& p = slot.detachReceipt;
@@ -271,6 +314,7 @@ class Batch final
             AbortBatch();
             return error_;
         }
+        phase_ = Phase::Commit;
         error_ = DetourTransactionCommit();
         if (error_ == NO_ERROR)
         {
@@ -279,12 +323,17 @@ class Batch final
                 auto& s = *items_[i].slot;
                 // Both Install's internal slot and AddMethod's external original
                 // publish the same committed trampoline for coverage checks.
-                s.transaction = *s.executed;
+                const auto committed = *s.executed;
+                if (s.executed != &s.transaction)
+                    s.transaction = committed;
+                s.publishedOriginal.store(committed, std::memory_order_release);
                 if (s.mirror && s.mirror != s.executed)
-                    InterlockedExchangePointer(s.mirror, *s.executed);
+                    InterlockedExchangePointer(s.mirror, committed);
                 s.live = true;
                 s.detachReady = s.detachReady && detail::FinalizeOwnPatch(s.detachReceipt);
+                s.readers.fetch_and(~Slot::BusyBit, std::memory_order_release);
             }
+            phase_ = Phase::Complete;
         }
         else
         {
@@ -306,7 +355,14 @@ inline LONG Install(Slot& slot, PVOID* mirror, PVOID entry, PVOID hook,
 inline LONG Detach(Slot& slot) noexcept
 {
     std::lock_guard publication(PublicationMutex);
-    if (slot.readers) return ERROR_BUSY;
+    unsigned expected = 0;
+    if (!slot.readers.compare_exchange_strong(expected, Slot::BusyBit, std::memory_order_acq_rel, std::memory_order_acquire))
+        return ERROR_BUSY;
+    struct BusyGuard
+    {
+        Slot& slot;
+        ~BusyGuard() { slot.readers.fetch_and(~Slot::BusyBit, std::memory_order_release); }
+    } busyGuard { slot };
     if (!slot.live)
         return NO_ERROR;
     if (!slot.detachReady || !detail::PatchIntact(slot.detachReceipt))
@@ -327,9 +383,12 @@ inline LONG Detach(Slot& slot) noexcept
     if (result != NO_ERROR)
         return result;
 
+    const auto restored = *slot.executed;
     if (slot.mirror && slot.mirror != slot.executed)
-        InterlockedExchangePointer(slot.mirror, *slot.executed);
-    slot.transaction = *slot.executed;
+        InterlockedExchangePointer(slot.mirror, restored);
+    if (slot.executed != &slot.transaction)
+        slot.transaction = restored;
+    slot.publishedOriginal.store(restored, std::memory_order_release);
     slot.live = false;
     slot.detachReady = false;
     slot.detachReceipt = {};
@@ -343,7 +402,24 @@ inline LONG Detach(Slot& slot) noexcept
 inline LONG DetachAll(std::span<Slot* const> slots) noexcept
 {
     std::lock_guard publication(PublicationMutex);
-    for (const auto* slot : slots) if (slot->readers) return ERROR_BUSY;
+    size_t claimed = 0;
+    struct BusyGuard
+    {
+        std::span<Slot* const> slots;
+        size_t& count;
+        ~BusyGuard()
+        {
+            for (size_t i = 0; i < count; ++i)
+                slots[i]->readers.fetch_and(~Slot::BusyBit, std::memory_order_release);
+        }
+    } busyGuard { slots, claimed };
+    for (auto* slot : slots)
+    {
+        unsigned expected = 0;
+        if (!slot->readers.compare_exchange_strong(expected, Slot::BusyBit, std::memory_order_acq_rel, std::memory_order_acquire))
+            return ERROR_BUSY;
+        ++claimed;
+    }
     for (const auto* slot : slots)
         if (slot->live && (!slot->detachReady || !detail::PatchIntact(slot->detachReceipt)))
             return ERROR_INVALID_OPERATION;
@@ -358,9 +434,12 @@ inline LONG DetachAll(std::span<Slot* const> slots) noexcept
     for (auto* slot : slots)
     {
         if (!slot->live) continue;
+        const auto restored = *slot->executed;
         if (slot->mirror && slot->mirror != slot->executed)
-            InterlockedExchangePointer(slot->mirror, *slot->executed);
-        slot->transaction = *slot->executed;
+            InterlockedExchangePointer(slot->mirror, restored);
+        if (slot->executed != &slot->transaction)
+            slot->transaction = restored;
+        slot->publishedOriginal.store(restored, std::memory_order_release);
         slot->live = slot->detachReady = false;
         slot->entry = slot->hook = nullptr;
         slot->detachReceipt = {};

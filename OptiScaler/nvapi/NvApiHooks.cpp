@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "NvApiHooks.h"
 #include <dlssnr/DlssNrNative.h>
+#include <dlssnr/NrNvfp4.h>
+#include <dlssnr/NrFp8Dx12.h>
 #include <NvApiDriverSettings.h>
 
 #include "State.h"
@@ -69,13 +71,15 @@ NvAPI_Status __stdcall NvApiHooks::hkNvAPI_DRS_GetSetting(NvDRSSessionHandle hSe
     if (pSetting && result == NVAPI_OK)
     {
         constexpr NvU32 streamlineOverrideId = 0x10E41E06;
-        if (settingId == streamlineOverrideId && State::Instance().gameName == "KCD2" &&
+        if (settingId == streamlineOverrideId &&
             State::Instance().activeFgOutput == FGOutput::DLSSG && !State::Instance().externalFrameGeneration)
         {
-            // Keep the tested local Streamline stack. This changes the query
-            // result for this process only, not the saved NVIDIA driver profile.
+            // Keep the tested local Streamline stack. Blocking NVIDIA App's global
+            // SL_DLSS_OVERRIDE prevents dual interposers (game + OptiScaler) from
+            // sharing one OTA sl.common DLL and crashing sl.dlss_g on init.
+            // This changes the query result for this process only, not the driver profile.
             pSetting->u32CurrentValue = 0;
-            LOG_INFO("KCD2: use installed Streamline instead of OTA override");
+            LOG_INFO("{}: use installed Streamline instead of NVIDIA OTA override", State::Instance().gameName);
         }
 #ifdef LOG_ALL_DRS_GET_CALLS
         LOG_TRACE("settingId: {:X}, settingLocation: {}, isCurrentPredefined: {}", settingId,
@@ -229,7 +233,8 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
     // presets belong to the external FG owner in this mode. Returning null for
     // a Reflex query would disable it, so forward to the real function table.
     if (State::Instance().externalFrameGeneration)
-        return DlssNrNative::WrapNvapi(InterfaceId,o_NvAPI_QueryInterface ? o_NvAPI_QueryInterface(InterfaceId) : nullptr);
+        return DlssNr::Fp8::WrapNvapi(InterfaceId, DlssNr::Nvfp4::WrapNvapi(InterfaceId, DlssNrNative::WrapNvapi(
+            InterfaceId, o_NvAPI_QueryInterface ? o_NvAPI_QueryInterface(InterfaceId) : nullptr)));
 
     if (!o_NvAPI_QueryInterface)
         if (Config::Instance()->UseFakenvapi.value_or_default())
@@ -296,7 +301,8 @@ void* __stdcall NvApiHooks::hkNvAPI_QueryInterface(unsigned int InterfaceId)
 
     // LOG_DEBUG("counter: {} functionPointer: {:X}", qiCounter, (size_t)functionPointer);
 
-    return DlssNrNative::WrapNvapi(InterfaceId,functionPointer);
+    return DlssNr::Fp8::WrapNvapi(InterfaceId, DlssNr::Nvfp4::WrapNvapi(InterfaceId,
+        DlssNrNative::WrapNvapi(InterfaceId, functionPointer)));
 }
 
 // Requires HMODULE to make sure nvapi is loaded before calling this function
@@ -312,6 +318,7 @@ void NvApiHooks::Hook(HMODULE nvapiModule)
     }
 
     LOG_DEBUG("Trying to hook NvApi");
+    DlssNr::Nvfp4::SetLog([](const char* line) { LOG_INFO("DLSS-NR NVFP4: {}", line ? line : ""); });
 
     o_NvAPI_QueryInterface =
         (PFN_NvApi_QueryInterface) KernelBaseProxy::GetProcAddress_()(nvapiModule, "nvapi_QueryInterface");

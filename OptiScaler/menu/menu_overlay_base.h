@@ -18,7 +18,9 @@ class MenuOverlayBase
     static bool IsVisible();
 
     static void Init(HWND InHandle, bool isUWP);
-    static bool RenderMenu();
+    static bool RenderMenu(bool inputSampled = false);
+    static bool SamplePhysicalInput();
+    static void RecordPhysicalFrameTiming();
     static void Shutdown();
     static void HideMenu();
     static void Present();

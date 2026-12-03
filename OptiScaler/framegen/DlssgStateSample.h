@@ -65,6 +65,8 @@ class DlssgStateQueries final
     void Publish(const DlssgStateSample& sample)
     {
         std::lock_guard sampleLock(sampleMutex_);
+        if (sample.previousQuerySequence && (sample.previousApi != sample.api || sample.previousViewport != sample.viewport))
+            for (auto& cached : samples_) cached.outputRate = {};
         for (auto& cached : samples_)
             if (cached.querySequence && cached.api == sample.api && cached.viewport == sample.viewport)
             {
@@ -74,29 +76,42 @@ class DlssgStateQueries final
         samples_[next_] = sample;
         next_ = (next_ + 1) % samples_.size();
     }
+    void ResetOutputRate()
+    {
+        previous_.succeeded = false;
+        outputRate_.Reset();
+        std::lock_guard sampleLock(sampleMutex_);
+        for (auto& cached : samples_) cached.outputRate = {};
+    }
 public:
     template<class Invoke>
     bool SubmitOptions(Invoke&& invoke)
+    {
+        return SubmitOptions([] { return false; }, [&] { std::forward<Invoke>(invoke)(); return true; });
+    }
+
+    template<class IsRepeat, class Invoke>
+    bool SubmitOptions(IsRepeat&& isRepeat, Invoke&& invoke)
     {
         if (querying_) return false;
         std::lock_guard queryLock(queryMutex_);
         querying_ = true;
         struct Leave { ~Leave() { querying_ = false; } } leave;
-        // SDK mode/options can reset counters. Preserve the preceding query's
-        // coordinates, but do not claim an uninterrupted known interval.
-        previous_.succeeded = false;
-        outputRate_.Reset();
-        {
-            std::lock_guard sampleLock(sampleMutex_);
-            for (auto& cached : samples_) cached.outputRate = {};
+        const bool repeat = std::forward<IsRepeat>(isRepeat)();
+        if (!repeat) ResetOutputRate();
+        try {
+            if (!std::forward<Invoke>(invoke)() && repeat) ResetOutputRate();
         }
-        std::forward<Invoke>(invoke)();
+        catch (...) {
+            if (repeat) ResetOutputRate();
+            throw;
+        }
         return true;
     }
 
-    template<class Invoke>
+    template<class Invoke, class Clock = uint64_t(*)() noexcept>
     bool Query(uintptr_t api, uint32_t viewport, DlssgStateQueryReason reason,
-               DlssgStateSample& sample, Invoke&& invoke)
+               DlssgStateSample& sample, Invoke&& invoke, Clock now = Now)
     {
         sample = {};
         if (!api || querying_) return false;
@@ -112,20 +127,20 @@ public:
         sample.previousQueryEndNs = previous_.queryEndNs;
         sample.previousApi = previous_.api;
         sample.previousViewport = previous_.viewport;
-        sample.queryBeginNs = Now();
+        sample.queryBeginNs = now();
         try { std::forward<Invoke>(invoke)(sample); }
         catch (...) {
             // A throwing SDK call might already have consumed the counter.
             // Never silently stretch the next interval back to an older read.
             sample.succeeded = false;
-            sample.queryEndNs = Now();
+            sample.queryEndNs = now();
             outputRate_.Reset();
             previous_ = sample;
             Publish(sample);
             throw;
         }
-        sample.queryEndNs = Now();
-        sample.counterIntervalKnown = sample.succeeded && previous_.succeeded &&
+        sample.queryEndNs = now();
+        sample.counterIntervalKnown = sample.succeeded && !sample.status && previous_.succeeded && !previous_.status &&
             previous_.api == api && previous_.viewport == viewport &&
             previous_.querySequence != 0 && sample.queryBeginNs >= previous_.queryEndNs;
         outputRate_.Observe(api, viewport, sample.querySequence, sample.previousQuerySequence,

@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <string>
 
-struct alignas(256) RFConstants
+struct RFConstants
 {
     std::uint32_t width;
     std::uint32_t height;
@@ -13,7 +13,8 @@ struct alignas(256) RFConstants
     std::uint32_t rowFlip;
     std::uint32_t negateMotionY;
 };
-static_assert(sizeof(RFConstants) == 256);
+inline constexpr std::uint32_t RFConstantCount = 6;
+static_assert(sizeof(RFConstants) == RFConstantCount * sizeof(std::uint32_t));
 static_assert(offsetof(RFConstants, negateMotionY) == 20);
 
 // Generate-RFShader.ps1 verifies equality with precompiled/RF.hlsl before DXC.

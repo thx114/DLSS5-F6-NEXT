@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "GuideDiagnostics.h"
+#include "ExternalSrReceipts.h"
 #include <d3d12.h>
 #include <memory>
 #include <array>
@@ -8,7 +9,7 @@
 #include <vector>
 
 namespace GuideCapture {
-enum class Stream : unsigned { Source, NrModel, Fg, History, Count };
+enum class Stream : unsigned { Source, NrModel, Fg, History, SceneGates, Count };
 // Sampled RGB changes above this absolute threshold count as a contribution.
 // This is a measured changed-pixel ratio, never the shader's blend weight.
 inline constexpr float ContributionThreshold=1e-5f;
@@ -26,6 +27,7 @@ struct Image {
     // Raw samples; multiply MV by these scales to obtain current->previous UV.
     float motionToUvX=0,motionToUvY=0;
     bool valid=false;
+    bool sceneGateFlipY=false;
     bool colourPresent=false,depthPresent=false,motionPresent=false,contributionPresent=false;
 };
 struct Inputs {
@@ -47,10 +49,13 @@ struct Inputs {
     float motionToUvX=0,motionToUvY=0;
     // This sampler changes compute state: only independently owned recordings.
     bool independentRecording=false;
+    // Typed SRV used by NR when reading this colour allocation.
+    DXGI_FORMAT colourView=DXGI_FORMAT_UNKNOWN;
     // Display interpretation only; does not alter actual consumer inputs.
     bool colourHdr=false;
     float colourWhite=1;
     bool historyDiagnostic=false; // already-colourized history inspector; never an algorithm input
+    bool sceneGateFlipY=false;
     unsigned historyView=0; // exact subview used by the producer shader
 };
 // Persisted 0..4 retain their original NR meanings. Additional modes append.
@@ -139,6 +144,9 @@ std::string PreviewStatus() noexcept;
 // Exactly two adjacent source IDs in the same owner/feature/configuration domain.
 // No new captures after two reservations or 15 s; completion does not refresh age.
 bool RequestPair(Stream) noexcept;
+bool SceneGatePairDue(ID3D12Device*) noexcept;
+bool RequestAlignedPairs() noexcept;
+bool AlignedHistoryDue(ID3D12Device*,const GuideSourceMetadata::Descriptor*) noexcept;
 bool ReadPair(Stream,std::array<Image,2>&,std::string&) noexcept;
 std::vector<Image> DrainPairs(Stream) noexcept;
 // Demand expires unless the visible panel/session renews it. Normal operation
@@ -156,8 +164,9 @@ bool Record(Stream,ID3D12GraphicsCommandList*,const Inputs&,const GuideDiagnosti
 // the same not-yet-submitted recording are idempotent. Caller serializes that
 // exact recording; no new recording can start before its successful Reset.
 struct ExecutionReceipt {
+    ExternalSrTiming::Batch sr{};
     std::array<uint64_t,27> preview{}; // three producers, eight readers each
-    std::array<uint64_t,12> offline{}; // four lanes, three fixed slots each
+    std::array<uint64_t,3 * static_cast<unsigned>(Stream::Count)> offline{};
 };
 ExecutionReceipt Executing(ID3D12CommandQueue*,UINT,ID3D12CommandList* const*) noexcept;
 // Call only after the real Execute returned, using its real queue and lists.

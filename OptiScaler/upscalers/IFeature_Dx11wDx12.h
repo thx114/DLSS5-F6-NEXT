@@ -4,6 +4,7 @@
 #include <runtime/GpuWorkDomain.h>
 #include <runtime/GuideSourceMetadata.h>
 #include <runtime/SourceNrReceipt.h>
+#include <array>
 #include <atomic>
 struct Dx11BridgeInitRetention;
 
@@ -29,6 +30,19 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
         return def;
     }
 
+    struct BridgeSrPending
+    {
+        UINT64 fenceValue = 0;
+        UINT64 outputTick = 0;
+    };
+    UINT64 bridgeSrTimestampFrequency = 0;
+    UINT64 bridgeSrLastAttempt = 0;
+    std::array<BridgeSrPending, DX11WDX12_COMMAND_BUFFER_COUNT> bridgeSrPending {};
+    bool UsesBridgeSrTiming() const;
+    bool IsCurrentBridgeSrSource(ID3D11DeviceContext* context) const;
+    void PollBridgeSrTiming(ID3D11DeviceContext* context, UINT64 completedFence);
+    void ClearBridgeSrTiming() noexcept;
+
   protected:
     using RecordingOwners = OwnedRecordingRetirement::Pool<DX11WDX12_COMMAND_BUFFER_COUNT>;
     std::shared_ptr<RecordingOwners> recordingOwners = RecordingOwners::Create();
@@ -47,7 +61,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 
     // D3D11
     ID3D11Device5* Dx11Device = nullptr;
-    ID3D11DeviceContext4* Dx11DeviceContext = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> Dx11DeviceContext;
 
     D3D12_COMMAND_LIST_TYPE Dx12CommandListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
@@ -62,6 +76,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     { submissionUnfenced = value; recordingOwners->Uncertain(value); }
     UINT64 Dx12CommandAllocatorFenceValue[DX11WDX12_COMMAND_BUFFER_COUNT] = {};
     std::atomic<bool> interopFenceFaultReported{false},interopDeviceFaultReported{false};
+    bool interopDeviceLost = false; // Evaluate and its fence checks hold the same reservation.
     void ReportInteropFenceFault(const char* phase,UINT slot,UINT64 target,UINT64 completed,DWORD waitResult) noexcept;
     Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C dx11Color = {};
     Dx11WithDx12::D3D11_TEXTURE2D_RESOURCE_C dx11Mv = {};
@@ -74,7 +89,9 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 
     ID3D12Device* BridgeWorkDevice() const noexcept { return _dx11on12Device; }
     bool CreateD3D12Objects();
-    bool ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters);
+    bool BindImmediateContext(ID3D11DeviceContext* context, Dx11WithDx12::UpscalerContextUse& use);
+    bool ProcessDx11Textures(const NVSDK_NGX_Parameter* InParameters, ID3D11DeviceContext* bridgeSrSource,
+                             const Dx11WithDx12::UpscalerContextUse& use);
     bool CopyBackOutput(const Dx11WithDx12::OutputCopy& expected, bool writeTarget);
 
     void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InResource,
@@ -90,6 +107,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     bool BaseInit(ID3D11Device* InDevice, ID3D11DeviceContext* InContext, NVSDK_NGX_Parameter* InParameters);
 
   public:
+    bool requestedExposureRebuild = false;
     bool PrepareForShutdown() override { return !initRetention && ReleaseSharedResources(true); }
     GuideSourceMetadata::Ptr CurrentInputMetadata() const noexcept { return currentInputMetadata; }
     const source_colour::Receipt& CurrentSourceNrReceipt() const noexcept { return currentSourceNr; }
@@ -109,6 +127,7 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
 
     std::optional<double> ReadUpscalerTime(void* deviceContextVoid) override
     {
+        if (UsesBridgeSrTiming()) return std::nullopt;
         if (auto feature = dx12Feature.get(); feature && Dx12CommandQueue)
             return feature->ReadUpscalerTime(Dx12CommandQueue);
 
@@ -116,6 +135,11 @@ class IFeature_Dx11wDx12 : public virtual IFeature_Dx11
     };
     void ReadDetailedGpuTimes(void* deviceContextVoid, std::vector<DetailedGpuTime>& detailedGpuTimes) override
     {
+        if (UsesBridgeSrTiming())
+        {
+            detailedGpuTimes.clear();
+            return;
+        }
         if (auto feature = dx12Feature.get(); feature && Dx12CommandQueue)
             return feature->ReadDetailedGpuTimes(Dx12CommandQueue, detailedGpuTimes);
     };

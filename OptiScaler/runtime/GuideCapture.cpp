@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "GuideCapture.h"
+#include "GuideSourceMetadata.h"
 #include "D3D12DeviceIdentity.h"
 #include "../shaders/preview/GuidePreviewShader.h"
 #include <Windows.h>
@@ -67,6 +68,7 @@ struct Lane {
     std::shared_ptr<const Image> latest;Key latestKey;
     std::atomic<uint64_t> pairDeadline{0},pairId{0};
     std::atomic<unsigned> pairCaptured{0};
+    bool aligned=false; // lifecycle mutex
     Key pairFirst;uint64_t pairEpoch=0;
     std::array<std::shared_ptr<const Image>,2> pairImages;
 };
@@ -81,6 +83,8 @@ struct State {
     std::array<std::atomic<ID3D12CommandList*>,Slots*static_cast<unsigned>(Stream::Count)> active{};
     std::array<Lane,static_cast<unsigned>(Stream::Count)> lanes;
     uint64_t serial=0,generation=0;
+    uint64_t alignedFirst=0, alignedFeature=0, alignedContext=0, alignedGeneration=0;
+    std::atomic<uint64_t> alignedDeadline{0};
     std::vector<std::shared_ptr<Pipeline>> pipelines; // worker only, max four
     std::deque<std::shared_ptr<const Image>> sources;
     HANDLE wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -88,6 +92,10 @@ struct State {
 // Uncertain executable generations deliberately stay pinned for process life.
 State& Storage(){static auto* s=new State;return *s;}
 void Wake(State& s){if(s.wake)SetEvent(s.wake);}
+void RequestDevice(Lane& lane, ID3D12Device* device, ComPtr<ID3D12Device>& displaced){
+    if(lane.requestedDevice.Get()==device)return;
+    displaced.Swap(lane.requestedDevice);lane.requestedDevice=device;
+}
 void Status(Lane& lane,const char* text){lane.status.store(text,std::memory_order_release);}
 void Barrier(ID3D12GraphicsCommandList* list,ID3D12Resource* resource,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b){
     if(!resource||a==b)return;D3D12_RESOURCE_BARRIER r{};r.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -106,6 +114,12 @@ DXGI_FORMAT ViewFormat(DXGI_FORMAT f,unsigned channel){
     case DXGI_FORMAT_D16_UNORM:case DXGI_FORMAT_R16_TYPELESS:return DXGI_FORMAT_R16_UNORM;
     case DXGI_FORMAT_D24_UNORM_S8_UINT:case DXGI_FORMAT_R24G8_TYPELESS:return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     default:break;}}
+    if(channel==2){switch(f){
+    case DXGI_FORMAT_R16G16_TYPELESS:return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS:return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    default:break;}}
     switch(f){case DXGI_FORMAT_R32_FLOAT:case DXGI_FORMAT_R16_FLOAT:case DXGI_FORMAT_R16_UNORM:
     case DXGI_FORMAT_R8_UNORM:case DXGI_FORMAT_R16G16_FLOAT:case DXGI_FORMAT_R32G32_FLOAT:
     case DXGI_FORMAT_R16G16_SNORM:case DXGI_FORMAT_R16G16B16A16_FLOAT:case DXGI_FORMAT_R32G32B32A32_FLOAT:
@@ -113,6 +127,22 @@ DXGI_FORMAT ViewFormat(DXGI_FORMAT f,unsigned channel){
     case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_R10G10B10A2_UNORM:case DXGI_FORMAT_R11G11B10_FLOAT:return f;
     default:return DXGI_FORMAT_UNKNOWN;}
+}
+// A typeless allocation has no sampling interpretation of its own. Use
+// the NR colour SRV only when it belongs to the backing allocation's family.
+DXGI_FORMAT ColourViewFormat(DXGI_FORMAT storage, DXGI_FORMAT view){
+    if(view==DXGI_FORMAT_UNKNOWN || storage==view) return ViewFormat(storage,0);
+    bool compatible=false;
+    switch(storage){
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        compatible=view==DXGI_FORMAT_R8G8B8A8_UNORM || view==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; break;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        compatible=view==DXGI_FORMAT_B8G8R8A8_UNORM || view==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; break;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: compatible=view==DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: compatible=view==DXGI_FORMAT_R32G32B32A32_FLOAT; break;
+    default: break;
+    }
+    return compatible ? view : DXGI_FORMAT_UNKNOWN;
 }
 bool Rgb(DXGI_FORMAT f){switch(f){
     case DXGI_FORMAT_R16G16B16A16_FLOAT:case DXGI_FORMAT_R32G32B32A32_FLOAT:
@@ -159,10 +189,11 @@ bool Decode(Batch& b){
     const D3D12_RANGE range{0,bytes};void* data=nullptr;
     if(FAILED(b.readback->Map(0,&range,&data))||!data)return false;
     const auto* v=static_cast<const float*>(data);
-    im.colour.resize(count);im.depth.resize(count);im.motion.resize(count);im.contribution.resize(count);
+    im.colour.resize(im.colourPresent?count:0);im.depth.resize(count);im.motion.resize(count);im.contribution.resize(count);
     size_t valid=0,changed=0;
     for(size_t i=0;i<count;++i){
-        im.colour[i]={v[i*8],v[i*8+1],v[i*8+2],v[i*8+3]};im.depth[i]=v[i*8+4];
+        if(im.colourPresent)im.colour[i]={v[i*8],v[i*8+1],v[i*8+2],v[i*8+3]};
+        im.depth[i]=v[i*8+4];
         im.motion[i]={v[i*8+5],v[i*8+6]};const float delta=v[i*8+7];im.contribution[i]=delta;
         if(std::isfinite(delta)&&delta>=0){++valid;if(delta>ContributionThreshold)++changed;}
     }
@@ -332,7 +363,7 @@ bool OfflineWanted(Stream stream) noexcept {
     if(index>=static_cast<unsigned>(Stream::Count))return false;auto& s=Storage();auto& lane=s.lanes[index];
     const auto history=stream==Stream::History?s.historyMeasurementDeadline.load(std::memory_order_acquire):0;
     const auto pair=lane.pairCaptured.load(std::memory_order_acquire)<2?lane.pairDeadline.load(std::memory_order_acquire):0;
-    const auto demand=(s.streams.load(std::memory_order_acquire)&(1u<<index))!=0?s.demand.load(std::memory_order_acquire):0;
+    const auto demand=stream!=Stream::SceneGates && (s.streams.load(std::memory_order_acquire)&(1u<<index))!=0?s.demand.load(std::memory_order_acquire):0;
     if(!history&&!pair&&!demand)return false;
     const auto now=GuideDiagnostics::Now();
     return history>now||pair>now||demand>now;
@@ -370,31 +401,81 @@ bool RecordOffline(Stream stream,ID3D12GraphicsCommandList* list,const Inputs& i
         for(unsigned i=0;i<4;++i){
             if(!resources[i]){formats[i]=i==2?DXGI_FORMAT_R32G32_FLOAT:(i==0||i==3)?DXGI_FORMAT_R32G32B32A32_FLOAT:DXGI_FORMAT_R32_FLOAT;continue;}
             ComPtr<ID3D12Device> owner;if(FAILED(resources[i]->GetDevice(IID_PPV_ARGS(&owner)))||owner.Get()!=device.Get())return false;
-            formats[i]=ViewFormat(resources[i]->GetDesc().Format,i);
+            const auto storage=resources[i]->GetDesc().Format;
+            formats[i]=i==0 ? ColourViewFormat(storage,in.colourView) : ViewFormat(storage,i);
             if(formats[i]==DXGI_FORMAT_UNKNOWN||(in.compareFreshAnswer&&(i==0||i==3)&&!Rgb(formats[i]))){
-                Status(lane,"Unsupported diagnostic texture encoding");return false;}
+                static constexpr const char* unsupported[]={"Unsupported diagnostic colour view", "Unsupported diagnostic depth view",
+                    "Unsupported diagnostic motion view", "Unsupported diagnostic contribution view"};
+                Status(lane,unsupported[i]);return false;}
         }
         if(stamp.reason.size()>MaxText||stamp.colourChoice.size()>MaxText||stamp.resetReason.size()>MaxText){
             Status(lane,"Diagnostic metadata exceeds prepared text capacity");return false;}
         const float ratio=(std::min)(float(MaxWidth)/float(cr.width),float(MaxHeight)/float(cr.height));
         const unsigned w=(std::max)(1u,static_cast<unsigned>(std::round(cr.width*(std::min)(ratio,1.0f))));
         const unsigned h=(std::max)(1u,static_cast<unsigned>(std::round(cr.height*(std::min)(ratio,1.0f))));
-        const auto now=GuideDiagnostics::Now();std::shared_ptr<Batch> b;ComPtr<ID3D12Device> previousRequest;
+        const auto now=GuideDiagnostics::Now();std::shared_ptr<Batch> b;
+        std::array<ComPtr<ID3D12Device>,static_cast<size_t>(Stream::Count)> displaced;
         {
             std::unique_lock lock(s.lifecycle,std::try_to_lock);if(!lock.owns_lock()){
                 Status(lane,"Diagnostic lifecycle busy; this recording skipped");return false;}
             const bool pair=lane.pairDeadline.load()>now&&lane.pairCaptured.load()<2;
             const bool continuous=pair||(stream==Stream::Source&&s.calibration.load(std::memory_order_acquire));
             if(!continuous&&now-lane.last<500)return false;
+            const auto restartAligned=[&]{
+                std::unique_lock pub(s.publication,std::try_to_lock);
+                if(!pub.owns_lock())return;
+                s.alignedFirst=0;
+                for(auto& other:s.lanes){
+                    if(!other.aligned)continue;
+                    ++other.pairId;other.pairCaptured.store(0);other.pairFirst={};other.pairEpoch=0;other.pairImages={};
+                    other.pairDeadline.store(s.alignedDeadline.load());
+                }
+            };
             if(pair){const Key next{stamp.source,stamp.feature,stamp.configuration,stamp.owner,stamp.tick,0};
                 if(!stamp.source||!stamp.epoch||!stamp.feature||!stamp.configuration||!stamp.owner)return false;
                 if(lane.pairCaptured.load()&&(!SameDomain(lane.pairFirst,next)||stamp.epoch!=lane.pairEpoch||stamp.source!=lane.pairFirst.source+1)){
-                    if(stamp.source!=lane.pairFirst.source){lane.pairDeadline.store(0);Status(lane,"Offline pair stopped: non-adjacent source or domain changed");}return false;}}
+                    if(stamp.source!=lane.pairFirst.source){
+                        if(lane.aligned)restartAligned();
+                        else {lane.pairDeadline.store(0);Status(lane,"Offline pair stopped: non-adjacent source or domain changed");}
+                    }return false;}}
             for(auto& candidate:lane.batches)if(candidate&&candidate->phase==Phase::Ready&&candidate->pipeline->device.Get()==device.Get()){
                 b=candidate;break;}
-            if(!b){previousRequest.Swap(lane.requestedDevice);lane.requestedDevice=device;
+            if(!b){
+                for(size_t index=0;index<s.lanes.size();++index){
+                    auto& other=s.lanes[index];
+                    if(&other==&lane || (pair && lane.aligned && other.aligned && !s.alignedFirst))
+                        RequestDevice(other,device.Get(),displaced[index]);
+                }
                 Status(lane,"Diagnostic slots busy or preparing asynchronously (no wait)");
             }else{
+                if(pair && lane.aligned){
+                    const auto& raw=stamp.rawSource;
+                    if(!raw || !raw->evaluateFrame || raw->evaluateFrame>=UINT64_MAX-1 ||
+                       !raw->feature || !raw->context || !raw->generation)return false;
+                    if(s.alignedFirst && (raw->feature!=s.alignedFeature || raw->context!=s.alignedContext ||
+                       raw->generation!=s.alignedGeneration || raw->evaluateFrame>s.alignedFirst+lane.pairCaptured.load())){
+                        restartAligned();
+                        return false;
+                    }
+                    if(!s.alignedFirst){
+                        bool needPrepare=false;
+                        for(auto& other:s.lanes){
+                            if(!other.aligned)continue;
+                            const auto ready=std::count_if(other.batches.begin(),other.batches.end(),
+                                [&](const auto& batch){return batch && batch->phase==Phase::Ready && batch->pipeline->device.Get()==device.Get();});
+                            if(ready<2){
+                                RequestDevice(other,device.Get(),displaced[&other-s.lanes.data()]);
+                                needPrepare=true;
+                            }
+                        }
+                        if(needPrepare){lock.unlock();Wake(s);return false;}
+                        s.alignedFirst=raw->evaluateFrame+1;
+                        s.alignedFeature=raw->feature;s.alignedContext=raw->context;s.alignedGeneration=raw->generation;
+                    }
+                    if(raw->feature!=s.alignedFeature || raw->context!=s.alignedContext ||
+                       raw->generation!=s.alignedGeneration || raw->evaluateFrame!=s.alignedFirst+lane.pairCaptured.load())
+                        return false;
+                }
                 b->phase=Phase::Recording;b->key={stamp.source,stamp.feature,stamp.configuration,stamp.owner,stamp.tick,++s.serial};
                 b->pairId=pair?lane.pairId.load():0;
                 b->pairIndex=pair?lane.pairCaptured.load():0;
@@ -416,7 +497,7 @@ bool RecordOffline(Stream stream,ID3D12GraphicsCommandList* list,const Inputs& i
         auto& im=b->image;im.stamp=stamp;im.valid=false;im.completedTick=0;im.stream=stream;im.width=w;im.height=h;
         im.motionToUvX=in.motionToUvX;im.motionToUvY=in.motionToUvY;im.colourPresent=in.colour!=nullptr;
         im.depthPresent=in.depth!=nullptr;im.motionPresent=in.motion!=nullptr;im.contributionPresent=in.contribution!=nullptr;
-        b->compare=in.compareFreshAnswer;++b->value;
+        im.sceneGateFlipY=in.sceneGateFlipY;b->compare=in.compareFreshAnswer;++b->value;
         const auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto handle=b->heap->GetCPUDescriptorHandleForHeapStart();
         for(unsigned i=0;i<4;++i){D3D12_SHADER_RESOURCE_VIEW_DESC vd{};vd.Format=formats[i];vd.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -438,7 +519,7 @@ bool RecordOffline(Stream stream,ID3D12GraphicsCommandList* list,const Inputs& i
         for(unsigned i=0;i<4;++i)Barrier(list,resources[i],D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,states[i]);
         b->outputState=D3D12_RESOURCE_STATE_COPY_SOURCE;
         {std::lock_guard lock(s.lifecycle);b->phase=Phase::Recorded;lane.last=now;}
-        Status(lane,"Diagnostic recorded; awaiting exact pre-Execute receipt");Wake(s);return true;
+        Status(lane,"Diagnostic recorded; awaiting exact pre-Execute receipt");return true;
     }catch(...){return false;}
 }
 ExecutionReceipt Executing(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists) noexcept {
@@ -528,16 +609,54 @@ bool ReadHistoryMeasurement(ContributionSample& out) noexcept {
         return true;
     } catch(...) {return false;}
 }
-bool RequestPair(Stream stream) noexcept {
-    const auto n=static_cast<unsigned>(stream);if(n>=static_cast<unsigned>(Stream::Count))return false;
+static bool RequestPairs(Stream stream,bool aligned) noexcept {
+    const auto n=static_cast<unsigned>(stream);
+    if(!aligned && n>=static_cast<unsigned>(Stream::Count))return false;
     try{auto& s=Storage();std::unique_lock life(s.lifecycle,std::try_to_lock);if(!life.owns_lock())return false;
-        std::unique_lock pub(s.publication,std::try_to_lock);if(!pub.owns_lock())return false;auto& lane=s.lanes[n];
-        if(lane.pairDeadline.load()>GuideDiagnostics::Now()&&lane.pairCaptured.load()<2)return false;
-        ++lane.pairId;lane.pairCaptured.store(0);lane.pairFirst={};lane.pairEpoch=0;lane.pairImages={};
-        lane.pairDeadline.store(GuideDiagnostics::Now()+15000,std::memory_order_release);
-        Status(lane,"Explicit offline pair requested; at most two adjacent 160x100 proxy images");
+        std::unique_lock pub(s.publication,std::try_to_lock);if(!pub.owns_lock())return false;
+        const auto now=GuideDiagnostics::Now();
+        const size_t first=aligned?0:n, end=aligned?static_cast<unsigned>(Stream::SceneGates):n+1;
+        for(size_t i=first;i<end;++i)
+            if(s.lanes[i].pairDeadline.load()>now && s.lanes[i].pairCaptured.load()<2)return false;
+        if(aligned){s.alignedFirst=0;s.alignedDeadline.store(now+15000);}
+        for(size_t i=first;i<end;++i){
+            auto& lane=s.lanes[i];
+            ++lane.pairId;lane.pairCaptured.store(0);lane.pairFirst={};lane.pairEpoch=0;lane.pairImages={};
+            lane.aligned=aligned;
+            lane.pairDeadline.store(now+15000,std::memory_order_release);
+            Status(lane,"Explicit offline pair requested; at most two adjacent 160x100 proxy images");
+        }
         pub.unlock();life.unlock();StartWorker(s);return true;
     }catch(...){return false;}
+}
+bool RequestPair(Stream stream) noexcept {return RequestPairs(stream,false);}
+bool SceneGatePairDue(ID3D12Device* device) noexcept {
+    if(!device || !OfflineSampleDue(Stream::SceneGates))return false;
+    auto& state=Storage();auto& lane=state.lanes[static_cast<unsigned>(Stream::SceneGates)];
+    ComPtr<ID3D12Device> displaced;
+    std::unique_lock lock(state.lifecycle,std::try_to_lock);
+    if(!lock.owns_lock()) return false;
+    const auto ready=std::count_if(lane.batches.begin(),lane.batches.end(),[&](const auto& batch){
+        return batch && batch->phase==Phase::Ready && batch->pipeline->device.Get()==device;});
+    if(ready+lane.pairCaptured.load()>=2)return true;
+    RequestDevice(lane,device,displaced);lock.unlock();Wake(state);return false;
+}
+bool RequestAlignedPairs() noexcept {return RequestPairs(Stream::Count,true);}
+bool AlignedHistoryDue(ID3D12Device* device,const GuideSourceMetadata::Descriptor* raw) noexcept {
+    auto& s=Storage();
+    if(!raw || !device || !s.alignedDeadline.load() || s.alignedDeadline.load()<=GuideDiagnostics::Now())return false;
+    ComPtr<ID3D12Device> displaced;
+    std::unique_lock lock(s.lifecycle,std::try_to_lock);
+    if(!lock.owns_lock())return false;
+    auto& lane=s.lanes[static_cast<unsigned>(Stream::History)];
+    if(!lane.aligned || lane.pairCaptured.load()>=2)return false;
+    if(!s.alignedFirst){
+        RequestDevice(lane,device,displaced);lock.unlock();
+        Wake(s);
+        return false;
+    }
+    return raw->feature==s.alignedFeature && raw->context==s.alignedContext &&
+        raw->generation==s.alignedGeneration && raw->evaluateFrame==s.alignedFirst+lane.pairCaptured.load();
 }
 bool ReadPair(Stream stream,std::array<Image,2>& out,std::string& status) noexcept {
     const auto n=static_cast<unsigned>(stream);if(n>=static_cast<unsigned>(Stream::Count))return false;

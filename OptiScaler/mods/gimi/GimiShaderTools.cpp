@@ -1,5 +1,6 @@
 #include "GimiShaderTools.h"
 #include "GimiDxbcBridge.h"
+#include "GimiDxbcLinkage.h"
 #include "GimiOutlineContract.h"
 #include "GimiDiffuseContract.h"
 #include "GimiVertexContract.h"
@@ -58,15 +59,17 @@ std::vector<std::string> Lines(const std::string& text)
     }
     return lines;
 }
-bool Resource120(std::string_view line)
+bool RegisterToken(std::string_view line, std::string_view token)
 {
-    for (std::size_t at = line.find("t120"); at != line.npos; at = line.find("t120", at + 4))
+    for (auto at = line.find(token); at != line.npos; at = line.find(token, at + token.size()))
     {
         const auto name = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; };
-        if ((!at || !name(line[at - 1])) && (at + 4 == line.size() || !name(line[at + 4]))) return true;
+        const auto end = at + token.size();
+        if ((!at || !name(line[at - 1])) && (end == line.size() || !name(line[end]))) return true;
     }
     return false;
 }
+bool Resource120(std::string_view line) { return RegisterToken(line, "t120"); }
 constexpr const char* ParameterDeclaration = "dcl_resource_texture1d(float,float,float,float)t120";
 struct CodeContract
 {
@@ -131,7 +134,8 @@ bool DescribeCode(const std::string& text, bool patched, CodeContract& contract,
                   bool vertexStage = false, const CodeContract* vertexOriginal = nullptr)
 {
     const auto lines = Lines(text);
-    if (lines.empty() || lines.front() != (vertexStage ? "vs_5_0" : "ps_5_0"))
+    if (lines.empty() || (lines.front() != (vertexStage ? "vs_5_0" : "ps_5_0") &&
+        (vertexStage || patched || lines.front() != "ps_4_0")))
     { error = "Authentic stage-specific shader 5.0 code required"; return false; }
     unsigned tempDeclarations = 0;
     bool body = false;
@@ -249,7 +253,7 @@ std::vector<std::string> Instructions(const std::string& text)
             for (char ch : line) { if (ch == '{') ++braces; else if (ch == '}') --braces; }
             continue;
         }
-        if (line != "ps_5_0" && line != "vs_5_0") result.push_back(Compact(line));
+        if (line != "ps_4_0" && line != "ps_5_0" && line != "vs_5_0") result.push_back(Compact(line));
     }
     return result;
 }
@@ -284,9 +288,8 @@ bool ExactOutputConsumer(const std::string& original, const std::string& candida
         if (!DirectRegister(destination, 'o', output) || output >= 6 ||
             !DirectRegister(input, 'r', inputRegister) || inputRegister >= baseline.temps) break;
         bool floatTarget = false;
-        for (UINT n = 0; n < source.Signature().outputCount; ++n)
+        for (const auto& parameter : source.Signature().outputs)
         {
-            const auto& parameter = source.Signature().outputs[n];
             if (parameter.registerIndex == output && parameter.systemValue == D3D_NAME_TARGET &&
                 parameter.component == D3D_REGISTER_COMPONENT_FLOAT32 && parameter.mask == 15) floatTarget = true;
         }
@@ -376,7 +379,7 @@ struct VertexOperand
     std::uint8_t mask = 0;
 };
 bool VertexOperandOf(std::string_view text, unsigned temps, const CodeContract& code,
-                     bool destination, VertexOperand& out)
+                     bool destination, VertexOperand& out, bool checkRange = true)
 {
     if (!text.empty() && text.front() == '-') { out.negative = true; text.remove_prefix(1); }
     if (text.empty() || (destination && out.negative)) return false;
@@ -401,9 +404,9 @@ bool VertexOperandOf(std::string_view text, unsigned temps, const CodeContract& 
     {
         // Fixed local assembler handleSwizzle uses operand MASK mode for
         // 2/3-character source spellings. Preserve that encoding, never turn
-        // xw into an invented xyzw swizzle. The real Offset source has xw and
-        // yyy; yyy encodes the one consumed y mask. Raw text goes to assembler.
-        if (lanes != "xw" && lanes != "yyy") return false;
+        // xw or xyw into an invented swizzle. The real Offset source also
+        // spells a one-lane mask yyy. Raw text goes to the assembler.
+        if (lanes != "xw" && lanes != "xyw" && lanes != "yyy") return false;
         if (lanes == "yyy") out.lanes = "y";
     }
     if (name.empty()) return false;
@@ -414,9 +417,56 @@ bool VertexOperandOf(std::string_view text, unsigned temps, const CodeContract& 
     if (open == name.npos || close != name.size() - 1 || close <= open ||
         !Number(name.substr(2, open - 2), out.reg) || out.reg >= code.constantVectors.size() ||
         !Number(name.substr(open + 1, close - open - 1), out.element) ||
-        out.element >= code.constantVectors[out.reg]) return false;
+        (checkRange && out.element >= code.constantVectors[out.reg])) return false;
     out.constant = true;
     return true;
+}
+
+// A Core pattern may match an original shader whose declared CB range is
+// shorter than the pattern's guarded reader. Emit a separate capability for
+// that shader only when the missing read can be removed under an added-null
+// guard. The executor must verify the actual null binding on every draw.
+std::uint32_t SpecializeNullGuards(std::string& text, const CodeContract& code)
+{
+    const auto lines = Lines(text);
+    std::string specialized;
+    std::uint32_t mask = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        const auto guard = Compact(lines[i]);
+        VertexOperand condition;
+        if (guard.starts_with("if_nz") &&
+            VertexOperandOf(std::string_view(guard).substr(5), code.temps, code, false, condition) &&
+            condition.constant && !condition.negative && condition.element == 3 && condition.lanes == "y" &&
+            (condition.reg == 12 || condition.reg == 13) && code.addedConstantBytes[condition.reg])
+        {
+            bool outsideRange = false;
+            auto end = i + 1;
+            for (; end < lines.size(); ++end)
+            {
+                const auto op = Compact(lines[end]);
+                if (op == "endif") break;
+                if (!op.starts_with("add") && !op.starts_with("mul")) break;
+                const auto a = op.find(',', 3), b = a == op.npos ? a : op.find(',', a + 1);
+                VertexOperand dst, left, right;
+                if (a == op.npos || b == op.npos || op.find(',', b + 1) != op.npos ||
+                    !VertexOperandOf(std::string_view(op).substr(3, a - 3), code.temps, code, true, dst) ||
+                    !VertexOperandOf(std::string_view(op).substr(a + 1, b - a - 1), code.temps, code, false, left, false) ||
+                    !VertexOperandOf(std::string_view(op).substr(b + 1), code.temps, code, false, right, false)) break;
+                for (const auto& operand : {left, right})
+                    outsideRange |= operand.constant && operand.element >= code.constantVectors[operand.reg];
+            }
+            if (outsideRange && end < lines.size() && Compact(lines[end]) == "endif")
+            {
+                mask |= 1u << condition.reg;
+                i = end;
+                continue;
+            }
+        }
+        specialized += lines[i] + '\n';
+    }
+    if (mask) text = std::move(specialized);
+    return mask;
 }
 bool TypedVertexRewrite(const std::string& original, const std::string& candidate,
     const CodeContract& baseline, CodeContract& actual, std::string& error)
@@ -426,8 +476,11 @@ bool TypedVertexRewrite(const std::string& original, const std::string& candidat
     std::array<std::uint8_t, 4096> defined{}, parameter{};
     std::size_t old = 0;
     unsigned guardDepth = 0, loads = 0, consumers = 0;
-    const auto reject = [&](const std::string& instruction) {
-        error = "Typed VS rewrite rejected instruction: " + instruction.substr(0, 180); return false;
+    const auto reject = [&](const std::string& instruction, std::string_view reason = {}) {
+        error = "Typed VS rewrite rejected";
+        if (!reason.empty()) { error += " "; error += reason; }
+        error += ": " + instruction.substr(0, 180);
+        return false;
     };
     for (const auto& line : after)
     {
@@ -474,9 +527,17 @@ bool TypedVertexRewrite(const std::string& original, const std::string& candidat
         const auto a = line.find(',', 3), b = a == line.npos ? a : line.find(',', a + 1);
         if (a == line.npos || b == line.npos || line.find(',', b + 1) != line.npos) return reject(line);
         VertexOperand destination, left, right;
-        if (!VertexOperandOf(std::string_view(line).substr(3, a - 3), actual.temps, actual, true, destination) ||
-            !VertexOperandOf(std::string_view(line).substr(a + 1, b - a - 1), actual.temps, actual, false, left) ||
-            !VertexOperandOf(std::string_view(line).substr(b + 1), actual.temps, actual, false, right)) return reject(line);
+        const auto rejectOperand = [&](std::string_view reason) {
+            auto display = line;
+            display.insert(3, " ");
+            return reject(display, reason);
+        };
+        if (!VertexOperandOf(std::string_view(line).substr(3, a - 3), actual.temps, actual, true, destination))
+            return rejectOperand("destination");
+        if (!VertexOperandOf(std::string_view(line).substr(a + 1, b - a - 1), actual.temps, actual, false, left))
+            return rejectOperand("left operand");
+        if (!VertexOperandOf(std::string_view(line).substr(b + 1), actual.temps, actual, false, right))
+            return rejectOperand("right operand");
         bool usesParameter = false;
         for (const auto& input : {left, right})
         {
@@ -504,6 +565,142 @@ bool TypedVertexRewrite(const std::string& original, const std::string& candidat
     { error = "Typed VS must retain every original instruction in order, close guards and consume real t120[169]"; return false; }
     return true;
 }
+bool CompareInstructions(const std::vector<std::string>& expected, const std::vector<std::string>& actual,
+                         const char* stage, std::string& error)
+{
+    const auto size = (std::min)(expected.size(), actual.size());
+    for (std::size_t i = 0; i < size; ++i)
+    {
+        auto want = expected[i], got = actual[i];
+        if (CanonicalLiterals(want) && CanonicalLiterals(got) && want == got) continue;
+        error = std::string(stage) + " executable differs at instruction " + std::to_string(i + 1) +
+            ": expected `" + expected[i].substr(0, 144) + "`, assembled `" + actual[i].substr(0, 144) + "`";
+        return false;
+    }
+    if (expected.size() == actual.size()) return true;
+    error = std::string(stage) + " executable instruction count differs: expected " +
+        std::to_string(expected.size()) + ", assembled " + std::to_string(actual.size());
+    return false;
+}
+
+bool CoverageInput(std::string_view text, PixelInputUse& input)
+{
+    constexpr std::string_view position = "dcl_input_ps_siv linear noperspective v";
+    constexpr std::string_view varying = "dcl_input_ps linear v";
+    if (text.starts_with(position) && text.ends_with(", position"))
+    {
+        input.position = true;
+        text = text.substr(position.size(), text.size() - position.size() - sizeof(", position") + 1);
+    }
+    else if (text.starts_with(varying)) text.remove_prefix(varying.size());
+    else return false;
+    const auto dot = text.find('.');
+    if (dot == text.npos || !Number(text.substr(0, dot), input.registerIndex) || input.registerIndex >= 32) return false;
+    for (const auto lane : text.substr(dot + 1))
+    {
+        const auto bit = std::string_view("xyzw").find(lane);
+        if (bit >= 4 || (input.mask & (1u << bit))) return false;
+        input.mask |= static_cast<BYTE>(1u << bit);
+    }
+    return input.mask != 0;
+}
+bool DescribeCoverage(const std::string& original, const std::string& candidate, Id slot,
+    unsigned originalTemps, unsigned scratchCount, std::vector<PixelInputUse>& inputs, std::string& error)
+{
+    const auto before = Lines(original), after = Lines(candidate);
+    const auto bad = [&](const char* message) { error = std::string("Coverage predicate: ") + message; return false; };
+    if (before.empty() || after.empty() || before.front() != after.front()) return bad("shader model changed");
+    const auto token = "t" + std::to_string(slot);
+    const auto declaration = "dcl_resource_texture2d(float,float,float,float)" + token;
+    std::size_t old = 1, next = 1;
+    unsigned textures = 0, temporaries = 0;
+    inputs.clear();
+    for (; next < after.size() && after[next].starts_with("dcl_"); ++next)
+    {
+        const auto& line = after[next];
+        const auto compact = Compact(line);
+        if (compact == declaration) { ++textures; continue; }
+        if (line.starts_with("dcl_temps "))
+        {
+            unsigned count;
+            if (++temporaries != 1 || !Number(std::string_view(line).substr(10), count) || count != originalTemps + scratchCount)
+                return bad("unexpected scratch range");
+            if (old < before.size() && before[old].starts_with("dcl_temps ")) ++old;
+            continue;
+        }
+        if (old < before.size() && compact == Compact(before[old]))
+        {
+            if (line.starts_with("dcl_resource") && compact.ends_with(token)) return bad("resource slot already used by the original shader");
+            ++old;
+            if (line.ends_with('{'))
+            {
+                while (++next < after.size() && old < before.size() && Compact(after[next]) == Compact(before[old]))
+                {
+                    ++old;
+                    if (after[next].ends_with('}')) break;
+                }
+                if (next >= after.size() || !after[next].ends_with('}')) return bad("original constants changed");
+            }
+            continue;
+        }
+        PixelInputUse incoming, previous;
+        if (!CoverageInput(line, incoming)) return bad("changed an original declaration");
+        if (old < before.size() && CoverageInput(before[old], previous) && previous.registerIndex == incoming.registerIndex &&
+            previous.position == incoming.position && !(previous.mask & ~incoming.mask)) ++old;
+        inputs.push_back(incoming);
+    }
+    if (old < before.size() && before[old].starts_with("dcl_temps ")) ++old;
+    if (textures != 1 || temporaries != 1 || (old < before.size() && before[old].starts_with("dcl_")))
+        return bad("missing texture, scratch or original declarations");
+    const auto originalCount = before.size() - old;
+    if (after.size() < next + originalCount) return bad("original instructions removed");
+    const auto prefixEnd = after.size() - originalCount;
+    for (std::size_t offset = 0; offset < originalCount; ++offset)
+    {
+        auto originalOp = Compact(before[old + offset]), resultOp = Compact(after[prefixEnd + offset]);
+        if (RegisterToken(before[old + offset], token) || !CanonicalLiterals(originalOp) || !CanonicalLiterals(resultOp) || originalOp != resultOp)
+            return bad("original body or its resource ABI changed");
+    }
+    unsigned depth = 0, queries = 0, discards = 0;
+    for (; next < prefixEnd; ++next)
+    {
+        const auto& line = after[next];
+        const auto space = line.find_first_of(" \t");
+        const auto opcode = std::string_view(line).substr(0, space);
+        if (opcode == "endif" && space == line.npos) { if (!depth) return bad("unbalanced branch"); --depth; continue; }
+        if (space == line.npos) return bad("unsupported prefix instruction");
+        const auto args = Trim(std::string_view(line).substr(space));
+        if (opcode == "if_nz" || opcode == "discard_nz")
+        {
+            if (opcode == "if_nz") ++depth; else ++discards;
+        }
+        else if (opcode == "resinfo_indexable(texture2d)(float,float,float,float)" || opcode == "resinfo" ||
+                 opcode == "ld_indexable(texture2d)(float,float,float,float)" || opcode == "ld")
+        {
+            if (!RegisterToken(args, token)) return bad("unexpected texture read");
+            if (opcode.starts_with("resinfo")) ++queries;
+        }
+        else if (opcode != "add" && opcode != "mov" && opcode != "movc" && opcode != "frc" && opcode != "mul" &&
+                 opcode != "mad" && opcode != "ftoi" && opcode != "dp3_sat" && opcode != "lt" && opcode != "ge")
+            return bad("unsupported prefix opcode");
+        const auto dot = args.find('.');
+        unsigned scratch;
+        if (dot == args.npos || !args.starts_with('r') || !Number(std::string_view(args).substr(1, dot - 1), scratch) ||
+            scratch < originalTemps || scratch >= originalTemps + scratchCount) return bad("prefix may only write or test its own scratch registers");
+        for (std::size_t at = 0; at + 1 < args.size(); ++at)
+            if ((args[at] == 't' || args[at] == 'r' || args[at] == 's' || args[at] == 'b' || args[at] == 'o' || args[at] == 'u') &&
+                (at == 0 || args[at - 1] == ' ' || args[at - 1] == ',') && args[at + 1] >= '0' && args[at + 1] <= '9')
+            {
+                const auto end = args.find_first_not_of("0123456789", at + 1);
+                unsigned index;
+                if (!Number(std::string_view(args).substr(at + 1, end == args.npos ? args.size() - at - 1 : end - at - 1), index) ||
+                    !((args[at] == 'r' && index >= originalTemps && index < originalTemps + scratchCount) || (args[at] == 't' && index == slot)))
+                    return bad("unexpected original register in the predicate");
+            }
+    }
+    return (!depth && queries && discards) || bad("expected a texture-qualified discard and balanced branches");
+}
+
 bool ExactVertexAssembly(const std::string& proposed, const std::string& actual, std::string& error)
 {
     auto expected = Instructions(proposed), result = Instructions(actual);
@@ -516,16 +713,20 @@ bool ExactVertexAssembly(const std::string& proposed, const std::string& actual,
             const auto at = line.rfind(".yyy");
             if (at != line.npos && at + 4 == line.size()) line.erase(at + 2);
         }
-    if (expected.size() == result.size())
-    {
-        bool same = true;
-        for (std::size_t i = 0; i < expected.size(); ++i)
-            if (!CanonicalLiterals(expected[i]) || !CanonicalLiterals(result[i]) || expected[i] != result[i])
-            { same = false; break; }
-        if (same) return true;
-    }
-    error = "Final VS executable differs from typed source opcode/register/mask/literal contract";
-    return false;
+    return CompareInstructions(expected, result, "Typed VS", error);
+}
+
+void CanonicalTexFxDimensions(std::vector<std::string>& expected, std::uint32_t originalTemps, bool outline)
+{
+    // Both pinned templates allocate `dim` as their first scratch. The vendor
+    // operand encoder sets each destination mask bit once, so .xyyy encodes
+    // the same two write bits as .xy. Source swizzles are separate operands.
+    static_assert(outline::Temps.front() == "dim" && diffuse::Temps.front() == "dim");
+    const auto op = "resinfo_indexable(texture2d)(float,float,float,float)r" + std::to_string(originalTemps);
+    const auto args = outline ? ",l(0),t70.xyyy" : ",l(0),t69.xyzw";
+    const auto supplied = op + ".xyyy" + args;
+    for (auto& instruction : expected)
+        if (instruction == supplied) instruction = op + ".xy" + args;
 }
 
 bool ExactOutlineAssembly(const std::string& proposed, const std::string& actual,
@@ -554,30 +755,15 @@ bool ExactOutlineAssembly(const std::string& proposed, const std::string& actual
     }
     if (prefixOperands != 1)
     { error = "Exact Outline source lacks its fixed numeric-prefix operand"; return false; }
-    if (expected.size() == result.size())
-    {
-        bool same = true;
-        for (std::size_t n = 0; n < expected.size(); ++n)
-            if (!CanonicalLiterals(expected[n]) || !CanonicalLiterals(result[n]) || expected[n] != result[n])
-            { same = false; break; }
-        if (same) return true;
-    }
-    error = "Final executable differs from the exact Outline instruction/operand contract; no inferred modifier/swizzle/opcode is accepted";
-    return false;
+    CanonicalTexFxDimensions(expected, originalTemps, true);
+    return CompareInstructions(expected, result, "Outline", error);
 }
-bool ExactDiffuseAssembly(const std::string& proposed, const std::string& actual, std::string& error)
+bool ExactDiffuseAssembly(const std::string& proposed, const std::string& actual,
+                          std::uint32_t originalTemps, std::string& error)
 {
     auto expected = Instructions(proposed), result = Instructions(actual);
-    if (expected.size() == result.size())
-    {
-        bool same = true;
-        for (std::size_t n = 0; n < expected.size(); ++n)
-            if (!CanonicalLiterals(expected[n]) || !CanonicalLiterals(result[n]) || expected[n] != result[n])
-            { same = false; break; }
-        if (same) return true;
-    }
-    error = "Final executable differs from exact Diffuse opcode/register/swizzle/literal contract";
-    return false;
+    CanonicalTexFxDimensions(expected, originalTemps, false);
+    return CompareInstructions(expected, result, "Diffuse", error);
 }
 bool DiffuseOriginalSlots(const CodeContract& baseline)
 {
@@ -643,7 +829,7 @@ std::size_t DeclarationBoundary(const std::string& text)
         if (comment != line.npos) line = Trim(std::string_view(line).substr(0, comment));
         if (!line.empty())
         {
-            if (!braces && line != "ps_5_0" && line != "vs_5_0" && line.compare(0, 4, "dcl_") != 0) break;
+            if (!braces && line != "ps_4_0" && line != "ps_5_0" && line != "vs_5_0" && line.compare(0, 4, "dcl_") != 0) break;
             for (char ch : line) { if (ch == '{') ++braces; else if (ch == '}') --braces; }
             if (braces < 0) return text.npos;
             if (!braces) boundary = end + 1;
@@ -736,16 +922,6 @@ std::shared_ptr<const ShaderRegexLibrary> ShaderRegexLibrary::Compile(std::share
     }
     catch (const std::exception& exception) { diagnostics.push_back({DiagnosticCode::Unsupported, {}, exception.what()}); return {}; }
 }
-bool Dx11PixelReplacement::ValidFor(ID3D11Device* device, ID3D11PixelShader* original, ShaderIdentity identity,
-                                    std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
-{
-    if (!source_ || !device || device_.Get() != device || !shader_ || !original || original_.Get() != original ||
-        !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX || !readCount_ || readCount_ > reads_.size() ||
-        source_->Model() != ShaderModel::PS50 || identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = source_->Original();
-    return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
-        captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX && identity.generation && identity.generation != UINT64_MAX;
-}
 struct ShaderRegexLibrary::Prepared
 {
     ShaderEntryLink link;
@@ -753,35 +929,23 @@ struct ShaderRegexLibrary::Prepared
     std::shared_ptr<const Dx11VertexReplacement> vertex;
     std::vector<Diagnostic> diagnostics;
 };
-PreparedPixelShader ShaderRegexLibrary::Prepare(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+PreparedPixelShader ShaderRegexLibrary::Prepare(ShaderSourceResult source, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11PixelShader* originalShader, std::uint64_t plan,
-    std::uint64_t lease) const
+    std::uint64_t lease, const ShaderSource* vertexProducer) const
 {
-    auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, false);
+    auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, false, vertexProducer);
     return {std::move(prepared.link), std::move(prepared.pixel), std::move(prepared.diagnostics)};
 }
-PreparedVertexShader ShaderRegexLibrary::PrepareVertex(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+PreparedVertexShader ShaderRegexLibrary::PrepareVertex(ShaderSourceResult source, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11VertexShader* originalShader, std::uint64_t plan,
     std::uint64_t lease) const
 {
-    auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, true);
+    auto prepared = PrepareStage(std::move(source), original, model, device, originalShader, plan, lease, true, nullptr);
     return {std::move(prepared.link), std::move(prepared.vertex), std::move(prepared.diagnostics)};
 }
-bool Dx11VertexReplacement::ValidFor(ID3D11Device* device, ID3D11VertexShader* original, ShaderIdentity identity,
-    std::uint64_t plan, std::uint64_t deviceGeneration) const noexcept
-{
-    if (!source_ || !device || device_.Get() != device || !shader_ || !original || original_.Get() != original ||
-        !plan || plan == UINT64_MAX || plan_ != plan || !lease_ || lease_ == UINT64_MAX || readCount_ != 1 ||
-        reads_[0].vector != 169 || reads_[0].components != 15 || source_->Model() != ShaderModel::VS50 ||
-        identity.knowledge != Knowledge::Known || identity.generation != deviceGeneration) return false;
-    const auto& captured = source_->Original();
-    return captured.knowledge == Knowledge::Known && captured.object == identity.object && captured.hash == identity.hash &&
-        captured.generation == identity.generation && identity.object && identity.object != UINT64_MAX &&
-        identity.generation && identity.generation != UINT64_MAX;
-}
-ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<const ShaderSource> source, ShaderIdentity original,
+ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(ShaderSourceResult receipt, ShaderIdentity original,
     ShaderModel model, ID3D11Device* device, ID3D11DeviceChild* originalShader, std::uint64_t planGeneration,
-    std::uint64_t replacementLease, bool vertexStage) const
+    std::uint64_t replacementLease, bool vertexStage, const ShaderSource* vertexProducer) const
 {
     Prepared result;
     const Target stage{vertexStage ? TargetKind::VertexShader : TargetKind::PixelShader, 0};
@@ -793,7 +957,10 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
     };
     const auto& plan = *impl_->plan;
     SourceLocation at;
-    const auto fail = [&](std::string error) { result.diagnostics.push_back({DiagnosticCode::Unsupported, at, std::move(error)}); };
+    const auto stageName = vertexStage ? "VS" : "PS";
+    const auto fail = [&](std::string error) {
+        result.diagnostics.push_back({DiagnosticCode::Unsupported, at, std::string(stageName) + ": " + std::move(error)});
+    };
     try
     {
         std::array<Id, GimiCachedMatches> matched{}; std::uint32_t count = 0;
@@ -806,28 +973,40 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             auto entry = LinkShaderEntry(plan, original, model, stage);
             result.link = std::move(entry.link); result.diagnostics = std::move(entry.diagnostics); return result;
         }
-        if (!source || model != (vertexStage ? ShaderModel::VS50 : ShaderModel::PS50) || source->Model() != model || !originalShader || !device ||
-            source->Original().object != original.object || source->Original().hash != original.hash ||
-            source->Original().generation != original.generation || !planGeneration || planGeneration == UINT64_MAX ||
-            !replacementLease || replacementLease == UINT64_MAX)
-        { fail("Required authentic stage-specific 5.0 source/lease/generation unavailable; no Pattern inferred"); return result; }
+        const auto& source = receipt.source;
+        const auto failure = CheckShaderReceipt(source.get(), original, model, vertexStage,
+            originalShader && device, planGeneration, replacementLease);
+        if (failure != ShaderReceiptFailure::None)
+        {
+            fail(std::string("Authentic shader receipt rejected: ") + ShaderReceiptFailureName(failure) +
+                "; sourceStatus=" + ShaderSourceStatusName(receipt.status) + "; no Pattern inferred");
+            return result;
+        }
         Microsoft::WRL::ComPtr<ID3D11Device> actualDevice; originalShader->GetDevice(&actualDevice);
         if (actualDevice.Get() != device) { fail("Original shader does not belong to the preparing device"); return result; }
         std::string text, error;
         if (!dxbc::Disassemble(source->Bytes(), text, error)) { fail(error); return result; }
         const auto originalText = text;
         CodeContract baseline;
-        if (!DescribeCode(text, false, baseline, error, false, false, vertexStage)) { fail(error); return result; }
+        const bool cameraOnly = !vertexStage && std::all_of(plan.ShaderRegexGroups().begin(), plan.ShaderRegexGroups().end(),
+            [&](const auto& group) { return !group.RequiresBytecode() || group.cameraFade ||
+                std::find(group.models.begin(), group.models.end(), model) == group.models.end(); });
+        if (!cameraOnly && !DescribeCode(text, false, baseline, error, false, false, vertexStage)) { fail(error); return result; }
         Context context(pcre2_match_context_create(nullptr));
         if (!context) { fail("PCRE2 match context allocation failed"); return result; }
         pcre2_set_match_limit(context.get(), 500000);
         pcre2_set_depth_limit(context.get(), 256);
         pcre2_set_heap_limit(context.get(), 16384); // KiB, one preparation operation
         bool changed = false, exactOutline = false, exactDiffuse = false;
+        Id coverage = InvalidId;
+        Id cameraProgram = InvalidId;
+        unsigned coverageTemps = 0;
         SourceLocation changedAt;
         for (const auto& group : plan.ShaderRegexGroups())
         {
             if (!group.RequiresBytecode() || std::find(group.models.begin(), group.models.end(), model) == group.models.end()) continue;
+            const bool diffuseGroup = !vertexStage && diffuse::ExactTemplate(group);
+            if (diffuseGroup && !diffuse::MayMatch(text)) continue;
             at = group.source;
             auto candidate = text; bool groupMatched = true, groupPatched = false, groupReplacementMatched = false;
             // Temp allocation must use the current text, including earlier
@@ -873,13 +1052,21 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
                 { fail("Pattern.Replace matched but produced no changed shader code; no consumer is published"); return result; }
                 if (candidate != text)
                 {
+                    if ((group.cameraFade && changed) || cameraProgram != InvalidId)
+                    { fail("APMI camera fade cannot compose with another shader rewrite"); return result; }
+                    if (group.cameraFade) cameraProgram = group.program;
+                    if ((group.coverageTexture != InvalidId && changed) || coverage != InvalidId)
+                    { fail("A texture-coverage predicate cannot compose with another bytecode transformation"); return result; }
                     if (vertexStage)
                     {
                         CodeContract typed;
+                        auto executable = candidate;
                         if (!DescribeCode(candidate, true, typed, error, false, false, true, &baseline) ||
-                            typed.declarations != baseline.declarations || typed.temps < baseline.temps ||
-                            !TypedVertexRewrite(originalText, candidate, baseline, typed, error))
+                            typed.declarations != baseline.declarations || typed.temps < baseline.temps)
                         { fail(error.empty() ? "VS rewrite changes original declarations/signature" : error); return result; }
+                        SpecializeNullGuards(executable, typed);
+                        if (!TypedVertexRewrite(originalText, executable, baseline, typed, error))
+                        { fail(error); return result; }
                         for (unsigned slot = 0; slot < typed.rewriteConstantBytes.size(); ++slot)
                             if (typed.rewriteConstantBytes[slot] > requiredRanges[slot])
                             {
@@ -897,7 +1084,6 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
                                 }
                     }
                     const bool outlineGroup = !vertexStage && outline::ExactTemplate(group);
-                    const bool diffuseGroup = !vertexStage && diffuse::ExactTemplate(group);
                     if (((outlineGroup || diffuseGroup) && changed) || ((exactOutline || exactDiffuse) && !outlineGroup && !diffuseGroup))
                     { fail("Exact Outline/Diffuse cannot be composed with another bytecode transformation"); return result; }
                     if (outlineGroup)
@@ -911,6 +1097,8 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
                     if (diffuseGroup && !DiffuseOriginalSlots(baseline))
                     { fail("Original shader occupies reserved Diffuse t69/t72/o6 interface"); return result; }
                     changed = true; exactOutline = outlineGroup; exactDiffuse = diffuseGroup; changedAt = at;
+                    coverage = group.coverageTexture;
+                    if (coverage != InvalidId) coverageTemps = static_cast<unsigned>(group.temps.size());
                 }
             }
             if (count == matched.size()) { fail("Pattern match-link capacity exceeded"); return result; }
@@ -921,6 +1109,66 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
         if (!entry) { result.diagnostics = std::move(entry.diagnostics); return result; }
         if (changed && text == originalText)
         { fail("Matched transformations cancel to the original shader; no replacement consumer is published"); return result; }
+        if (changed && cameraProgram != InvalidId)
+        {
+            at = changedAt;
+            std::vector<std::uint8_t> bytes;
+            std::string actual;
+            const auto version = model == ShaderModel::PS40 ? 0x40u : model == ShaderModel::PS41 ? 0x41u : 0x50u;
+            Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
+            Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
+            auto replacement = std::make_shared<Dx11PixelReplacement>();
+            if (!dxbc::AssemblePreservingSignatures(text, source->Bytes(), bytes, error) || !dxbc::Disassemble(bytes, actual, error))
+            { fail(error); return result; }
+            if (!dxbc::CameraFadeOnlyChange(source->Bytes(), bytes))
+            { fail("APMI camera fade altered DXBC outside the matched block"); return result; }
+            const auto expectedLines = Lines(text), actualLines = Lines(actual);
+            if (!std::equal(expectedLines.begin(), expectedLines.end(), actualLines.begin(), actualLines.end(),
+                [](const auto& expected, const auto& observed) {
+                    return expected == observed || (expected.starts_with("mov r") && expected.ends_with(", l(0.000000)") &&
+                        observed == expected.substr(0, expected.size() - std::string_view{"0.000000)"}.size()) + "0)");
+                }))
+            { fail("Assembled APMI camera fade differs from the matched replacement"); return result; }
+            if (dxbc::InspectLinkage(bytes.data(), bytes.size(), version) != dxbc::Linkage::Static)
+            { fail("APMI camera fade has no static pixel stage linkage"); return result; }
+            if (FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) ||
+                !MatchesOriginalShaderSignature(*source, *reflection.Get()) || FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))) ||
+                FAILED(device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_)))
+            { fail("APMI camera fade lacks a matching device shader or pixel signature"); return result; }
+            replacement->device_ = device; replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get());
+            replacement->sourceIdentity_ = original; replacement->sourceModel_ = model; replacement->cameraFadeProgram_ = cameraProgram;
+            replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
+            result.pixel = std::move(replacement); result.link = std::move(entry.link); return result;
+        }
+        if (changed && coverage != InvalidId)
+        {
+            at = changedAt;
+            std::vector<PixelInputUse> uses;
+            ShaderSignature signature;
+            if (!DescribeCoverage(originalText, text, coverage, baseline.temps, coverageTemps, uses, error)) { fail(error); return result; }
+            if (!PreparePixelCoverageSignature(*source, vertexProducer, uses, signature))
+            { fail("Coverage predicate requires actual matching VS output components"); return result; }
+            std::vector<std::uint8_t> bytes;
+            if (!dxbc::AssemblePixelCoverage(text, source->Bytes(), signature, bytes, error)) { fail(error); return result; }
+            std::string actual;
+            std::vector<PixelInputUse> actualUses;
+            if (!dxbc::Disassemble(bytes, actual, error) || !DescribeCoverage(originalText, actual, coverage, baseline.temps, coverageTemps, actualUses, error) ||
+                !CompareInstructions(Instructions(text), Instructions(actual), "Coverage", error)) { fail(error); return result; }
+            Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
+            Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
+            auto replacement = std::make_shared<Dx11PixelReplacement>();
+            if (dxbc::InspectLinkage(bytes.data(), bytes.size(), model == ShaderModel::PS40 ? 0x40u : 0x50u) != dxbc::Linkage::Static ||
+                FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) ||
+                !MatchesShaderSignature(model, signature, *reflection.Get()) ||
+                FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))) ||
+                FAILED(device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_)))
+            { fail("Coverage predicate has no verified PS executable and stage linkage"); return result; }
+            replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get()); replacement->device_ = device;
+            replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
+            replacement->plan_ = planGeneration; replacement->lease_ = replacementLease; replacement->coverageTexture_ = coverage;
+            result.pixel = std::move(replacement); result.link = std::move(entry.link);
+            return result;
+        }
         if (changed)
         {
             at = changedAt;
@@ -928,6 +1176,7 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             if (!DescribeCode(text, true, proposed, error, exactOutline, exactDiffuse, vertexStage, vertexStage ? &baseline : nullptr) || proposed.declarations != baseline.declarations ||
                 proposed.temps < baseline.temps || ((exactOutline || exactDiffuse) && proposed.temps != baseline.temps + (exactOutline ? outline::Temps.size() : diffuse::Temps.size())))
             { fail(error.empty() ? "Patch changes original input/output/resource declarations; MRT/new resource ABI is unsupported" : error); return result; }
+            const auto nullGuards = vertexStage ? SpecializeNullGuards(text, proposed) : 0;
             if (vertexStage ? !TypedVertexRewrite(originalText, text, baseline, proposed, error) :
                 (!exactOutline && !exactDiffuse && !ExactOutputConsumer(originalText, text, *source, baseline, proposed, error)))
             { fail(error); return result; }
@@ -946,23 +1195,28 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
             if (vertexStage ? (!ExactVertexAssembly(text, actualText, error) ||
                 !TypedVertexRewrite(originalText, actualText, baseline, actual, error)) :
                 exactOutline ? !ExactOutlineAssembly(text, actualText, baseline.temps, error) : exactDiffuse ?
-                !ExactDiffuseAssembly(text, actualText, error) : !ExactOutputConsumer(originalText, actualText, *source, baseline, actual, error))
+                !ExactDiffuseAssembly(text, actualText, baseline.temps, error) : !ExactOutputConsumer(originalText, actualText, *source, baseline, actual, error))
             { fail(error); return result; }
             Microsoft::WRL::ComPtr<ID3D11ShaderReflection> reflection;
-            if (FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) || !(exactDiffuse ? MatchesPixelTarget6Signature(target6, *reflection.Get()) : MatchesOriginalShaderSignature(*source, *reflection.Get())))
+            if (dxbc::InspectLinkage(bytes.data(), bytes.size(), vertexStage ? 0x10050u : 0x50u) != dxbc::Linkage::Static ||
+                FAILED(D3DReflect(bytes.data(), bytes.size(), IID_PPV_ARGS(&reflection))) || !reflection ||
+                !(exactDiffuse ? MatchesPixelTarget6Signature(target6, *reflection.Get()) : MatchesOriginalShaderSignature(*source, *reflection.Get())))
             { fail("Final DXBC real signature differs from the exact original or requested Target6 contract"); return result; }
             if (vertexStage)
             {
                 auto replacement = std::make_shared<Dx11VertexReplacement>();
-                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&replacement->original_))))
+                Microsoft::WRL::ComPtr<ID3D11VertexShader> originalVertex;
+                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalVertex))))
                 { fail("Authentic original VS interface unavailable"); return result; }
                 const auto hr = device->CreateVertexShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_);
                 if (FAILED(hr) || !replacement->shader_)
                 { fail("Authentic device CreateVertexShader failed HRESULT=" + std::to_string(static_cast<std::uint32_t>(hr))); return result; }
-                replacement->source_ = std::move(source); replacement->device_ = device;
+                replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalVertex.Get()); replacement->device_ = device;
+                replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
                 replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
                 replacement->reads_ = actual.reads; replacement->readCount_ = actual.readCount;
                 replacement->addedConstantBytes_ = actual.addedConstantBytes;
+                replacement->nullGuards_ = nullGuards;
                 replacement->requiredConstantBytes_ = actual.rewriteConstantBytes;
                 for (unsigned slot = 0; slot < actual.addedConstantBytes.size(); ++slot)
                     replacement->requiredConstantBytes_[slot] = (std::max)(replacement->requiredConstantBytes_[slot],
@@ -979,9 +1233,11 @@ ShaderRegexLibrary::Prepared ShaderRegexLibrary::PrepareStage(std::shared_ptr<co
                 const auto hr = device->CreatePixelShader(bytes.data(), bytes.size(), nullptr, &replacement->shader_);
                 if (FAILED(hr) || !replacement->shader_)
                 { fail("Authentic device CreatePixelShader failed HRESULT=" + std::to_string(static_cast<std::uint32_t>(hr))); return result; }
-                replacement->source_ = std::move(source); replacement->device_ = device;
-                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&replacement->original_))))
+                Microsoft::WRL::ComPtr<ID3D11PixelShader> originalPixel;
+                if (FAILED(originalShader->QueryInterface(IID_PPV_ARGS(&originalPixel))))
                 { fail("Authentic original PS interface unavailable"); return result; }
+                replacement->originalAddress_ = reinterpret_cast<std::uintptr_t>(originalPixel.Get()); replacement->device_ = device;
+                replacement->sourceIdentity_ = source->Original(); replacement->sourceModel_ = source->Model();
                 replacement->plan_ = planGeneration; replacement->lease_ = replacementLease;
                 replacement->reads_ = actual.reads; replacement->readCount_ = actual.readCount;
                 replacement->outlineResources_ = exactOutline; replacement->diffuseResources_ = exactDiffuse;

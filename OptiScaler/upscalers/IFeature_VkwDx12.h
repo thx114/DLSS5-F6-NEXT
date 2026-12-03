@@ -145,13 +145,13 @@ class IFeature_VkwDx12 : public virtual IFeature_Vk
 
     // vk w/dx12 can't be wrapped by the IFeature_Vk, needs its own Init and Evaluate
     bool InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter* InParameters) final { return false; };
-    bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) final { return false; };
+    FeatureEvaluation EvaluateInternal(VkCommandBuffer, NVSDK_NGX_Parameter*) final { return FeatureEvaluation::Failed; }
 
   public:
     bool Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevice InDevice, VkCommandBuffer InCmdList,
               PFN_vkGetInstanceProcAddr InGIPA, PFN_vkGetDeviceProcAddr InGDPA, NVSDK_NGX_Parameter* InParameters);
 
-    bool Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters);
+    FeatureEvaluation Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) final;
 
     API Api() const override { return API::DX12; }
     bool IsWithDx12() override { return true; }

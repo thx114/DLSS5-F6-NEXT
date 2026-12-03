@@ -82,6 +82,13 @@ inline bool Complete(const Uses& uses)
 {
     return std::all_of(uses.begin(), uses.end(), [](const Use& use) { return use && use->Complete(); });
 }
+inline bool ExclusiveRecording(const Uses& outstanding, const Use& recording)
+{
+    return recording && !recording->closed && !recording->submitted && !recording->quarantined &&
+        std::all_of(outstanding.begin(), outstanding.end(), [&](const Use& other) {
+            return other && (other == recording || other->Complete());
+        });
+}
 inline bool Retain(const Use& use, std::initializer_list<IUnknown*> objects)
 {
     if (!use || use->quarantined || use->closed) return false;

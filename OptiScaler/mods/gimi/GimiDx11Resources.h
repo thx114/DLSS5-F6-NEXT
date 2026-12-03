@@ -1,14 +1,21 @@
 #pragma once
 
+#include "GimiDxbcLinkage.h"
 #include "GimiResources.h"
 #include "GimiDrawCache.h"
+#include "GimiSkinningContract.h"
+#include <bit>
 #include <d3d11_1.h>
 #include <d3d11shader.h>
+#include <wrl/client.h>
 
 namespace gimi
 {
-// Runtime-created game leases own their real COM resources/views. Implementors
-// are created outside the hook, not wrappers allocated by ResolveGame per draw.
+static_assert(dxbc::PixelBindings::ResourceSlots == D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+static_assert(dxbc::PixelBindings::SamplerSlots == D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT);
+
+// Game metadata may outlive an invocation. Borrowed D3D operands also need
+// explicit COM owners when the metadata is attached to the object itself.
 class Dx11GameLease
 {
 public:
@@ -29,6 +36,47 @@ struct Dx11OutputBinding
     OutputViewMetadata view;
 };
 class Dx11OwnedTextureLease;
+struct Dx11PackageStream
+{
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    UINT byteWidth = 0;
+};
+inline constexpr unsigned DispatchHistoryVertexSlot = 3;
+struct Dx11ApmiLayoutSlots
+{
+    std::array<UINT, GimiVertexSlots> strides{};
+    unsigned bound = 0;
+    ApmiInheritedColor color;
+    unsigned ReplacementOnlyHistory() const noexcept
+    { return strides[DispatchHistoryVertexSlot] ? 0u : 1u << DispatchHistoryVertexSlot; }
+};
+inline Dx11ApmiLayoutSlots ReadDx11ApmiLayout(ID3D11DeviceContext& context, unsigned used) noexcept
+{
+    Dx11ApmiLayoutSlots slots;
+    used &= (1u << GimiVertexSlots) - 1;
+    if (!used) return slots;
+    std::array<ID3D11Buffer*, GimiVertexSlots> buffers{};
+    const UINT count = std::bit_width(used);
+    std::array<UINT, GimiVertexSlots> offsets{};
+    context.IAGetVertexBuffers(0, count, buffers.data(), slots.strides.data(), offsets.data());
+    if ((used & (1u << ApmiColorSlot)) && !slots.strides[ApmiColorSlot])
+        slots.color = {buffers[ApmiColorSlot] ? ApmiColorSource::Bound : ApmiColorSource::Null, offsets[ApmiColorSlot]};
+    for (UINT slot = 0; slot < count; ++slot)
+    {
+        if (buffers[slot] && (used & (1u << slot))) slots.bound |= 1u << slot;
+        else slots.strides[slot] = 0;
+        if (buffers[slot]) buffers[slot]->Release();
+    }
+    return slots;
+}
+struct Dx11ApmiVertexLease
+{
+    std::shared_ptr<const Dx11ApmiCopyTarget> owner;
+    Id resource = InvalidId, output = InvalidId;
+    std::uint64_t frame = 0;
+    bool previous = false;
+    std::uint64_t resourceGap = 0;
+};
 struct Dx11RetainedBinding
 {
     Dx11LeaseView value;
@@ -40,6 +88,19 @@ struct Dx11RetainedBinding
     std::shared_ptr<Dx11OwnedTextureLease> ownedTexture;
     bool textureWritten = false; // packet-local real producer; published only on full submit
     Dx11OutputBinding output; // RTV/DSV alias: ownership only, never stableReadOnly/SRV
+    Microsoft::WRL::ComPtr<ID3D11Resource> nativeResource;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nativeView;
+    // Bound of the latest observed SO write sequence, not the allocation or
+    // proof that a variable-output GS emitted every vertex inside it.
+    std::uint64_t streamWriteBegin = 0, streamWriteEnd = 0;
+    UINT dispatchWriteEnd = 0;
+    // Nonzero only for the actual previous-frame IA binding admitted with this current pose.
+    std::uint64_t dispatchHistoryPrimary = 0;
+    std::shared_ptr<const Dx11PackageStream> packageStream, dispatchStream;
+    std::uint64_t packageWriteBegin = 0, packageWriteEnd = 0;
+    Dx11ApmiVertexLease apmiVertex;
+    const Dx11PackageStream* PackageVertexStream() const noexcept
+    { return dispatchStream ? dispatchStream.get() : packageStream.get(); }
 };
 
 // Own the creation-time qualified input layout and shader COM objects together
@@ -54,7 +115,7 @@ public:
 };
 // Creation-reflected original VS contract. Never authorizes replacement shader
 // ABI or content identity; these slots are preserved, not exposed to commands.
-enum class Dx11VertexReadKind : std::uint8_t { None, TypedBuffer, StructuredBuffer, Texture2D };
+enum class Dx11VertexReadKind : std::uint8_t { None, TypedBuffer, StructuredBuffer, Texture2D, TextureBuffer };
 struct Dx11VertexReadShape
 {
     Dx11VertexReadKind kind = Dx11VertexReadKind::None;
@@ -82,22 +143,8 @@ struct Dx11VertexReadLease
     D3D11_TEXTURE2D_DESC textureDesc{};
     std::uint64_t object = 0, generation = 0;
     bool gpuOrdered = false;
-};
-// Original PS resource interface, reflected at shader creation. A command may
-// bind a DDS only to a compatible actually-declared read slot at a raster.
-// This is not a replacement ABI, a texture-name classifier, or a sampler map.
-struct Dx11PixelReadShape
-{
-    bool declared = false;
-    D3D_SHADER_INPUT_TYPE type = D3D_SIT_TEXTURE;
-    D3D_SRV_DIMENSION dimension = D3D_SRV_DIMENSION_UNKNOWN;
-    D3D_RESOURCE_RETURN_TYPE returns = D3D_RETURN_TYPE_MIXED;
-};
-struct Dx11PixelInputs
-{
-    bool qualified = false;
-    std::array<Dx11PixelReadShape, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> resources{};
-    std::uint32_t samplers = 0, comparisonSamplers = 0;
+    Microsoft::WRL::ComPtr<ID3D11Resource> nativeResource;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> nativeView;
 };
 struct Dx11PipelineBinding
 {
@@ -123,7 +170,7 @@ struct Dx11PipelineBinding
     // retaining source/original/replacement/device through real GPU retirement.
     std::shared_ptr<const Dx11PixelReplacement> pixelReplacement;
     std::shared_ptr<const Dx11VertexReplacement> vertexReplacement;
-    const Dx11PixelInputs* pixelInputs = nullptr; // original creation contract, retained by owner
+    const dxbc::PixelBindings* pixelInputs = nullptr; // executable declarations from the original creation bytes
 };
 
 inline bool OutputSubresources(const D3D11_TEXTURE2D_DESC& t, OutputViewMetadata& o) noexcept
@@ -208,10 +255,17 @@ inline bool DepthCopyShape(const Dx11OutputBinding& source, D3D11_TEXTURE2D_DESC
     }
     return true;
 }
-// Shapes are prepared only at serial Present. A free pool slot has no packet/
-// alias owner; a descriptor alias can persist without initialized pixel data.
-// Real packet fences release readers; quarantine retains every affected owner.
+// A new slot owner requires retirement of all existing packet/alias owners.
+// Repeated writes to the same destination use immediate-context ordering;
+// real fences still release owners, and quarantine still retains them.
 enum class OwnedTexturePurpose : std::uint8_t { DepthCopy, OutputDescription };
+inline bool TextureDescriptor(const D3D11_TEXTURE2D_DESC& left, const D3D11_TEXTURE2D_DESC& right) noexcept
+{
+    return left.Width == right.Width && left.Height == right.Height && left.MipLevels == right.MipLevels &&
+        left.ArraySize == right.ArraySize && left.Format == right.Format && left.SampleDesc.Count == right.SampleDesc.Count &&
+        left.SampleDesc.Quality == right.SampleDesc.Quality && left.Usage == right.Usage && left.BindFlags == right.BindFlags &&
+        left.CPUAccessFlags == right.CPUAccessFlags && left.MiscFlags == right.MiscFlags;
+}
 struct PrivateTextureShape
 {
     D3D11_TEXTURE2D_DESC texture{};
@@ -219,6 +273,17 @@ struct PrivateTextureShape
     D3D11_RENDER_TARGET_VIEW_DESC rtv{};
     D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
     UINT texelBytes = 0;
+
+    bool operator==(const PrivateTextureShape& other) const noexcept
+    {
+        return TextureDescriptor(texture, other.texture) && texelBytes == other.texelBytes &&
+            srv.Format == other.srv.Format && srv.ViewDimension == other.srv.ViewDimension &&
+            srv.Texture2D.MostDetailedMip == other.srv.Texture2D.MostDetailedMip && srv.Texture2D.MipLevels == other.srv.Texture2D.MipLevels &&
+            rtv.Format == other.rtv.Format && rtv.ViewDimension == other.rtv.ViewDimension &&
+            (rtv.Format == DXGI_FORMAT_UNKNOWN || rtv.Texture2D.MipSlice == other.rtv.Texture2D.MipSlice) &&
+            dsv.Format == other.dsv.Format && dsv.ViewDimension == other.dsv.ViewDimension && dsv.Flags == other.dsv.Flags &&
+            (dsv.Format == DXGI_FORMAT_UNKNOWN || dsv.Texture2D.MipSlice == other.dsv.Texture2D.MipSlice);
+    }
 };
 // Same single-mip/slice/sample ABI as the existing float Texture2D reader.
 // The resource family becomes typeless (XXMI MakeTypeless), the actual source
@@ -284,7 +349,7 @@ inline bool DescribePrivateTexture(const Dx11OutputBinding& source, OwnedTexture
 class Dx11OwnedTextureLease final : public Dx11GameLease
 {
 public:
-    Dx11OutputBinding source;
+    PrivateTextureShape shape;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
@@ -296,19 +361,33 @@ public:
     Id alias = InvalidId; // destination identity; Fakeo1 and Fakeo6 must never share storage
     std::uint64_t bytes = 0;
     bool ordered = false; // initialized by real Copy/Clear, not descriptor creation
+
+    bool SupportsOverlayInput(unsigned input) const noexcept
+    {
+        if (input == 2) return purpose == OwnedTexturePurpose::DepthCopy;
+        return purpose == OwnedTexturePurpose::OutputDescription && (input < 2 ? bool(rtv) : input == 3 && bool(dsv));
+    }
 };
+inline bool MatchesOutputDescription(const Dx11OwnedTextureLease& target, const Dx11OutputBinding& source, Id alias) noexcept
+{
+    PrivateTextureShape requested;
+    return target.purpose == OwnedTexturePurpose::OutputDescription && target.alias == alias &&
+        target.texture.Get() != source.texture && DescribePrivateTexture(source, target.purpose, requested) && target.shape == requested;
+}
+inline bool MatchesDepthCopy(const Dx11OwnedTextureLease& target, const Dx11OutputBinding& source, Id alias) noexcept
+{
+    PrivateTextureShape requested;
+    return target.purpose == OwnedTexturePurpose::DepthCopy && target.alias == alias &&
+        target.texture.Get() != source.texture && DescribePrivateTexture(source, target.purpose, requested) && target.shape == requested;
+}
 // Validate the owned resource AND every cached view, independently of game
 // metadata. Shared by raster and native POST preflight; no GPU side effects.
 inline bool ValidatePrivateTexture(const Dx11OwnedTextureLease& target, ID3D11Device* device) noexcept
 {
-    PrivateTextureShape shape;
-    if (!target.texture || !target.srv || !DescribePrivateTexture(target.source, target.purpose, shape)) return false;
+    const auto& shape = target.shape;
+    if (!target.texture || !target.srv) return false;
     D3D11_TEXTURE2D_DESC desc{}; target.texture->GetDesc(&desc);
-    const auto& e = shape.texture;
-    if (desc.Width != e.Width || desc.Height != e.Height || desc.MipLevels != e.MipLevels || desc.ArraySize != e.ArraySize ||
-        desc.Format != e.Format || desc.SampleDesc.Count != e.SampleDesc.Count || desc.SampleDesc.Quality != e.SampleDesc.Quality ||
-        desc.Usage != e.Usage || desc.BindFlags != e.BindFlags || desc.CPUAccessFlags != e.CPUAccessFlags || desc.MiscFlags != e.MiscFlags)
-        return false;
+    if (!TextureDescriptor(desc, shape.texture)) return false;
     Microsoft::WRL::ComPtr<ID3D11Device> actualDevice; target.texture->GetDevice(&actualDevice);
     if (actualDevice.Get() != device) return false;
     Microsoft::WRL::ComPtr<ID3D11Resource> resource;
@@ -348,12 +427,26 @@ inline void ClearPrivateTexture(ID3D11DeviceContext* context, const Dx11OwnedTex
 {
     // Caller preflighted the complete tape and reserved its actual GPU owner.
     if (target.rtv) { const FLOAT zero[4]{}; context->ClearRenderTargetView(target.rtv.Get(), zero); }
-    else context->ClearDepthStencilView(target.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+    else
+    {
+        const auto format = static_cast<DXGI_FORMAT>(target.outputBinding.format);
+        const bool stencil = format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        context->ClearDepthStencilView(target.dsv.Get(), stencil ? D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL : D3D11_CLEAR_DEPTH, 0.0f, 0);
+    }
+}
+
+inline bool ReadDx11RasterConstant(ID3D11DeviceContext* context, Target target,
+                                  Microsoft::WRL::ComPtr<ID3D11Buffer>& buffer) noexcept
+{
+    if (!context || !IsRasterConstant(target) || target.index >= ConstantBufferSlots) return false;
+    if (target.kind == TargetKind::VertexConstant) context->VSGetConstantBuffers(target.index, 1, buffer.ReleaseAndGetAddressOf());
+    else context->PSGetConstantBuffers(target.index, 1, buffer.ReleaseAndGetAddressOf());
+    return true;
 }
 
 // Adapter over R495 + the existing serial runtime's retained game registry.
-// No registry/hash/decoder is implemented here. Every callback is bounded,
-// noexcept, allocation/IO/upload/readback-free, with no GPU side effects.
+// No registry/hash/decoder is implemented here. Callbacks are bounded and
+// noexcept, with no file IO, upload, readback or GPU side effects.
 class Dx11ResourceProvider
 {
 public:
@@ -369,6 +462,14 @@ public:
                                   Dx11VertexReadLease&) const noexcept = 0;
     virtual bool RetainStreamOutput(Dx11StreamOutputBinding&) const noexcept { return false; }
     virtual bool CurrentBinding(Target target, Binding& out) const noexcept = 0;
+    virtual bool CurrentMetadataBinding(Target target, Binding& out) const noexcept { return CurrentBinding(target,out); }
+    virtual bool CurrentConstantIdentity(Target, std::uint64_t&) const noexcept { return false; }
+    virtual bool CurrentCheckBinding(Target target, Binding& out, bool& noCandidates) const noexcept
+    { noCandidates = false; return CurrentMetadataBinding(target, out); }
+    virtual bool DescribeProperty(Target, Binding, ResourceProperty, float&) const noexcept { return false; }
+    virtual bool ReadBufferScalar(Binding, Id, float&) noexcept { return false; }
+    virtual bool PrepareBufferClear(Binding, Dx11LeaseView&) const noexcept { return false; }
+    virtual std::shared_ptr<class Dx11BufferCompute> BufferComputeOwner() const noexcept { return {}; }
     // Called only if the static resource set did not resolve this exact key.
     // Must supply R495 identity, an owning game lease and current read-only
     // stability. A stale generation/descriptor/view must return false.
@@ -383,16 +484,21 @@ public:
     virtual bool DescribeGameIndex(Binding, Dx11RetainedBinding&) const noexcept { return false; }
     virtual bool DescribeGameOutput(Target, Binding, Dx11OutputBinding&) const noexcept { return false; }
     virtual bool ResolveOutputOperand(Binding, Dx11OutputBinding&) const noexcept { return false; }
-    virtual bool AcquireDepthCopy(const Dx11OutputBinding&, Dx11RetainedBinding&) const noexcept { return false; }
-    virtual bool AcquireOutputDescription(const Dx11OutputBinding&, Id, Dx11RetainedBinding&) const noexcept { return false; }
+    virtual bool AcquireDepthCopy(const Dx11OutputBinding&, Id, Dx11RetainedBinding&) noexcept { return false; }
+    virtual bool AcquireOutputDescription(const Dx11OutputBinding&, Id, Dx11RetainedBinding&) noexcept { return false; }
     // Descriptor ownership only. The caller must separately prove initialization
     // at the exact reader position or preflight a real private-target clear.
     virtual bool ResolvePrivateTexture(Binding, Dx11RetainedBinding&) const noexcept { return false; }
-    // Return an EXACT previously compiled/cached R495 IndexWindow. Never scan
-    // CPU indices or hash bytes here. A range not prepared off-draw is unknown.
+    // Return an exact window from the immutable block table or game cache.
+    // Never scan a whole game index range or hash its bytes on this path.
     virtual bool Indices(const Dx11LeaseView& index, DXGI_FORMAT format,
                          std::uint32_t offset, std::uint32_t first,
                          std::uint32_t count, IndexWindow& out) const noexcept = 0;
+    // An original VS constant binding kept in place by a replacement raster.
+    // Unlike a new reader, it may register a previously unseen pure CB for
+    // write observation after the caller checks the actual device and range.
+    virtual bool RetainRasterConstant(ID3D11Buffer* buffer, Dx11VertexReadLease& out) const noexcept
+    { return RetainVertexRead(buffer, nullptr, out); }
 };
 
 struct Dx11AliasChange

@@ -1,5 +1,8 @@
-﻿#include <runtime/ComIdentity.h>
-#include "pch.h"
+﻿#include "pch.h"
+#include <runtime/ComIdentity.h>
+#ifdef F6_HOSTED_NEO
+#include <integration/neo/HostedFrontend.h>
+#endif
 #include <runtime/ModuleLifetime.h>
 #include <runtime/SourcePresent.h>
 #include <framegen/FinalOutputEndpoint.h>
@@ -8,12 +11,16 @@
 #include <hooks/FG_Hooks.h>
 #include <hooks/Streamline_Hooks.h>
 #include <runtime/HookCpuTiming.h>
+#include <runtime/PipelineTiming.h>
+#include <runtime/ZzzSourceCpuTimeline.h>
+#include <runtime/DeferredDestroy.h>
 #include "wrapped_swapchain.h"
 #include "ProviderOutputQueue.h"
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNrCurrentOutputCapture.h>
 #include <hooks/DxgiSwapchainSizing.h>
 #include <mods/gimi/GimiRuntime.h>
+#include <mods/zzmi/ZzmiDx12.h>
 #include <resource_tracking/GenericDepth_Dx11.h>
 
 #include <Util.h>
@@ -29,6 +36,7 @@
 
 #include <menu/menu_overlay_dx.h>
 #include <menu/menu_overlay_base.h>
+#include <menu/PresentQueue.h>
 #include <native/NativeDriverDx12.h>
 #include <native/OpticalFgNrPolicy.h>
 #include <native/NativeLowLatency.h>
@@ -589,6 +597,7 @@ void ObserveProxySource(IDXGISwapChain* chain, unsigned syncInterval, unsigned f
 
 static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
+                            native::lowlatency::SourceReflexPresent& sourceReflex, const void* sourceSwapchain,
                             framegen::final_output::Endpoint* finalOutput = nullptr,
                             bool providerOutput = false,
                             bool starRailProviderOutput = false,
@@ -649,6 +658,12 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     // wrapper/FGPresent owns feature clocks, GPU timers and source consumers.
     const bool sourcePresent = willPresent && !providerOutput;
     SourcePresent::Scope sourceOwner(sourcePresent);
+    const auto& sourceState = State::Instance();
+    SourcePresent::HookTimingScope hookTimingOwner(sourceOwner.Owns() &&
+        sourceState.swapchainInteropApi == SwapchainInteropApi::None &&
+        SourcePresent::IsMainDxgiChain(sourceState.currentSwapchain, sourceSwapchain, pSwapChain) &&
+        !VkPresentBridge::OutputActive());
+    if (hookTimingOwner.Owns()) SourcePresent::PublishHookTiming();
     // Diagnostic-only cadence, independent of native frame ownership; exclude TEST calls.
     static std::atomic<std::uint64_t> routinePresentLogFrames { 0 };
     const bool logRoutinePresent = willPresent &&
@@ -659,35 +674,28 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     if (sourcePresent)
         SourcePresent::ObserveState(pSwapChain, SyncInterval, Flags, logRoutinePresent);
 
-    ID3D11Device* device = nullptr;
-    ID3D12Device* device12 = nullptr;
-    ID3D12CommandQueue* cq = nullptr;
+    ComPtr<ID3D11Device> deviceOwner;
+    ComPtr<ID3D12Device> device12Owner;
+    if (pDevice)
+        pDevice->QueryInterface(IID_PPV_ARGS(&deviceOwner));
+    const auto queueOwner = deviceOwner ? ComPtr<ID3D12CommandQueue>{} : MenuPresent::ResolveQueue(pDevice);
+    auto* const device = deviceOwner.Get();
+    auto* const cq = queueOwner.Get();
+    const bool isD3D11 = device != nullptr;
 
-    bool isD3D11 = false;
-
-    // try to obtain directx objects and find the path
-    if (pDevice->QueryInterface(IID_PPV_ARGS(&device)) == S_OK)
+    if (isD3D11)
     {
-        isD3D11 = true;
-        device->Release();
-
         if (!_dx11Device)
             LOG_DEBUG("D3D11Device captured");
 
         _dx11Device = true;
         State::Instance().swapchainApi = DX11;
         State::Instance().currentD3D11Device = device;
-        }
-    else if (pDevice->QueryInterface(IID_PPV_ARGS(&cq)) == S_OK)
+    }
+    else if (cq)
     {
-        cq->Release();
-
         if (!_dx12Device)
             LOG_DEBUG("D3D12CommandQueue captured");
-
-        ID3D12CommandQueue* realQueue = nullptr;
-        if (Util::CheckForRealObject(__FUNCTION__, cq, (IUnknown**) &realQueue))
-            cq = realQueue;
 
         // Not on the Vulkan bridge (native/VkPresentBridge.h): this is XeFG's D3D12 swapchain for a Vulkan game, whose own
         // present sets swapchainApi to Vulkan. Writing D3D12 here made the menu flip between the two. The D3D12 queue and
@@ -700,10 +708,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         if (!providerOutput && State::Instance().currentCommandQueue == nullptr && !VkPresentBridge::OutputActive())
             State::Instance().currentCommandQueue = cq;
 
-        if (cq->GetDevice(IID_PPV_ARGS(&device12)) == S_OK)
+        if (SUCCEEDED(cq->GetDevice(IID_PPV_ARGS(&device12Owner))) && device12Owner)
         {
-            device12->Release();
-
             if (!_dx12Device)
                 LOG_DEBUG("D3D12Device captured");
 
@@ -711,11 +717,14 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
             if (!providerOutput)
             {
-                State::Instance().currentD3D12Device = device12;
-                D3D12Hooks::HookDevice(device12);
+                State::Instance().currentD3D12Device = device12Owner.Get();
+                D3D12Hooks::HookDevice(device12Owner.Get());
+                if (sourceOwner.Owns() && State::Instance().swapchainInteropApi == SwapchainInteropApi::None &&
+                    zzmi::NeedsPresent() && !VkPresentBridge::OutputActive()) zzmi::Present(device12Owner.Get(), cq, hWnd);
             }
         }
     }
+    auto* const device12 = device12Owner.Get();
 
     // On the Vulkan bridge (native/VkPresentBridge.h) this is frame generation's D3D12 swapchain for a Vulkan game, whose
     // own present also calls update() with isVulkan: the same answer from both, or reflexLimitsFps flips every frame
@@ -820,6 +829,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
                 // filter out possibly wrong measured high values
                 if (upscalerTime < 100.0)
                 {
+                    PipelineTiming::PublishStage(PipelineTiming::Stage::SrGpu, upscalerTime);
                     State::Instance().frameTimeMutex.lock();
                     State::Instance().upscaleTimes.push_back(upscalerTime);
                     State::Instance().upscaleTimes.pop_front();
@@ -828,6 +838,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             }
         }
     }
+
+    if (sourcePresent)
+        DeferredDestroy::Collect();
 
     // Fallback when FGPresent is not hooked for V-sync
     if (sourcePresent && Config::Instance()->ForceVsync.has_value())
@@ -902,6 +915,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         return presentResult;
     }
 
+    bool zzmiOverlayWritten = false;
     if (sourcePresent)
     {
         // Tick feature to let it know if it's frozen
@@ -936,7 +950,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Exact current DX12 backbuffer after Present NR, before Opt overlay. This
         // remains available when NR is disabled; no desktop or stale SR substitution.
         if (cq) DlssNr::CaptureCurrentPresentOutput(pSwapChain, cq);
-
+        if (sourceOwner.Owns() && device12 && cq && State::Instance().swapchainInteropApi == SwapchainInteropApi::None &&
+            !VkPresentBridge::OutputActive() && zzmi::requested.load(std::memory_order_relaxed) &&
+            (!pPresentParameters || !pPresentParameters->DirtyRectsCount))
+            zzmiOverlayWritten = zzmi::DrawOverlay(pSwapChain, cq, hWnd);
     }
 
     // Preserve normal shutdown/DXVK, timing, V-sync, NR and capture above.
@@ -1045,7 +1062,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         DXGI_PRESENT_PARAMETERS overlayPresentParameters {};
         const DXGI_PRESENT_PARAMETERS* effectivePresentParameters = pPresentParameters;
         bool overlayScrollSuppressed = false;
-        if (overlayResult.OverlayWritten && pPresentParameters != nullptr && pPresentParameters->DirtyRectsCount == 0 &&
+        if ((overlayResult.OverlayWritten || zzmiOverlayWritten) && pPresentParameters != nullptr && pPresentParameters->DirtyRectsCount == 0 &&
             (pPresentParameters->pScrollRect != nullptr || pPresentParameters->pScrollOffset != nullptr))
         {
             overlayPresentParameters = *pPresentParameters;
@@ -1057,11 +1074,17 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Measure only the original API, after overlay, ticket and latency setup.
         // Keep the exact argument selection and all existing callbacks/returns.
 
-        // swapchain present
+        if (sourceOwner.Owns())
+        {
+            if (isD3D11) GenericDepthDx11::ObserveSourceDraws(device);
+            const bool haveSubmit = lowLatencyDevice && native::lowlatency::ObserveSourceQueue(cq);
+            sourceReflex.Begin(lowLatencyDevice, true, isD3D11 || haveSubmit ? sourceSwapchain : nullptr, cq);
+        }
         if (pPresentParameters == nullptr)
             presentResult = r448Hook.Original([&]{return rawPresent(nullptr);});
         else
             presentResult = r448Hook.Original([&]{return rawPresent(effectivePresentParameters);});
+        sourceReflex.Complete(presentResult == S_OK);
 
         gimiPresent.Returned(pSwapChain, SyncInterval, Flags, effectivePresentParameters != nullptr, presentResult);
 
@@ -1130,6 +1153,9 @@ WrappedIDXGISwapChain4::WrappedIDXGISwapChain4(IDXGISwapChain* real, IUnknown* p
     : SwapchainHookBoundary(OperationsFor<WrappedIDXGISwapChain4>()),
       _real(real), _device(pDevice), _handle(hWnd), _refcount(1), _uwp(isUWP), _composition(isComposition)
 {
+#ifdef F6_HOSTED_NEO
+    F6Neo::OnDevice(nullptr, nullptr, real);
+#endif
     _id = ++scCount;
     _lastFlags = flags;
     _frameLatencyFlags.requestedKnown = applicationFlags.has_value();
@@ -1416,7 +1442,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
+        const auto& state = State::Instance();
+        ZzzSourceCpuTimeline::SourceReturn zzzSourceCpu(!_providerOutput && !state.isShuttingDown &&
+            state.swapchainApi == DX12 && !VkPresentBridge::OutputActive() &&
+            SourcePresent::IsMainDxgiChain(state.currentSwapchain, this, _real) ? state.currentSwapchain : nullptr);
+        native::lowlatency::SourceReflexPresent sourceReflex;
+        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
 
         // When Reflex can't be used to limit (and Optical F5Low's low latency does not keep the cap), sleep in present
@@ -1424,6 +1455,8 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
+        sourceReflex.Pace();
+        zzzSourceCpu.Complete(result == S_OK);
     }
     else
     {
@@ -1542,8 +1575,13 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::HookResizeBuffers(UINT BufferC
     if (!ModuleLifetime::CleanupAllowed()) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (_providerOutput) return ResizeProviderOutput(BufferCount, Width, Height, NewFormat, SwapChainFlags);
 
+    const auto modResize = GenericDepthDx11::PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr);
+    if (FAILED(modResize.Result())) return modResize.Result();
+
     HoYoShade::DirectResizeScope directResize(_real, this);
     if (FAILED(directResize.Result())) return directResize.Result();
+    zzmi::OverlayResize zzmiResize(_real);
+    if (FAILED(zzmiResize.Result())) return zzmiResize.Result();
     framegen::final_output::Endpoint::Resize finalResize(_finalOutput.get());
     if (!finalResize) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (!finalResize.ConsumersSafe(_real)) return E_FAIL;
@@ -1687,6 +1725,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::HookResizeBuffers(UINT BufferC
 
     directResize.Complete(result);
     finalResize.Complete(result);
+    if (_modSourceRegistered) GenericDepthDx11::ModPresentSourceResized(_real, result);
     _RefreshFrameLatencyFlags();
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);
@@ -1855,7 +1894,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
+        const auto& state = State::Instance();
+        ZzzSourceCpuTimeline::SourceReturn zzzSourceCpu(!_providerOutput && !state.isShuttingDown &&
+            state.swapchainApi == DX12 && !VkPresentBridge::OutputActive() &&
+            SourcePresent::IsMainDxgiChain(state.currentSwapchain, this, _real1) ? state.currentSwapchain : nullptr);
+        native::lowlatency::SourceReflexPresent sourceReflex;
+        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, sourceReflex, this, _finalOutput.get(), _providerOutput, _starRailProviderOutput,
                               _starRailProviderOutput ? this : nullptr, _finalRawCreationQueueInput);
 
         // When Reflex can't be used to limit (and Optical F5Low's low latency does not keep the cap), sleep in present
@@ -1863,6 +1907,8 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().usesDxvk && !XellHooks::canLimit())
             FrameLimit::sleep(false);
+        sourceReflex.Pace();
+        zzzSourceCpu.Complete(result == S_OK);
     }
     else
     {
@@ -2112,8 +2158,13 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
         return ResizeProviderOutput(BufferCount, Width, Height, Format, SwapChainFlags,
             pCreationNodeMask, ppPresentQueue, true);
 
+    const auto modResize = GenericDepthDx11::PrepareModPresentSourceResize(_modSourceRegistered ? _real : nullptr);
+    if (FAILED(modResize.Result())) return modResize.Result();
+
     HoYoShade::DirectResizeScope directResize(_real, this);
     if (FAILED(directResize.Result())) return directResize.Result();
+    zzmi::OverlayResize zzmiResize(_real);
+    if (FAILED(zzmiResize.Result())) return zzmiResize.Result();
     framegen::final_output::Endpoint::Resize finalResize(_finalOutput.get());
     if (!finalResize) return DXGI_ERROR_WAS_STILL_DRAWING;
     if (!finalResize.ConsumersSafe(_real)) return E_FAIL;
@@ -2226,6 +2277,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
                 result = _real3->ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
                 directResize.Complete(result);
             }
+            if (_modSourceRegistered) GenericDepthDx11::ModPresentSourceResized(_real, result);
         }
         /*
         else
@@ -2290,6 +2342,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
 
     directResize.Complete(result);
     finalResize.Complete(result, BufferCount, pCreationNodeMask, ppPresentQueue, true);
+    if (_modSourceRegistered) GenericDepthDx11::ModPresentSourceResized(_real, result);
     _RefreshFrameLatencyFlags();
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);

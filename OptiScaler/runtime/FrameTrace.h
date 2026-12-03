@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "FrameRateWindow.h"
 #include <chrono>
 #include <cstdint>
 
@@ -44,30 +45,28 @@ struct SourceRate {
 // Counts actual SR Evaluate entries, including failed/skipped attempts.
 // Observation ordinals deliberately do not impersonate game/SDK frame tokens.
 class SourceCadence {
-    SourceRate window_{},published_{};
+    FrameTiming::FrameRateWindow window_;
+    Api api_ = Api::Unknown;
+    uint64_t feature_ = 0, lastNs_ = 0;
 public:
-    void Reset() noexcept {window_={};published_={};}
+    void Reset() noexcept { *this = {}; }
     void Observe(Api api,uint64_t feature,uint64_t tickNs) noexcept {
-        if(api==Api::Unknown||!feature||!tickNs)return;
-        const bool different=window_.api!=api||window_.feature!=feature;
-        const bool gap=window_.lastNs&&(tickNs<window_.lastNs||tickNs-window_.lastNs>3000000000ull);
-        if(different||gap){window_={};published_={};}
-        if(!window_.samples){window_.api=api;window_.feature=feature;window_.firstNs=tickNs;}
-        window_.lastNs=tickNs;++window_.samples;
-        const auto elapsed=tickNs-window_.firstNs;
-        if(window_.samples>1&&elapsed){
-            window_.hz=static_cast<double>(window_.samples-1)*1e9/static_cast<double>(elapsed);
-            window_.known=true;
+        if (api == Api::Unknown || !feature || !tickNs) return;
+        if (api != api_ || feature != feature_ || !FrameTiming::RateIsFresh(lastNs_, tickNs))
+        {
+            window_.Reset();
+            api_ = api;
+            feature_ = feature;
         }
-        if(elapsed>=2000000000ull){
-            published_=window_;
-            window_={api,feature,tickNs,tickNs,1,0,false};
-        }
+        else if (tickNs > lastNs_)
+            window_.Push(lastNs_, tickNs, 1);
+        lastNs_ = tickNs;
     }
     SourceRate Read(uint64_t nowNs=NowNs()) const noexcept {
-        auto result=published_.known?published_:window_;
-        if(!result.lastNs||nowNs<result.lastNs||nowNs-result.lastNs>3000000000ull)result.known=false;
-        return result;
+        const auto measured = window_.Read();
+        return { api_, feature_, measured.firstNs ? measured.firstNs : lastNs_, lastNs_,
+                 measured.count + (lastNs_ ? 1 : 0), measured.Hz(),
+                 measured.Duration() > 0 && FrameTiming::RateIsFresh(lastNs_, nowNs) };
     }
 };
 }

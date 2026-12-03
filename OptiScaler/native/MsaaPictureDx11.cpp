@@ -1,5 +1,6 @@
 // Not built with the precompiled header: Direct3D only, so tests/nr_msaa_picture_dx11_gpu.cpp compiles it alone.
 #include "MsaaPictureDx11.h"
+#include <mods/textures/MiTextureStream.h>
 
 #include "F5LowShaderBytecode.h"
 
@@ -222,6 +223,7 @@ const char* MsaaPictureDx11::ResolveIn(ID3D11DeviceContext* context, ID3D11Textu
 
 const char* MsaaPictureDx11::WriteBack(ID3D11DeviceContext* context, ID3D11Texture2D* source, ID3D11Texture2D* dest)
 {
+    mi::textures::Pause textureBindings(mi::textures::Enabled());
     if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
         return "the context is a deferred one";
 

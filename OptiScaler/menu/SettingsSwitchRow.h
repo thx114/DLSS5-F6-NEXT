@@ -63,7 +63,8 @@ inline bool SwitchRow(const char* label, bool* value, const char* note = nullptr
         draw->AddRectFilled(low, ImVec2(low.x + available, low.y + rowHeight),
                             ImGui::GetColorU32(ImGuiCol_HeaderHovered), ImGui::GetStyle().FrameRounding);
     if (ImGui::IsItemFocused())
-        draw->AddRect(low, ImVec2(low.x + available, low.y + rowHeight), ImGui::GetColorU32(ImGuiCol_NavCursor), 3.0f);
+        draw->AddRect(low, ImVec2(low.x + available, low.y + rowHeight), ImGui::GetColorU32(ImGuiCol_NavCursor),
+                      ImGui::GetStyle().FrameRounding);
     const ImVec2 textPos(low.x, low.y + (stacked ? 0.0f : std::max(0.0f, (groupHeight - labelHeight) * 0.5f)));
     if (!visible.empty())
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), textPos, ImGui::GetColorU32(ImGuiCol_Text),

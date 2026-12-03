@@ -6,6 +6,7 @@
 #include <runtime/HookCpuTiming.h>
 #include <inputs/taa/TaaInputDx11.h>
 #include <dlssnr/LayerLookConfig.h>
+#include <dlssnr/NrRejectionTuning.h>
 
 #include "Util.h"
 
@@ -15,6 +16,7 @@
 #include <shaders/dlssnr/DlssNr_ProxyCurve.h>
 
 #include <SimpleIni.h>
+#include <mods/gimi/GimiUserState.h>
 
 static CSimpleIniA ini;
 
@@ -99,6 +101,23 @@ static inline bool isFloat(const std::string& str, float& value)
 {
     std::istringstream iss(str);
     return (iss >> value) && iss.eof();
+}
+
+gimi::runtime::Selection Config::MiSelection() const
+{
+    gimi::runtime::Selection value;
+    value.enabled = GimiEnabled.value_or_default();
+    for (std::size_t i = 0; i < miSelectionStrings.size(); ++i)
+        if (miSelectionStrings[i]) value.*gimi::runtime::SelectionFields[i].second = *miSelectionStrings[i];
+    value.bundledHost = miBundledHost;
+    return value;
+}
+
+void Config::SetMiSelection(const gimi::runtime::Selection& value)
+{
+    GimiEnabled = value.enabled;
+    for (std::size_t i = 0; i < miSelectionStrings.size(); ++i)
+        miSelectionStrings[i] = value.*gimi::runtime::SelectionFields[i].second;
 }
 
 Config::Config()
@@ -422,6 +441,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrFinishedPicture.set_from_config(readBool("DlssNr", "FinishedPicture"));
             DlssNrGenshinPresentPipeline.set_from_config(readBool("DlssNr", "GenshinPresentPipeline"));
             DlssNrDeferredDlss.set_from_config(readBool("DlssNr", "DeferredDLSS"));
+            DlssNrLegacyGenshinScene.set_from_config(readBool("DlssNr", "LegacyGenshinScene"));
             DlssNrPrecision.set_from_config(readUInt("DlssNr", "Precision"));
             if (DlssNrPrecision.value_or_default() != 4) DlssNrPrecision = 0u;
             DlssNrVitEvery.set_from_config(readUInt("DlssNr", "VitEvery"));
@@ -433,6 +453,38 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrDetailReuse.set_from_config(readBool("DlssNr", "DetailReuse"));
             DlssNrDetailReuseDebug.set_from_config(readBool("DlssNr", "DetailReuseDebug"));
             DlssNrDetailReuseSteady.set_from_config(readFloat("DlssNr", "DetailReuseSteady"));
+            auto reconstruction = readBool("DlssNr", "Reconstruction");
+            if (!reconstruction.has_value() && readBool("DlssNr", "PresentedTemporalDetail").value_or(false) &&
+                readUInt("DlssNr", "PresentedTemporalStabilityMs").value_or(0) > 0)
+                reconstruction = true;
+            DlssNrReconstruction.set_from_config(reconstruction);
+            DlssNrReconstructionFlipGainY.set_from_config(readBool("DlssNr", "ReconstructionFlipGainY"));
+            DlssNrReconstructionHistoryMs.set_from_config(readUInt("DlssNr", "ReconstructionHistoryMs"));
+            if (DlssNrReconstructionHistoryMs.has_value())
+                DlssNrReconstructionHistoryMs = std::clamp(DlssNrReconstructionHistoryMs.value(), 16u, 250u);
+            DlssNrReconstructionStrength.set_from_config(readFloat("DlssNr", "ReconstructionStrength"));
+            const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
+            if (const auto section = NrRejection::Section(rejectionGame))
+                NrRejection::Update(rejectionGame, [&](auto& profile) {
+                    for (size_t index = 0; index < profile.values.size(); ++index) {
+                        const auto& spec = NrRejection::controls[index];
+                        profile.Set(index, readFloat(section, spec.key).value_or(spec.baseline));
+                    }
+                });
+            DlssNrReconstructionSpatial.set_from_config(readFloat("DlssNr", "ReconstructionSpatial"));
+            DlssNrReconstructionResponse.set_from_config(readFloat("DlssNr", "ReconstructionResponse"));
+            DlssNrReconstructionFinalStabilityMix.set_from_config(readFloat("DlssNr", "ReconstructionFinalStabilityMix"));
+            DlssNrReconstructionDepthTolerance.set_from_config(readFloat("DlssNr", "ReconstructionDepthTolerance"));
+            DlssNrReconstructionMotionTolerance.set_from_config(readFloat("DlssNr", "ReconstructionMotionTolerance"));
+            DlssNrReconstructionColourTolerance.set_from_config(readFloat("DlssNr", "ReconstructionColourTolerance"));
+            const auto reconstructionUnit = [](auto& setting, float fallback) {
+                if (setting.has_value()) setting = std::isfinite(setting.value())
+                    ? std::clamp(setting.value(), 0.0f, 1.0f) : fallback;
+            };
+            reconstructionUnit(DlssNrReconstructionStrength, 0.85f);
+            reconstructionUnit(DlssNrReconstructionSpatial, 0.45f);
+            reconstructionUnit(DlssNrReconstructionResponse, 0.75f);
+            reconstructionUnit(DlssNrReconstructionFinalStabilityMix, 0.0f);
             DlssNrPresentedTemporalDetail.set_from_config(readBool("DlssNr", "PresentedTemporalDetail"));
             DlssNrPresentedTemporalDurationMs.set_from_config(readUInt("DlssNr", "PresentedTemporalDurationMs"));
             if (DlssNrPresentedTemporalDurationMs.has_value())
@@ -449,7 +501,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrPresentedTemporalDepthTolerance.set_from_config(readFloat("DlssNr", "PresentedTemporalDepthTolerance"));
             if (DlssNrPresentedTemporalDepthTolerance.has_value())
                 DlssNrPresentedTemporalDepthTolerance = std::isfinite(DlssNrPresentedTemporalDepthTolerance.value())
-                    ? std::clamp(DlssNrPresentedTemporalDepthTolerance.value(), 0.0f, 1.0f) : 0.08f;
+                    ? std::clamp(DlssNrPresentedTemporalDepthTolerance.value(), 0.0f, 0.20f) : 0.08f;
             DlssNrPresentedTemporalColourTolerance.set_from_config(readFloat("DlssNr", "PresentedTemporalColourTolerance"));
             if (DlssNrPresentedTemporalColourTolerance.has_value())
                 DlssNrPresentedTemporalColourTolerance = std::isfinite(DlssNrPresentedTemporalColourTolerance.value())
@@ -462,20 +514,15 @@ bool Config::Reload(std::filesystem::path iniPath)
             if (DlssNrPresentedTemporalNoiseFloor.has_value())
                 DlssNrPresentedTemporalNoiseFloor = std::isfinite(DlssNrPresentedTemporalNoiseFloor.value())
                     ? std::clamp(DlssNrPresentedTemporalNoiseFloor.value(), 0.0f, 0.1f) : 0.01f;
-            DlssNrPresentedTemporalStabilityMs.set_from_config(readUInt("DlssNr", "PresentedTemporalStabilityMs"));
-            if (DlssNrPresentedTemporalStabilityMs.has_value())
-                DlssNrPresentedTemporalStabilityMs = std::clamp(DlssNrPresentedTemporalStabilityMs.value(), 0u, 2000u);
-            DlssNrPresentedTemporalStabilityFloor.set_from_config(readFloat("DlssNr", "PresentedTemporalStabilityFloor"));
-            if (DlssNrPresentedTemporalStabilityFloor.has_value())
-                DlssNrPresentedTemporalStabilityFloor = std::isfinite(DlssNrPresentedTemporalStabilityFloor.value())
-                    ? std::clamp(DlssNrPresentedTemporalStabilityFloor.value(), 0.0f, 1.0f) : 0.65f;
-            DlssNrPresentedTemporalStabilityClamp.set_from_config(readFloat("DlssNr", "PresentedTemporalStabilityClamp"));
-            if (DlssNrPresentedTemporalStabilityClamp.has_value())
-                DlssNrPresentedTemporalStabilityClamp = std::isfinite(DlssNrPresentedTemporalStabilityClamp.value())
-                    ? std::clamp(DlssNrPresentedTemporalStabilityClamp.value(), 0.001f, 0.5f) : 0.08f;
             DlssNrMotionYInverted.set_from_config(readBool("DlssNr", "MotionYInverted"));
             DlssNrDepthTextureFlipY.set_from_config(readBool("DlssNr", "DepthTextureFlipY"));
             DlssNrMotionTextureFlipY.set_from_config(readBool("DlssNr", "MotionTextureFlipY"));
+            DlssNrMotionJitterCancelMode.set_from_config(readUInt("DlssNr", "MotionJitterCancelMode"));
+            if (DlssNrMotionJitterCancelMode.has_value())
+                DlssNrMotionJitterCancelMode = std::min(DlssNrMotionJitterCancelMode.value(), 2u);
+            DlssNrModelMvScaleMode.set_from_config(readUInt("DlssNr", "ModelMvScaleMode"));
+            if (DlssNrModelMvScaleMode.has_value())
+                DlssNrModelMvScaleMode = std::min(DlssNrModelMvScaleMode.value(), 1u);
             DlssNrGameMotionReuse.set_from_config(readBool("DlssNr", "GameMotionReuse"));
             DlssNrDetailReuseInterval.set_from_config(readUInt("DlssNr", "DetailReuseInterval"));
             if (DlssNrDetailReuseInterval.has_value())
@@ -557,54 +604,8 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrLookMode.set_from_config(readBool("DlssNr", "LookMode"));
             // Retain the legacy INI value while enforcing the current always-on runtime policy.
             DlssNr::LayerLook::EnforceGlobalEnable(*this);
-            DlssNrLookStrength.set_from_config(readFloat("DlssNr", "LookStrength"));
-            if (DlssNrLookStrength.has_value())
-                DlssNrLookStrength = std::isfinite(DlssNrLookStrength.value()) ? std::clamp(DlssNrLookStrength.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookBrighten.set_from_config(readFloat("DlssNr", "LookBrighten"));
-            if (DlssNrLookBrighten.has_value())
-                DlssNrLookBrighten = std::isfinite(DlssNrLookBrighten.value()) ? std::clamp(DlssNrLookBrighten.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookDarken.set_from_config(readFloat("DlssNr", "LookDarken"));
-            if (DlssNrLookDarken.has_value())
-                DlssNrLookDarken = std::isfinite(DlssNrLookDarken.value()) ? std::clamp(DlssNrLookDarken.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookColour.set_from_config(readFloat("DlssNr", "LookColour"));
-            if (DlssNrLookColour.has_value())
-                DlssNrLookColour = std::isfinite(DlssNrLookColour.value()) ? std::clamp(DlssNrLookColour.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookHue.set_from_config(readFloat("DlssNr", "LookHue"));
-            if (DlssNrLookHue.has_value())
-                DlssNrLookHue = std::isfinite(DlssNrLookHue.value()) ? std::clamp(DlssNrLookHue.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookShadows.set_from_config(readFloat("DlssNr", "LookShadows"));
-            if (DlssNrLookShadows.has_value())
-                DlssNrLookShadows = std::isfinite(DlssNrLookShadows.value()) ? std::clamp(DlssNrLookShadows.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookMidtones.set_from_config(readFloat("DlssNr", "LookMidtones"));
-            if (DlssNrLookMidtones.has_value())
-                DlssNrLookMidtones = std::isfinite(DlssNrLookMidtones.value()) ? std::clamp(DlssNrLookMidtones.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookHighlights.set_from_config(readFloat("DlssNr", "LookHighlights"));
-            if (DlssNrLookHighlights.has_value())
-                DlssNrLookHighlights = std::isfinite(DlssNrLookHighlights.value()) ? std::clamp(DlssNrLookHighlights.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookMaxBrighten.set_from_config(readFloat("DlssNr", "LookMaxBrighten"));
-            if (DlssNrLookMaxBrighten.has_value())
-                DlssNrLookMaxBrighten = std::isfinite(DlssNrLookMaxBrighten.value()) ? std::clamp(DlssNrLookMaxBrighten.value(), 0.00f, 4.00f) : 0.00f;
-            DlssNrLookMaxDarken.set_from_config(readFloat("DlssNr", "LookMaxDarken"));
-            if (DlssNrLookMaxDarken.has_value())
-                DlssNrLookMaxDarken = std::isfinite(DlssNrLookMaxDarken.value()) ? std::clamp(DlssNrLookMaxDarken.value(), 0.00f, 4.00f) : 0.00f;
-            DlssNrLookMaxColour.set_from_config(readFloat("DlssNr", "LookMaxColour"));
-            if (DlssNrLookMaxColour.has_value())
-                DlssNrLookMaxColour = std::isfinite(DlssNrLookMaxColour.value()) ? std::clamp(DlssNrLookMaxColour.value(), 0.00f, 2.00f) : 0.00f;
-            DlssNrLookTone.set_from_config(readFloat("DlssNr", "LookTone"));
-            if (DlssNrLookTone.has_value())
-                DlssNrLookTone = std::isfinite(DlssNrLookTone.value()) ? std::clamp(DlssNrLookTone.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookDetail.set_from_config(readFloat("DlssNr", "LookDetail"));
-            if (DlssNrLookDetail.has_value())
-                DlssNrLookDetail = std::isfinite(DlssNrLookDetail.value()) ? std::clamp(DlssNrLookDetail.value(), 0.00f, 2.00f) : 1.00f;
-            DlssNrLookDetailRadius.set_from_config(readFloat("DlssNr", "LookDetailRadius"));
-            if (DlssNrLookDetailRadius.has_value())
-                DlssNrLookDetailRadius = std::isfinite(DlssNrLookDetailRadius.value()) ? std::clamp(DlssNrLookDetailRadius.value(), 0.25f, 4.00f) : 1.00f;
-            DlssNrLookHalo.set_from_config(readFloat("DlssNr", "LookHalo"));
-            if (DlssNrLookHalo.has_value())
-                DlssNrLookHalo = std::isfinite(DlssNrLookHalo.value()) ? std::clamp(DlssNrLookHalo.value(), 0.00f, 1.00f) : 0.00f;
-            DlssNrLookHaloBrightSide.set_from_config(readFloat("DlssNr", "LookHaloBrightSide"));
-            if (DlssNrLookHaloBrightSide.has_value())
-                DlssNrLookHaloBrightSide = std::isfinite(DlssNrLookHaloBrightSide.value()) ? std::clamp(DlssNrLookHaloBrightSide.value(), 0.00f, 1.00f) : 0.00f;
+            DlssNr::LayerLook::LoadGlobal(*this,
+                [&](const std::string& key) { return readFloat("DlssNr", key); });
 
             DlssNr::LayerLook::Load(*this,
                 [&](const std::string& key) { return readBool("DlssNr", key); },
@@ -631,6 +632,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrCompareTags.set_from_config(readBool("DlssNr", "CompareTags"));
             DlssNrTagScale.set_from_config(readFloat("DlssNr", "TagScale"));
             DlssNrWorkingScale.set_from_config(readFloat("DlssNr", "WorkingScale"));
+            for (unsigned pass = 0; pass < DlssNr::MaxPassCount; ++pass)
+            {
+                const auto key = std::format("Pass{}ResolutionPercent", pass + 1);
+                DlssNrLayerResolution[pass].LoadIfAbsent(readUInt("DlssNr", key.c_str()));
+            }
             DlssNrReducedUpscaleMethod.set_from_config(readUInt("DlssNr", "ReducedUpscaleMethod"));
             // Only 0 (Bilinear) and 1 (SGSR1) exist -- an old config or hand-edited ini past that
             // range falls back to Bilinear rather than being read raw by the enlarge-filter checks.
@@ -638,6 +644,7 @@ bool Config::Reload(std::filesystem::path iniPath)
                 DlssNrReducedUpscaleMethod = 0u;
             DlssNrModelResolutionAuto.set_from_config(readBool("DlssNr", "ModelResolutionAuto"));
             DlssNrSpatialCompression.set_from_config(readBool("DlssNr", "SpatialCompression"));
+            DlssNrSpatialCustom.set_from_config(readBool("DlssNr", "SpatialCustom"));
             DlssNrSpatialCenterX.set_from_config(readFloat("DlssNr", "SpatialCenterX"));
             DlssNrSpatialCenterY.set_from_config(readFloat("DlssNr", "SpatialCenterY"));
             DlssNrSpatialWorkX.set_from_config(readFloat("DlssNr", "SpatialWorkX"));
@@ -674,15 +681,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrNativeInput.set_from_config(readBool("DlssNr", "NativeInput"));
             DlssNrNativeUpscaler.set_from_config(readBool("DlssNr", "NativeUpscaler"));
             DlssNrNativeFrameGenerationOnly.set_from_config(readBool("DlssNr", "NativeFrameGenerationOnly"));
-            if (auto lowLatency = readString("DlssNr", "NativeLowLatency", true); lowLatency.has_value())
-            {
-                if (lowLatency.value() == "auto")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::Auto);
-                else if (lowLatency.value() == "true")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::On);
-                else if (lowLatency.value() == "false")
-                    DlssNrNativeLowLatency.set_from_config(native::lowlatency::Setting::Off);
-            }
+            const bool hasLatencyInput = ini.GetValue("Framerate", "LowLatencyInput", nullptr) != nullptr;
+            const auto legacyLatency = readString("DlssNr", "NativeLowLatency", true);
+            if (hasLatencyInput || legacyLatency)
+                FramerateLowLatencyInput.set_from_config(native::lowlatency::ReadFrameInput(hasLatencyInput,
+                    readString("Framerate", "LowLatencyInput", true).value_or("auto"), legacyLatency.value_or("auto")));
             DlssNrNativeLowLatencyBoost.set_from_config(readBool("DlssNr", "NativeLowLatencyBoost"));
             DlssNrAutoExposureAdaptBrighterSeconds.set_from_config(readFloat("DlssNr", "AutoExposureAdaptBrighterSeconds"));
             DlssNrAutoExposureAdaptDarkerSeconds.set_from_config(readFloat("DlssNr", "AutoExposureAdaptDarkerSeconds"));
@@ -729,6 +732,11 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrSkinStructure.set_from_config(readFloat("DlssNr", "SkinStructure"));
             DlssNrAutoMask.set_from_config(readBool("DlssNr", "AutoMask"));
             DlssNrSkinProtection.set_from_config(readBool("DlssNr", "SkinProtection"));
+            DlssNrSkinFaithful.set_from_config(readBool("DlssNr", "SkinFaithful"));
+            DlssNrSkinTargetRgb.set_from_config(readInt("DlssNr", "SkinTargetRgb"));
+            for (size_t i = 0; i < DlssNrExtraSkinTargets.size(); ++i)
+                DlssNrExtraSkinTargets[i].set_from_config(readInt("DlssNr", std::format("SkinTargetRgb{}", i + 2).c_str()));
+            DlssNrSkinTargetRange.set_from_config(readFloat("DlssNr", "SkinTargetRange"));
             DlssNrSkinToneEnabled.set_from_config(readBool("DlssNr", "SkinToneEnabled"));
             DlssNrSkinDetail.set_from_config(readFloat("DlssNr", "SkinDetail"));
             DlssNrSkinColour.set_from_config(readFloat("DlssNr", "SkinColour"));
@@ -950,6 +958,7 @@ bool Config::Reload(std::filesystem::path iniPath)
             FpsShortcutKey.set_from_config(readInt("Menu", "FpsShortcutKey"));
             FpsCycleShortcutKey.set_from_config(readInt("Menu", "FpsCycleShortcutKey"));
             FpsOverlayHorizontal.set_from_config(readBool("Menu", "FpsOverlayHorizontal"));
+            FpsOverlayCpuLatency.set_from_config(readBool("Menu", "FpsOverlayCpuLatency"));
 
             if (auto setting = readFloat("Menu", "FpsOverlayAlpha"); setting.has_value())
                 FpsOverlayAlpha.set_from_config(std::clamp(setting.value(), 0.0f, 1.0f));
@@ -1239,19 +1248,56 @@ bool Config::Reload(std::filesystem::path iniPath)
             DrawUiMaskRules.set_from_config(readString("DrawUiMask", "Rules"));
             DrawUiMask::Configure({DrawUiMaskEnabled.value_or_default(),
                 DrawUiMaskNr.value_or_default(),DrawUiMaskFilters.value_or_default(),DrawUiMaskRules.value_or_default()});
-            GimiEnabled.set_from_config(readBool("GIMI", "Enabled"));
-            GimiIni.set_from_config(readString("GIMI", "Ini"));
-            GimiComponent.set_from_config(readString("GIMI", "Component"));
-            GimiTrigger.set_from_config(readString("GIMI", "Trigger"));
-            GimiLibraries.set_from_config(readString("GIMI", "Libraries"));
-            GimiHostRoot.set_from_config(readString("GIMI", "HostRoot"));
-            GimiNamespaceRoot.set_from_config(readString("GIMI", "NamespaceRoot"));
-            GimiImportRoot.set_from_config(readString("GIMI", "ImportRoot"));
-            gimi::runtime::Configure({GimiEnabled.value_or_default(),GimiIni.value_or_default(),
-                GimiComponent.value_or_default(),GimiTrigger.value_or_default(),GimiLibraries.value_or_default(),
-                GimiImportRoot.value_or_default(),{},GimiNamespaceRoot.value_or_default(),GimiHostRoot.value_or_default()});
+            {
+                const auto game = gimi::runtime::GameFromExecutable(Util::ExePath().filename().wstring());
+                std::string error;
+                const auto path = gimi::ProductSelectionPath(game, error);
+                std::vector<gimi::runtime::Selection> history;
+                const auto* remembered = !path.empty() && gimi::LoadSelections(path, history, error) && !history.empty()
+                    ? &history.front() : nullptr;
+                GimiEnabled.set_from_config(remembered ? std::optional<bool>{remembered->enabled} : readBool("GIMI", "Enabled"));
+                for (std::size_t i = 0; i < miSelectionStrings.size(); ++i)
+                {
+                    const auto& [key, field] = gimi::runtime::SelectionFields[i];
+                    miSelectionStrings[i].set_from_config(remembered ? std::optional<std::string>{remembered->*field} : readString("GIMI", key));
+                }
+                miBundledHost.clear();
+                if (readBool("F6MI", "BundledCore").value_or(false))
+                {
+                    if (const auto* profile = gimi::runtime::ProfileFor(game))
+                    {
+                        miBundledHost = gimi::PathUtf8(Util::DllPath().parent_path() / "MiCore" / profile->importer / "d3dx.ini");
+                        gimi::runtime::Selection selected;
+                        selected.launchSource = readString("F6MI", "Source").value_or("");
+                        selected.launchScanRoot = readString("F6MI", "ModsRoot").value_or("");
+                        selected.scanRoot = selected.launchScanRoot;
+                        if (remembered && remembered->launchSource == selected.launchSource &&
+                            remembered->launchScanRoot == selected.launchScanRoot && !remembered->scanRoot.empty() &&
+                            remembered->PackageMode())
+                        {
+                            selected.enabled = remembered->enabled;
+                            selected.ini = remembered->ini;
+                            selected.scanRoot = remembered->scanRoot;
+                        }
+                        SetMiSelection(selected);
+                        LOG_INFO("MI bundled source: source={} core={} mods={}", selected.launchSource, miBundledHost, selected.scanRoot);
+                    }
+                }
+                if (game != gimi::runtime::Game::Unknown && !error.empty())
+                    LOG_WARN("MI selection history: {}", error);
+            }
+            gimi::runtime::Configure(MiSelection());
+            const auto textureSection = mi::textures::ConfigSection(Util::ExePath().filename().wstring());
+            if (textureSection)
+            {
+                MiTexturesEnabled.set_from_config(miBundledHost.empty() ? readBool(textureSection, "Enabled") : std::optional<bool>{false});
+                MiDirectStorage.set_from_config(readBool(textureSection, "DirectStorage"));
+                MiTexturePacks.set_from_config(readString(textureSection, "Packs"));
+                gimi::runtime::ConfigureTextures({MiTexturePacks.value_or_default(), MiTexturesEnabled.value_or_default(), MiDirectStorage.value_or_default()});
+            }
             HoYoShadeEnabled.set_from_config(hoYoEnabled);
             HoYoShadeStage.set_from_config(hoYoStage);
+            HoYoShadeDepthFlipY.set_from_config(readBool("HoYoShade", "DepthFlipY"));
             // R040 snapshot of SimpleIni's selected raw values and the same parsed optionals.
             {
                 std::lock_guard lock(HoYoShadeStartupTrace::mutex);
@@ -1758,8 +1804,12 @@ void Config::WriteSettings(Sink& target)
     // --- DLSS 5 Neural Rendering (OptiScaler/dlssnr) ---
     target.SetValue("DlssNr", "Enabled", GetBoolValue(this->DlssNrEnabled.value_for_config()).c_str());
     target.SetValue("DlssNr", "StarRailForceResident", GetBoolValue(this->StarRailForceNRResident.value_for_config()).c_str());
-    target.SetValue("DlssNr", "FinishedPicture", GetBoolValue(this->DlssNrFinishedPicture.value_for_config()).c_str());
-    target.SetValue("DlssNr", "GenshinPresentPipeline", GetBoolValue(this->DlssNrGenshinPresentPipeline.value_for_config()).c_str());
+    target.SetValue("DlssNr", "FinishedPicture", GetBoolValue(this->DlssNrFinishedPicture.explicit_value_for_config()).c_str());
+    target.SetValue("DlssNr", "GenshinPresentPipeline", GetBoolValue(this->DlssNrGenshinPresentPipeline.explicit_value_for_config()).c_str());
+    if (const auto legacyScene = this->DlssNrLegacyGenshinScene.explicit_value_for_config(); legacyScene.has_value())
+        target.SetValue("DlssNr", "LegacyGenshinScene", GetBoolValue(legacyScene).c_str());
+    else
+        target.Delete("DlssNr", "LegacyGenshinScene");
     target.SetValue("DlssNr", "RunBeforeSR",
                  GetBoolValue(this->DlssNrRunBeforeSr.value_for_config()).c_str());
     target.SetValue("DlssNr", "DeferredDLSS",
@@ -1770,6 +1820,22 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "DetailReuse", GetBoolValue(this->DlssNrDetailReuse.value_for_config()).c_str());
     target.SetValue("DlssNr", "DetailReuseDebug", GetBoolValue(this->DlssNrDetailReuseDebug.value_for_config()).c_str());
     target.SetValue("DlssNr", "DetailReuseSteady", GetFloatValue(this->DlssNrDetailReuseSteady.value_for_config()).c_str());
+    target.SetValue("DlssNr", "Reconstruction", GetBoolValue(this->DlssNrReconstruction.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionFlipGainY", GetBoolValue(this->DlssNrReconstructionFlipGainY.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionStrength", GetFloatValue(this->DlssNrReconstructionStrength.value_for_config()).c_str());
+    const auto rejectionGame = GameRouting::IdentifyExecutable(Util::ExePath().native());
+    if (const auto section = NrRejection::Section(rejectionGame)) {
+        const auto profile = NrRejection::Read(rejectionGame);
+        for (size_t index = 0; index < profile.values.size(); ++index)
+            target.SetValue(section, NrRejection::controls[index].key, GetFloatValue(profile.values[index]).c_str());
+    }
+    target.SetValue("DlssNr", "ReconstructionSpatial", GetFloatValue(this->DlssNrReconstructionSpatial.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionResponse", GetFloatValue(this->DlssNrReconstructionResponse.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionFinalStabilityMix", GetFloatValue(this->DlssNrReconstructionFinalStabilityMix.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionDepthTolerance", GetFloatValue(this->DlssNrReconstructionDepthTolerance.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionMotionTolerance", GetFloatValue(this->DlssNrReconstructionMotionTolerance.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionColourTolerance", GetFloatValue(this->DlssNrReconstructionColourTolerance.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ReconstructionHistoryMs", GetIntValue(this->DlssNrReconstructionHistoryMs.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDetail", GetBoolValue(this->DlssNrPresentedTemporalDetail.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalDurationMs", GetIntValue(this->DlssNrPresentedTemporalDurationMs.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalMaxAgeMs", GetIntValue(this->DlssNrPresentedTemporalMaxAgeMs.value_for_config()).c_str());
@@ -1778,12 +1844,11 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "PresentedTemporalColourTolerance", GetFloatValue(this->DlssNrPresentedTemporalColourTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalMotionTolerance", GetFloatValue(this->DlssNrPresentedTemporalMotionTolerance.value_for_config()).c_str());
     target.SetValue("DlssNr", "PresentedTemporalNoiseFloor", GetFloatValue(this->DlssNrPresentedTemporalNoiseFloor.value_for_config()).c_str());
-    target.SetValue("DlssNr", "PresentedTemporalStabilityMs", GetIntValue(this->DlssNrPresentedTemporalStabilityMs.value_for_config()).c_str());
-    target.SetValue("DlssNr", "PresentedTemporalStabilityFloor", GetFloatValue(this->DlssNrPresentedTemporalStabilityFloor.value_for_config()).c_str());
-    target.SetValue("DlssNr", "PresentedTemporalStabilityClamp", GetFloatValue(this->DlssNrPresentedTemporalStabilityClamp.value_for_config()).c_str());
     target.SetValue("DlssNr", "MotionYInverted", GetBoolValue(this->DlssNrMotionYInverted.value_for_config()).c_str());
     target.SetValue("DlssNr", "DepthTextureFlipY", GetBoolValue(this->DlssNrDepthTextureFlipY.value_for_config()).c_str());
     target.SetValue("DlssNr", "MotionTextureFlipY", GetBoolValue(this->DlssNrMotionTextureFlipY.value_for_config()).c_str());
+    target.SetValue("DlssNr", "MotionJitterCancelMode", GetIntValue(this->DlssNrMotionJitterCancelMode.value_for_config()).c_str());
+    target.SetValue("DlssNr", "ModelMvScaleMode", GetIntValue(this->DlssNrModelMvScaleMode.value_for_config()).c_str());
     target.SetValue("DlssNr", "GameMotionReuse", GetBoolValue(this->DlssNrGameMotionReuse.value_for_config()).c_str());
     target.SetValue("DlssNr", "DetailReuseInterval", GetIntValue(this->DlssNrDetailReuseInterval.value_for_config()).c_str());
 
@@ -1816,26 +1881,13 @@ void Config::WriteSettings(Sink& target)
                  GetFloatValue(this->DlssNrColourStrength.value_for_config()).c_str());
     // Preserve legacy enable provenance; the consumer no longer uses this key as a gate.
     target.SetValue("DlssNr", "LookMode", GetBoolValue(this->DlssNrLookMode.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookStrength", GetFloatValue(this->DlssNrLookStrength.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookBrighten", GetFloatValue(this->DlssNrLookBrighten.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookDarken", GetFloatValue(this->DlssNrLookDarken.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookColour", GetFloatValue(this->DlssNrLookColour.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookHue", GetFloatValue(this->DlssNrLookHue.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookShadows", GetFloatValue(this->DlssNrLookShadows.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookMidtones", GetFloatValue(this->DlssNrLookMidtones.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookHighlights", GetFloatValue(this->DlssNrLookHighlights.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookMaxBrighten", GetFloatValue(this->DlssNrLookMaxBrighten.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookMaxDarken", GetFloatValue(this->DlssNrLookMaxDarken.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookMaxColour", GetFloatValue(this->DlssNrLookMaxColour.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookTone", GetFloatValue(this->DlssNrLookTone.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookDetail", GetFloatValue(this->DlssNrLookDetail.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookDetailRadius", GetFloatValue(this->DlssNrLookDetailRadius.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookHalo", GetFloatValue(this->DlssNrLookHalo.value_for_config()).c_str());
-    target.SetValue("DlssNr", "LookHaloBrightSide", GetFloatValue(this->DlssNrLookHaloBrightSide.value_for_config()).c_str());
+    DlssNr::LayerLook::SaveGlobal(*this, [&](const std::string& key, std::optional<float> value) {
+        target.SetValue("DlssNr", key.c_str(), DlssNr::LayerLook::FloatText(value).c_str());
+    });
     DlssNr::LayerLook::Save(*this,
         [&](const std::string& key, std::optional<bool> value) { target.SetValue("DlssNr", key.c_str(), GetBoolValue(value).c_str()); },
         [&](const std::string& key, std::optional<uint32_t> value) { target.SetValue("DlssNr", key.c_str(), GetIntValue(value).c_str()); },
-        [&](const std::string& key, std::optional<float> value) { target.SetValue("DlssNr", key.c_str(), GetFloatValue(value).c_str()); });
+        [&](const std::string& key, std::optional<float> value) { target.SetValue("DlssNr", key.c_str(), DlssNr::LayerLook::FloatText(value).c_str()); });
     target.SetValue("DlssNr", "ReplaceDetailStrength",
                  GetFloatValue(this->DlssNrReplaceDetailStrength.value_for_config()).c_str());
     target.SetValue("DlssNr", "MaxRatio", GetFloatValue(this->DlssNrMaxRatio.value_for_config()).c_str());
@@ -1866,12 +1918,16 @@ void Config::WriteSettings(Sink& target)
     target.SetValue("DlssNr", "TagScale",
                  GetFloatValue(this->DlssNrTagScale.value_for_config()).c_str());
     target.SetValue("DlssNr", "WorkingScale", GetFloatValue(this->DlssNrWorkingScale.value_for_config()).c_str());
+    for (unsigned pass = 0; pass < DlssNr::MaxPassCount; ++pass)
+        target.SetValue("DlssNr", std::format("Pass{}ResolutionPercent", pass + 1).c_str(),
+                        GetIntValue(DlssNrLayerResolution[pass].Read()).c_str());
     target.SetValue("DlssNr", "ReducedUpscaleMethod",
                  GetIntValue(this->DlssNrReducedUpscaleMethod.value_for_config()).c_str());
     target.SetValue("DlssNr", "ModelResolutionAuto",
                  GetBoolValue(this->DlssNrModelResolutionAuto.value_for_config()).c_str());
     target.SetValue("DlssNr", "SpatialCompression",
                  GetBoolValue(this->DlssNrSpatialCompression.value_for_config()).c_str());
+    target.SetValue("DlssNr", "SpatialCustom", GetBoolValue(this->DlssNrSpatialCustom.value_for_config()).c_str());
     target.SetValue("DlssNr", "SpatialCenterX", GetFloatValue(this->DlssNrSpatialCenterX.value_for_config()).c_str());
     target.SetValue("DlssNr", "SpatialCenterY", GetFloatValue(this->DlssNrSpatialCenterY.value_for_config()).c_str());
     target.SetValue("DlssNr", "SpatialWorkX", GetFloatValue(this->DlssNrSpatialWorkX.value_for_config()).c_str());
@@ -1921,10 +1977,10 @@ void Config::WriteSettings(Sink& target)
     {
         const char* lowLatency = "auto";
 
-        if (auto held = this->DlssNrNativeLowLatency.value_for_config(); held.has_value())
-            lowLatency = held.value() == native::lowlatency::Setting::On    ? "true"
-                         : held.value() == native::lowlatency::Setting::Off ? "false"
-                                                                            : "auto";
+        const auto input = FramerateLowLatencyInput.value_for_config().value_or(native::lowlatency::FrameInput::Auto);
+        const auto setting = native::lowlatency::OwnerSetting(input);
+        lowLatency = setting == native::lowlatency::Setting::On ? "true" : setting == native::lowlatency::Setting::Off ? "false" : "auto";
+        target.SetValue("Framerate", "LowLatencyInput", native::lowlatency::FrameInputText(input));
 
         target.SetValue("DlssNr", "NativeLowLatency", lowLatency);
     }
@@ -1972,9 +2028,15 @@ void Config::WriteSettings(Sink& target)
                  GetFloatValue(this->DlssNrSkinStructure.value_for_config()).c_str());
     target.SetValue("DlssNr", "AutoMask", GetBoolValue(this->DlssNrAutoMask.value_for_config()).c_str());
     target.SetValue("DlssNr", "SkinProtection", GetBoolValue(this->DlssNrSkinProtection.value_for_config()).c_str());
+    target.SetValue("DlssNr", "SkinFaithful", GetBoolValue(this->DlssNrSkinFaithful.value_for_config()).c_str());
+    target.SetValue("DlssNr", "SkinTargetRgb", GetIntValue(this->DlssNrSkinTargetRgb.value_for_config()).c_str());
+    for (size_t i = 0; i < DlssNrExtraSkinTargets.size(); ++i)
+        target.SetValue("DlssNr", std::format("SkinTargetRgb{}", i + 2).c_str(),
+                        GetIntValue(DlssNrExtraSkinTargets[i].value_for_config()).c_str());
+    target.SetValue("DlssNr", "SkinTargetRange", DlssNr::LayerLook::FloatText(this->DlssNrSkinTargetRange.value_for_config()).c_str());
     target.SetValue("DlssNr", "SkinToneEnabled", GetBoolValue(this->DlssNrSkinToneEnabled.value_for_config()).c_str());
-    target.SetValue("DlssNr", "SkinDetail", GetFloatValue(this->DlssNrSkinDetail.value_for_config()).c_str());
-    target.SetValue("DlssNr", "SkinColour", GetFloatValue(this->DlssNrSkinColour.value_for_config()).c_str());
+    target.SetValue("DlssNr", "SkinDetail", DlssNr::LayerLook::FloatText(this->DlssNrSkinDetail.value_for_config()).c_str());
+    target.SetValue("DlssNr", "SkinColour", DlssNr::LayerLook::FloatText(this->DlssNrSkinColour.value_for_config()).c_str());
     target.SetValue("DlssNr", "EnvironmentDetail", GetFloatValue(this->DlssNrEnvironmentDetail.value_for_config()).c_str());
     target.SetValue("DlssNr", "EnvironmentColour", GetFloatValue(this->DlssNrEnvironmentColour.value_for_config()).c_str());
     target.SetValue("DlssNr", "ShowSkinMask", GetBoolValue(this->DlssNrShowSkinMask.value_for_config()).c_str());
@@ -2153,6 +2215,7 @@ void Config::WriteSettings(Sink& target)
 
         target.SetValue("Menu", "FpsOverlayPos", GetIntValue(this->FpsOverlayPosition.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayType", GetIntValue(this->FpsOverlayType.value_for_config()).c_str());
+        target.SetValue("Menu", "FpsOverlayCpuLatency", GetBoolValue(this->FpsOverlayCpuLatency.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayHorizontal",
                      GetBoolValue(this->FpsOverlayHorizontal.value_for_config()).c_str());
         target.SetValue("Menu", "FpsOverlayAlpha", GetFloatValue(this->FpsOverlayAlpha.value_for_config()).c_str());
@@ -2376,14 +2439,21 @@ void Config::WriteSettings(Sink& target)
         target.SetValue("DrawUiMask", "Filters", GetBoolValue(this->DrawUiMaskFilters.value_for_config()).c_str());
         target.SetValue("DrawUiMask", "Rules", this->DrawUiMaskRules.value_for_config_or("").c_str());
         target.SetValue("GIMI", "Enabled", GetBoolValue(this->GimiEnabled.value_for_config()).c_str());
-        target.SetValue("GIMI", "Ini", this->GimiIni.value_for_config_or("").c_str());
-        target.SetValue("GIMI", "Component", this->GimiComponent.value_for_config_or("").c_str());
-        target.SetValue("GIMI", "Trigger", this->GimiTrigger.value_for_config_or("ib").c_str());
-        target.SetValue("GIMI", "Libraries", this->GimiLibraries.value_for_config_or("").c_str());
-        target.SetValue("GIMI", "HostRoot", this->GimiHostRoot.value_for_config_or("").c_str());
-        target.SetValue("GIMI", "NamespaceRoot", this->GimiNamespaceRoot.value_for_config_or("").c_str());
-        target.SetValue("GIMI", "ImportRoot", this->GimiImportRoot.value_for_config_or("").c_str());
+        const gimi::runtime::Selection defaults;
+        for (std::size_t i = 0; i < miSelectionStrings.size(); ++i)
+        {
+            const auto& [key, field] = gimi::runtime::SelectionFields[i];
+            target.SetValue("GIMI", key, miSelectionStrings[i].value_for_config_or(defaults.*field).c_str());
+        }
+        const auto textureSection = mi::textures::ConfigSection(Util::ExePath().filename().wstring());
+        if (textureSection)
+        {
+            target.SetValue(textureSection, "Enabled", GetBoolValue(MiTexturesEnabled.value_for_config()).c_str());
+            target.SetValue(textureSection, "DirectStorage", GetBoolValue(MiDirectStorage.value_for_config()).c_str());
+            target.SetValue(textureSection, "Packs", MiTexturePacks.value_for_config_or("").c_str());
+        }
         target.SetValue("HoYoShade", "Enabled", GetBoolValue(this->HoYoShadeEnabled.value_for_config()).c_str());
+        target.SetValue("HoYoShade", "DepthFlipY", GetBoolValue(this->HoYoShadeDepthFlipY.value_for_config()).c_str());
         target.SetValue("HoYoShade", "Stage", GetIntValue(this->HoYoShadeStage.value_for_config()).c_str());
         target.SetValue("Plugins", "LoadCustomAmdxc64OnRdna2",
                      GetBoolValue(this->LoadCustomAmdxc64OnRdna2.value_for_config()).c_str());
@@ -2570,16 +2640,24 @@ bool Config::PersistSettings(const std::function<bool()>& writer)
     return true;
 }
 
-bool Config::SaveXeFG()
+bool Config::SaveXeFG(bool onlyIfChanged)
 {
-    ini.SetValue("XeFG", "DepthInverted", GetBoolValue(Instance()->FGXeFGDepthInverted.value_for_config()).c_str());
-    ini.SetValue("XeFG", "JitteredMV", GetBoolValue(Instance()->FGXeFGJitteredMV.value_for_config()).c_str());
-    ini.SetValue("XeFG", "HighResMV", GetBoolValue(Instance()->FGXeFGHighResMV.value_for_config()).c_str());
+    const std::pair<const char*, std::string> values[] = {
+        {"DepthInverted", GetBoolValue(FGXeFGDepthInverted.value_for_config())},
+        {"JitteredMV", GetBoolValue(FGXeFGJitteredMV.value_for_config())},
+        {"HighResMV", GetBoolValue(FGXeFGHighResMV.value_for_config())}
+    };
+    if (onlyIfChanged && !xeFgWritePending_ && std::all_of(std::begin(values), std::end(values),
+        [&](const auto& entry) { return entry.second == ini.GetValue("XeFG", entry.first, ""); }))
+        return true;
+    for (const auto& [key, value] : values)
+        ini.SetValue("XeFG", key, value.c_str());
 
     auto pathWStr = absoluteFileName.wstring();
     LOG_INFO("Trying to save ini to: {0}", wstring_to_string(pathWStr));
 
-    return ini.SaveFile(absoluteFileName.wstring().c_str()) >= 0;
+    xeFgWritePending_ = ini.SaveFile(absoluteFileName.wstring().c_str()) < 0;
+    return !xeFgWritePending_;
 }
 
 void Config::CheckUpscalerFiles()

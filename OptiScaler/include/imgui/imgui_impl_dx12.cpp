@@ -256,7 +256,7 @@ static inline void SafeRelease(T*& res)
 
 // Render function
 static void ImGui_ImplDX12_RenderDrawDataInternal(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list,
-                                                    int explicit_slot, bool update_textures)
+                                                    int explicit_slot, bool update_textures, bool* recorded_draw = nullptr)
 {
     // Avoid rendering when minimized
     if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f)
@@ -395,9 +395,11 @@ static void ImGui_ImplDX12_RenderDrawDataInternal(ImDrawData* draw_data, ID3D12G
 
                 // Bind texture, Draw
                 D3D12_GPU_DESCRIPTOR_HANDLE texture_handle = {};
+                if (pcmd->TexRef.GetTexID() == ImTextureID_Invalid) continue;
                 texture_handle.ptr = (UINT64)pcmd->GetTexID();
                 command_list->SetGraphicsRootDescriptorTable(1, texture_handle);
                 command_list->DrawIndexedInstanced(pcmd->ElemCount, 1, pcmd->IdxOffset + global_idx_offset, pcmd->VtxOffset + global_vtx_offset, 0);
+                if (recorded_draw && pcmd->ElemCount) *recorded_draw = true;
             }
         }
         global_idx_offset += draw_list->IdxBuffer.Size;
@@ -415,8 +417,9 @@ void ImGui_ImplDX12_RenderDrawData(ImDrawData* draw_data, ID3D12GraphicsCommandL
 // The caller owns the exact slot fence and all shared texture lifetime. No
 // automatic texture update/release or implicit FrameIndex rotation is allowed.
 bool ImGui_ImplDX12_RenderDrawDataForSlot(ImDrawData* draw_data, ID3D12GraphicsCommandList* command_list,
-                                       unsigned int frame_slot)
+                                       unsigned int frame_slot, bool* recorded_draw)
 {
+    if (recorded_draw) *recorded_draw = false;
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     if (bd == nullptr || draw_data == nullptr || command_list == nullptr ||
         draw_data->OwnerViewport == nullptr || draw_data->OwnerViewport->RendererUserData == nullptr)
@@ -428,7 +431,7 @@ bool ImGui_ImplDX12_RenderDrawDataForSlot(ImDrawData* draw_data, ID3D12GraphicsC
         for (ImTextureData* tex : *draw_data->Textures)
             if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
                 return false;
-    ImGui_ImplDX12_RenderDrawDataInternal(draw_data, command_list, (int)frame_slot, false);
+    ImGui_ImplDX12_RenderDrawDataInternal(draw_data, command_list, (int)frame_slot, false, recorded_draw);
     return true; // CPU recording accepted; allocation/draw proof remains the caller's receipt.
 }
 
@@ -464,6 +467,12 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         IM_ASSERT(tex->Format == ImTextureFormat_RGBA32);
         ImGui_ImplDX12_Texture* backend_tex = IM_NEW(ImGui_ImplDX12_Texture)();
         bd->InitInfo.SrvDescriptorAllocFn(&bd->InitInfo, &backend_tex->hFontSrvCpuDescHandle, &backend_tex->hFontSrvGpuDescHandle); // Allocate a desctriptor handle
+        if (!backend_tex->hFontSrvCpuDescHandle.ptr || !backend_tex->hFontSrvGpuDescHandle.ptr)
+        {
+            IM_DELETE(backend_tex);
+            tex->SetStatus(ImTextureStatus_Destroyed);
+            return;
+        }
 
         D3D12_HEAP_PROPERTIES props = {};
         props.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -485,8 +494,14 @@ void ImGui_ImplDX12_UpdateTexture(ImTextureData* tex)
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
         ID3D12Resource* pTexture = nullptr;
-        bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture));
+        if (FAILED(bd->pd3dDevice->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pTexture))) || !pTexture)
+        {
+            bd->InitInfo.SrvDescriptorFreeFn(&bd->InitInfo, backend_tex->hFontSrvCpuDescHandle, backend_tex->hFontSrvGpuDescHandle);
+            IM_DELETE(backend_tex);
+            tex->SetStatus(ImTextureStatus_Destroyed);
+            return;
+        }
 
         // Create SRV
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc;

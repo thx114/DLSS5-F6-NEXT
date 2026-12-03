@@ -25,6 +25,7 @@ template <class Api> class Dx12Router
         Feature feature;
         unsigned id;
         Owner owner;
+        std::optional<int> createFlags;
         bool evaluated = false;
         bool released = false;
         bool busy = false;
@@ -113,9 +114,10 @@ template <class Api> class Dx12Router
         const auto it = handles.find(handle);
         return it == handles.end() ? std::shared_ptr<Entry>() : it->second;
     }
-    bool Record(Handle* handle, Feature feature, Owner owner)
+    bool Record(Handle* handle, Feature feature, Owner owner, std::optional<int> flags = {})
     {
         const auto entry = std::make_shared<Entry>(feature, api.Id(handle), owner);
+        entry->createFlags = flags;
         {
             std::lock_guard lock(mapMutex);
             const auto it = handles.find(handle);
@@ -204,11 +206,14 @@ template <class Api> class Dx12Router
         Operation operation(*this, nativeCleanup);
         if (!operation) return api.Fail();
         if (nativeCleanup && external) return api.Fail();
+        std::optional<int> flags;
+        if constexpr (requires { api.ReadSrFlags(feature, parameters); })
+            if (external) flags=api.ReadSrFlags(feature, parameters);
         if (!external || !out || !api.IsSelectedFeature(feature))
         {
             const auto result = api.NativeCreate(command, feature, parameters, out);
             if (api.Success(result) && out && *out &&
-                !Record(*out, feature, external ? Owner::Native : Owner::Backend)) return api.Fail();
+                !Record(*out, feature, external ? Owner::Native : Owner::Backend, flags)) return api.Fail();
             return result;
         }
         if (quarantined.load()) return api.Fail();
@@ -222,7 +227,7 @@ template <class Api> class Dx12Router
         if (!inputReady)
         {
             const auto result = api.NativeCreate(command, feature, parameters, out);
-            if (api.Success(result) && *out && !Record(*out, feature, Owner::Native)) return api.Fail();
+            if (api.Success(result) && *out && !Record(*out, feature, Owner::Native, flags)) return api.Fail();
             return result;
         }
         // Project Create writes (*out)->Id if nonnull. Always use a local,
@@ -266,6 +271,9 @@ template <class Api> class Dx12Router
             entry->evaluated = true;
             api.Receipt("Evaluate", entry->owner, handle, entry->feature, entry->id);
         }
+        if constexpr (requires { api.FilterSrInput(command, parameters, handle, entry->feature, entry->createFlags); })
+            if (!nativeCleanup && entry->owner == Owner::Native)
+                api.FilterSrInput(command, parameters, handle, entry->feature, entry->createFlags);
         // No fallback Evaluate, even on selected failure.
         return entry->owner == Owner::Selected
             ? api.SelectedEvaluate(command, handle, parameters, callback)

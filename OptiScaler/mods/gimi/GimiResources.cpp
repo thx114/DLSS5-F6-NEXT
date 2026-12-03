@@ -1,5 +1,7 @@
 #include "GimiResources.h"
+#include <mods/MiIndexRange.h>
 #include "GimiDds.h"
+#include "GimiPng.h"
 #include "GimiExpression.h"
 #include <fstream>
 #include <limits>
@@ -26,34 +28,6 @@ SourceLocation FieldSource(const Plan& plan, const ResourceSpec& resource, std::
             for (const auto& entry : section.entries) if (entry.key == field) return entry.source;
     return resource.source;
 }
-// Only typed formats whose actual sampled return belongs to the float
-// family. Integer, depth, typeless, planar and unknown formats stay refused.
-// The actual device must additionally advertise SHADER_SAMPLE below.
-bool FloatTextureSampleFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format)
-    {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32_FLOAT:
-    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16_SNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
-    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT:
-    case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
-    case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
-    case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
-    case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
-    case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
-    case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
-    case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
-        return true;
-    default: return false;
-    }
-}
 // Output aliases need an owning RTV/DSV at execution, not an immutable SRV.
 // Keep this use separate and propagate it through every alias predecessor; a
 // file/inline resource must never acquire OM permission via an alias chain.
@@ -65,7 +39,7 @@ bool Merge(Usage& a, Usage b) noexcept
     return old.vertex != a.vertex || old.index != a.index || old.texture != a.texture ||
         old.dynamic != a.dynamic || old.output != a.output;
 }
-std::vector<Usage> ResourceUsage(const Plan& plan)
+std::vector<Usage> CollectResourceUsage(const Plan& plan)
 {
     std::vector<Usage> usage(plan.Resources().size());
     std::vector<std::pair<Id, Id>> edges;
@@ -96,10 +70,24 @@ std::vector<Usage> ResourceUsage(const Plan& plan)
                 if (id >= usage.size()) Fail(command.source, "Invalid compiled resource reference", DiagnosticCode::InvalidSyntax);
                 switch (command.destination.kind)
                 {
-                case TargetKind::Resource: edges.emplace_back(id, command.destination.index); break;
+                case TargetKind::Resource:
+                    if (plan.Resources()[id].kind == ResourceKind::WritableTypedBuffer)
+                        Fail(command.source, "Typed RWBuffer aliases need a typed consumer contract");
+                    edges.emplace_back(id, command.destination.index); break;
                 case TargetKind::VertexBuffer: usage[id].vertex = true; break;
                 case TargetKind::IndexBuffer: usage[id].index = true; break;
-                case TargetKind::PixelTexture: case TargetKind::VertexTexture: usage[id].texture = true; break;
+                case TargetKind::PixelTexture: case TargetKind::VertexTexture: case TargetKind::ComputeTexture:
+                    usage[id].texture = true; break;
+                case TargetKind::ComputeOutput:
+                    if (plan.Resources()[id].kind == ResourceKind::WritableTypedBuffer &&
+                        ((command.destination.index == 1 && plan.Resources()[id].format == "r32_float") ||
+                         (command.destination.index == 2 && plan.Resources()[id].format == "r32g32b32a32_float"))) break;
+                    if (plan.Resources()[id].kind != ResourceKind::Alias &&
+                        plan.Resources()[id].kind != ResourceKind::WritableStructuredBuffer &&
+                        plan.Resources()[id].kind != ResourceKind::PositionsBuffer &&
+                        plan.Resources()[id].kind != ResourceKind::WritableRawBuffer)
+                        Fail(command.source, "Compute output needs a writable structured, raw or alias resource");
+                    break;
                 case TargetKind::This: usage[id].dynamic = true; break;
                 case TargetKind::RenderTarget: case TargetKind::DepthTarget:
                     usage[id].output = true; break;
@@ -119,123 +107,6 @@ std::vector<Usage> ResourceUsage(const Plan& plan)
     } while (changed);
     return usage;
 }
-// A conservative finite-set analysis of ONLY the assignments feeding GPU
-// parameters. Branches/calls are overapproximated, never used to drop a write.
-// Runtime still evaluates the original ordered IR; these sets authorise pages,
-// not cached branches, aliases or action tapes.
-struct ParameterDomain
-{
-    std::vector<std::uint32_t> bits;
-    bool unknown = false;
-};
-constexpr std::size_t ParameterStateLimit = 512;
-constexpr std::size_t ParameterProofBudget = 4u * 1024u * 1024u;
-struct ParameterFilters
-{
-    ParameterDomain shader, resource, any;
-    const ParameterDomain& For(Target target) const noexcept
-    {
-        if (target.kind == TargetKind::VertexShader || target.kind == TargetKind::PixelShader) return shader;
-        // "this" inherits the caller's binding kind; do not guess its stage.
-        return target.kind == TargetKind::This ? any : resource;
-    }
-};
-bool AddValue(ParameterDomain& domain, std::uint32_t bits, const SourceLocation& at)
-{
-    if (std::find(domain.bits.begin(), domain.bits.end(), bits) != domain.bits.end()) return false;
-    if (domain.bits.size() == ParameterStateLimit)
-        Fail(at, "IniParams finite value set exceeds 512; no draw-time upload fallback", DiagnosticCode::Limit);
-    domain.bits.push_back(bits); return true;
-}
-bool MergeDomain(ParameterDomain& to, const ParameterDomain& from, const SourceLocation& at)
-{
-    // Unknown is the top of the value lattice. Do not keep enumerating an
-    // unbounded recurrence, or retain creation/default bits as its authority.
-    if (to.unknown) return false;
-    if (from.unknown) { to.unknown = true; to.bits.clear(); return true; }
-    bool changed = false;
-    for (const auto bits : from.bits) changed |= AddValue(to, bits, at);
-    return changed;
-}
-ParameterDomain ParameterExpression(const Expression& expression, const std::vector<ParameterDomain>& variables,
-                                    const std::vector<ParameterDomain>& parameters, const IniParameterSpec& spec,
-                                    const ParameterFilters& filters, std::size_t& budget)
-{
-    std::vector<ParameterDomain> stack;
-    stack.reserve(expression.stack);
-    const auto tick = [&] {
-        if (!budget) Fail(expression.source, "IniParams finite proof budget exhausted", DiagnosticCode::Limit);
-        --budget;
-    };
-    for (const auto& token : expression.code)
-    {
-        tick();
-        ParameterDomain value;
-        switch (token.op)
-        {
-        case ExprOp::Literal: value.bits.push_back(IniParameterBits(token.literal)); break;
-        case ExprOp::Variable:
-            if (token.index >= variables.size()) Fail(expression.source, "Invalid IniParams variable", DiagnosticCode::InvalidSyntax);
-            value = variables[token.index]; break;
-        case ExprOp::Parameter:
-            if (token.index >= parameters.size()) Fail(expression.source, "Invalid IniParams scalar", DiagnosticCode::InvalidSyntax);
-            value = parameters[token.index];
-            if (value.bits.empty() && !value.unknown) value.bits.push_back(spec.defaults[token.index]);
-            break;
-        case ExprOp::Filter: value = filters.For(token.target); break;
-        // Authentic indexed-instanced callers carry arbitrary instance data.
-        // Keep it unknown here; comparisons may still prove a finite result,
-        // but a guessed noninstanced 1/0 must never authorize a reader page.
-        case ExprOp::InstanceCount: case ExprOp::FirstInstance:
-            value.unknown = true; break;
-        case ExprOp::DrawType:
-            // Exact finite union of the supported authentic physical callers.
-            // The runtime still refuses Unknown/inconsistent/unsupported types.
-            for (const auto call : {PhysicalDrawCall::Draw, PhysicalDrawCall::DrawIndexed, PhysicalDrawCall::DrawIndexedInstanced})
-                value.bits.push_back(IniParameterBits(static_cast<float>(call)));
-            break;
-        case ExprOp::NativeValue: // unbounded live values cannot authorize immutable parameter pages
-        case ExprOp::FirstIndex: case ExprOp::IndexCount: case ExprOp::VertexCount: case ExprOp::FirstVertex:
-            value.unknown = true; break;
-        default:
-            if (stack.empty()) Fail(expression.source, "Invalid IniParams expression", DiagnosticCode::InvalidSyntax);
-            if (token.op == ExprOp::Negate || token.op == ExprOp::Positive || token.op == ExprOp::Not)
-            {
-                value.unknown = stack.back().unknown;
-                if (value.unknown && token.op == ExprOp::Not)
-                { value.unknown = false; value.bits = {0, IniParameterBits(1.0f)}; }
-                for (const auto bits : stack.back().bits)
-                {
-                    tick(); auto v = IniParameterFloat(bits);
-                    if (!detail::Unary(token.op, v)) Fail(expression.source, "Invalid IniParams unary operator");
-                    AddValue(value, IniParameterBits(v), expression.source);
-                }
-                stack.pop_back();
-            }
-            else
-            {
-                auto rhs = std::move(stack.back()); stack.pop_back();
-                if (stack.empty()) Fail(expression.source, "Invalid IniParams binary expression", DiagnosticCode::InvalidSyntax);
-                value.unknown = stack.back().unknown || rhs.unknown;
-                // Comparison/logical results have an exact finite superset
-                // even when their real CPU input is continuously varying.
-                if (value.unknown && token.op >= ExprOp::Equal && token.op <= ExprOp::Or)
-                { value.unknown = false; value.bits = {0, IniParameterBits(1.0f)}; }
-                for (const auto left : stack.back().bits) for (const auto right : rhs.bits)
-                {
-                    tick(); auto v = IniParameterFloat(left);
-                    if (!detail::Binary(token.op, v, IniParameterFloat(right))) Fail(expression.source, "Invalid IniParams binary operator");
-                    AddValue(value, IniParameterBits(v), expression.source);
-                }
-                stack.pop_back();
-            }
-            break;
-        }
-        stack.push_back(std::move(value));
-    }
-    if (stack.size() != 1) Fail(expression.source, "Invalid IniParams expression result", DiagnosticCode::InvalidSyntax);
-    return std::move(stack.back());
-}
 IniParameterSpec ParameterUsage(const Plan& plan)
 {
     IniParameterSpec spec;
@@ -247,46 +118,14 @@ IniParameterSpec ParameterUsage(const Plan& plan)
         spec.defaults[initial.scalar] = IniParameterBits(initial.value);
         if (spec.source.file.empty()) spec.source = initial.source;
     }
-    std::vector<bool> needed(plan.Variables().size()), written(IniParameterScalars), rasterWritten(IniParameterScalars);
-    std::vector<const Command*> assignments, stores;
-    std::vector<const Command*> nativeParameterReaders;
-    for (Id programId = 0; programId < plan.Programs().size(); ++programId)
-    for (const auto& phase : plan.Programs()[programId].commands) for (const auto& command : phase)
+    for (const auto& program : plan.Programs())
+    for (const auto& phase : program.commands) for (const auto& command : phase)
     {
-        const bool native = plan.NativeOnly(programId);
-        if (command.op == CommandOp::StorePixelConstant) stores.push_back(&command);
-        // A real Present packet supplies a bounded dynamic snapshot and requires
-        // restoration. These writes never authorize an immutable DRAW page.
-        const bool privatePost = plan.Touches().clearTargets && &phase == &plan.Programs()[programId].commands[1];
-        if (native && command.op == CommandOp::SetParameter && !privatePost && command.index < 8)
-        {
-            // Native text/Mouse coordinates stay scoped packet snapshots.
-            // Overlay z=0/w=1 also needs immutable reader images; non-window
-            // finite scalars are handled below for both native and raster.
-            // No guessed default or dynamic native local restore enters here.
-            const auto* expression = command.expressions[0] < plan.Expressions().size() ?
-                &plan.Expressions()[command.expressions[0]] : nullptr;
-            const auto* literal = expression && expression->code.size() == 1 && expression->code[0].op == ExprOp::Literal ?
-                &expression->code[0] : nullptr;
-            const bool overlayLiteral = plan.Touches().backbufferViewport && literal &&
-                ((command.index == 2 && literal->literal == 0) || (command.index == 3 && literal->literal == 1) ||
-                 (command.index == 70 * 4 && (literal->literal == 1 || literal->literal == 2)));
-            if (!overlayLiteral) continue;
-        }
-        if (native && command.op == CommandOp::Assign && command.expressions[0] < plan.Expressions().size())
-            for (const auto& token : plan.Expressions()[command.expressions[0]].code)
-                if (token.op == ExprOp::Parameter && token.index < 8)
-                { nativeParameterReaders.push_back(&command); break; }
         if (command.op == CommandOp::SetParameter)
         {
-            if (command.index >= written.size()) Fail(command.source, "Invalid IniParams write", DiagnosticCode::InvalidSyntax);
+            if (command.index >= IniParameterScalars) Fail(command.source, "Invalid IniParams write", DiagnosticCode::InvalidSyntax);
             if (spec.source.file.empty()) spec.source = command.source;
-            written[command.index] = true;
-            rasterWritten[command.index] = rasterWritten[command.index] || !native || privatePost || command.index >= 8;
         }
-        if (command.op == CommandOp::SetParameter || command.op == CommandOp::Assign) assignments.push_back(&command);
-        // t120 belongs to the private parameter resource for the entire tape.
-        // Resource aliases of that slot would require another ownership model.
         for (const auto target : {command.destination, command.sourceTarget})
             if ((target.kind == TargetKind::PixelTexture || target.kind == TargetKind::VertexTexture) && target.index == IniParameterRegister)
                 Fail(command.source, "IniParams t120 conflicts with an explicit resource command");
@@ -297,205 +136,6 @@ IniParameterSpec ParameterUsage(const Plan& plan)
         if (token.op == ExprOp::Filter && (token.target.kind == TargetKind::PixelTexture ||
             token.target.kind == TargetKind::VertexTexture) && token.target.index == IniParameterRegister)
             Fail(expression.source, "IniParams t120 cannot also be a game-resource filter");
-    }
-    std::size_t budget = ParameterProofBudget;
-    bool changed;
-    do
-    {
-        changed = false;
-        for (const auto* command : assignments)
-        {
-            if (!budget) Fail(command->source, "IniParams dependency proof budget exhausted", DiagnosticCode::Limit);
-            --budget;
-            if (command->op == CommandOp::Assign && (command->index >= needed.size() || !needed[command->index])) continue;
-            if (command->expressions[0] >= plan.Expressions().size()) Fail(command->source, "Invalid IniParams assignment", DiagnosticCode::InvalidSyntax);
-            for (const auto& token : plan.Expressions()[command->expressions[0]].code) if (token.op == ExprOp::Variable)
-            {
-                if (token.index >= needed.size()) Fail(command->source, "Invalid IniParams dependency", DiagnosticCode::InvalidSyntax);
-                if (!needed[token.index]) { needed[token.index] = true; changed = true; }
-            }
-        }
-    } while (changed);
-    assignments.erase(std::remove_if(assignments.begin(), assignments.end(), [&](const Command* command) {
-        return command->op == CommandOp::Assign && (command->index >= needed.size() || !needed[command->index]);
-    }), assignments.end());
-    std::vector<ParameterDomain> variables(needed.size()), parameters(IniParameterScalars);
-    for (Id id = 0; id < variables.size(); ++id) if (needed[id])
-    {
-        // A persisted float has an open input domain, like a CPU store. It may
-        // still feed a finite comparison; it cannot supply a guessed page value.
-        if (plan.Variables()[id].persistent) variables[id].unknown = true;
-        else variables[id].bits.push_back(IniParameterBits(plan.Variables()[id].initial));
-    }
-    // Key cycles are semantic writers outside the command IR. Include every
-    // declared value before the assignment fixed point, so a later F6/F12 edge
-    // cannot select a value absent from the immutable pages. Conditions never
-    // remove values from the proof. Persistent input remains an open domain.
-    for (const auto& cycle : plan.KeyCycles())
-    {
-        if (cycle.variable >= variables.size())
-            Fail(cycle.source, "Invalid IniParams key-cycle variable", DiagnosticCode::InvalidSyntax);
-        auto& domain = variables[cycle.variable];
-        if (needed[cycle.variable] && !domain.unknown)
-            for (const auto value : cycle.values) AddValue(domain, IniParameterBits(value), cycle.source);
-    }
-    for (const auto* store : stores)
-    {
-        if (store->index >= variables.size()) Fail(store->source, "Invalid store variable", DiagnosticCode::InvalidSyntax);
-        if (needed[store->index]) { variables[store->index].unknown = true; variables[store->index].bits.clear(); }
-    }
-    for (Id scalar = 0; scalar < written.size(); ++scalar) if (written[scalar])
-        parameters[scalar].bits.push_back(spec.defaults[scalar]);
-    ParameterFilters filters;
-    filters.shader.bits = filters.resource.bits = filters.any.bits = {0, 0x80000000u, IniParameterBits(1.0f)};
-    for (const auto& match : plan.Overrides()) if (match.hasFilterIndex)
-    {
-        AddValue(match.shader ? filters.shader : filters.resource, IniParameterBits(match.filterIndex), match.source);
-        AddValue(filters.any, IniParameterBits(match.filterIndex), match.source);
-    }
-    // A resource classification cannot be returned by a real ps/vs query.
-    // Hash-only shader overrides remain eligible for BOTH stages: no stage is
-    // inferred from a section name. Prepared regex classifications are shaders.
-    for (const auto& group : plan.ShaderRegexGroups()) if (group.hasFilterIndex)
-    {
-        AddValue(filters.shader, IniParameterBits(group.filterIndex), group.source);
-        AddValue(filters.any, IniParameterBits(group.filterIndex), group.source);
-    }
-    do
-    {
-        changed = false;
-        for (const auto* command : assignments)
-        {
-            if (command->op == CommandOp::Assign && (command->index >= needed.size() || !needed[command->index])) continue;
-            const auto& expression = plan.Expressions()[command->expressions[0]];
-            auto domain = ParameterExpression(expression, variables, parameters, spec, filters, budget);
-            // Only x/y/z/w and the Mouse vector can carry a dynamic native
-            // snapshot. A saved x70 is an exact finite page value, not a live
-            // window coordinate; preserve its proved domain across restore.
-            if (std::find(nativeParameterReaders.begin(), nativeParameterReaders.end(), command) != nativeParameterReaders.end())
-                domain.unknown = true;
-            // Allow unbounded intermediate variables; only actual page writes
-            // must converge to a finite set. Branch-only health comparisons
-            // choose among the original writes and never upload a dynamic page.
-            auto& to = command->op == CommandOp::SetParameter ? parameters[command->index] : variables[command->index];
-            changed |= MergeDomain(to, domain, expression.source);
-        }
-    } while (changed);
-    for (const auto* command : assignments) if (command->op == CommandOp::SetParameter && parameters[command->index].unknown)
-        Fail(command->source, "IniParams depends on an unbounded CPU store/live value; immutable pages require a finite result (for example a comparison), no draw-time upload fallback");
-    // Keep the existing scalar ABI and all written IDs, including singleton
-    // domains. A page is now an exact complete-image key, not a radix product
-    // that unnecessarily crosses native overlay w=1 with every raster x70.
-    // The raster cube still includes EVERY intermediate write and restore.
-    using Image = std::vector<std::uint32_t>;
-    // Reader values come from the proved original writes/defaults, never from
-    // a synthetic pass. In particular both signs of z=0 stay distinct keys.
-    const auto readerBits = [&](Id scalar) {
-        auto bits = parameters[scalar].bits;
-        if (bits.empty()) bits.push_back(spec.defaults[scalar]);
-        return bits;
-    };
-    const auto overlayZ = readerBits(2), overlayW = readerBits(3), overlayPass = readerBits(70 * 4);
-    std::vector<ParameterDomain> raster;
-    Image initial;
-    spec.slots.reserve(static_cast<std::size_t>(std::count(written.begin(), written.end(), true)));
-    for (Id scalar = 0; scalar < written.size(); ++scalar) if (written[scalar])
-    {
-        spec.slots.push_back({scalar, 0, {}}); // stride zero: exact-key state column
-        raster.push_back(rasterWritten[scalar] ? std::move(parameters[scalar]) : ParameterDomain{{spec.defaults[scalar]}, false});
-        initial.push_back(spec.defaults[scalar]);
-    }
-    const auto tick = [&](std::size_t count = 1) {
-        if (count > budget) Fail(spec.source, "IniParams finite page proof budget exhausted", DiagnosticCode::Limit);
-        budget -= count;
-    };
-    const auto less = [&](const Image& a, const Image& b) {
-        for (std::size_t n = 0; n < a.size(); ++n)
-        {
-            tick();
-            if (a[n] != b[n]) return a[n] < b[n];
-        }
-        return false;
-    };
-    std::vector<Image> images;
-    const auto add = [&](const Image& image) {
-        const auto found = std::lower_bound(images.begin(), images.end(), image, less);
-        tick(image.size());
-        if (found != images.end() && *found == image) return;
-        if (images.size() == IniParameterPageLimit)
-            Fail(spec.source, "IniParams complete immutable image union exceeds its bounded page capacity", DiagnosticCode::Limit);
-        images.insert(found, image);
-    };
-    const auto enumerate = [&](bool overlay, float pass, std::uint32_t zero) {
-        std::vector<std::size_t> positions(raster.size());
-        Image image(raster.size());
-        // Fixed original native reader contract: z=0, w=1, x70=1/2.
-        // Native text x/y/w remain a bounded packet snapshot and must be
-        // restored before this reader; the runtime checks the ENTIRE image.
-        const auto fixed = [&](Id scalar) {
-            return overlay && (scalar == 2 || scalar == 3 || scalar == 70 * 4);
-        };
-        // An unwritten scalar is exactly its ordered static default. Do not
-        // invent a write/slot for a pass that cannot match that full image.
-        if (overlay) for (const Id scalar : {Id(2), Id(3), Id(70 * 4)})
-            if (!written[scalar] && spec.defaults[scalar] != (scalar == 2 ? zero : IniParameterBits(scalar == 3 ? 1.0f : pass))) return;
-        std::size_t product = 1;
-        for (std::size_t n = 0; n < raster.size(); ++n)
-        {
-            tick();
-            const auto count = fixed(spec.slots[n].scalar) ? 1 : raster[n].bits.size();
-            if (!count || count > IniParameterPageLimit / product)
-                Fail(spec.source, "IniParams complete immutable reader product exceeds its bounded page capacity at scalar " +
-                    std::to_string(spec.slots[n].scalar) + " (prefix=" + std::to_string(product) +
-                    ", domain=" + std::to_string(count) + ")", DiagnosticCode::Limit);
-            product *= count;
-        }
-        for (std::size_t state = 0; state < product; ++state)
-        {
-            for (std::size_t n = 0; n < raster.size(); ++n)
-            {
-                tick();
-                const auto scalar = spec.slots[n].scalar;
-                image[n] = fixed(scalar) ? (scalar == 2 ? zero : IniParameterBits(scalar == 3 ? 1.0f : pass)) :
-                    raster[n].bits[positions[n]];
-            }
-            add(image);
-            for (std::size_t n = positions.size(); n-- > 0;)
-            {
-                tick();
-                if (fixed(spec.slots[n].scalar)) continue;
-                if (++positions[n] < raster[n].bits.size()) break;
-                positions[n] = 0;
-            }
-        }
-    };
-    enumerate(false, 0, 0);
-    if (plan.Touches().backbufferViewport && !plan.DebugOverlays().empty())
-    {
-        // These are the only immutable native readers admitted by the real
-        // overlay. Their projection varies ALL remaining raster scalars; no
-        // branch, action, default or unrelated parameter is dropped/cached.
-        // Intersect with the actual proved values and the real reader
-        // contract, rather than authorizing a literal absent from the graph.
-        if (std::find(overlayW.begin(), overlayW.end(), IniParameterBits(1.0f)) != overlayW.end())
-            for (const auto zero : overlayZ) if (IniParameterFloat(zero) == 0.0f)
-                for (const float pass : {1.0f, 2.0f})
-                {
-                    tick();
-                    if (std::find(overlayPass.begin(), overlayPass.end(), IniParameterBits(pass)) != overlayPass.end())
-                        enumerate(true, pass, zero);
-                }
-    }
-    const auto found = std::lower_bound(images.begin(), images.end(), initial, less);
-    tick(initial.size());
-    if (found == images.end() || *found != initial)
-        Fail(spec.source, "IniParams initial image is absent from the complete closure");
-    spec.initial = static_cast<std::uint32_t>(found - images.begin());
-    spec.states = static_cast<std::uint32_t>(images.size());
-    for (std::size_t n = 0; n < spec.slots.size(); ++n)
-    {
-        auto& values = spec.slots[n].values; values.reserve(images.size());
-        for (const auto& image : images) { tick(); values.push_back(image[n]); }
     }
     return spec;
 }
@@ -523,35 +163,45 @@ struct ResourceFileLoader
     static std::shared_ptr<const ResourceFiles> Load(std::shared_ptr<const Plan> plan, PreloadLimits limits)
     {
         if (!plan || !limits.perFileBytes || !limits.totalBytes) Fail({}, "Plan and nonzero resource budgets required", DiagnosticCode::InvalidSyntax);
-        const auto usage = ResourceUsage(*plan);
+        const auto usage = CollectResourceUsage(*plan);
         auto files = std::make_shared<ResourceFiles>();
         files->plan_ = plan;
         files->parameters_ = ParameterUsage(*plan);
         files->resources_.resize(plan->Resources().size());
         const auto& parameters = files->parameters_;
-        std::uint64_t total = std::uint64_t(parameters.states) * IniParameterScalars * sizeof(float);
-        total += std::uint64_t(plan->InitialResources().size()) * sizeof(ResourceInitializer);
-        // Charge the exact-key table as well as all immutable GPU pages to
-        // the existing preload budget. More singleton writes add metadata,
-        // never extra pages or an unbudgeted scalar-count escape hatch.
-        if (parameters.required)
-        {
-            total += sizeof(IniParameterSpec) + parameters.slots.size() * sizeof(IniParameterSlot);
-            for (const auto& slot : parameters.slots) total += slot.values.size() * sizeof(std::uint32_t);
-        }
+        // CPU defaults and startup aliases are load-owned. Actual reader pages
+        // claim their byte budget when the execution flights are constructed.
+        std::uint64_t total = std::uint64_t(plan->InitialResources().size()) * sizeof(ResourceInitializer);
+        if (parameters.required) total += sizeof(IniParameterSpec);
         const auto& budgetSource = parameters.source.file.empty() && !plan->InitialResources().empty() ?
             plan->InitialResources().front().source : parameters.source;
-        if (total > limits.totalBytes) Fail(budgetSource, "Static initialization/IniParams pages/key table exceed resource preload budget", DiagnosticCode::Limit);
+        if (total > limits.totalBytes) Fail(budgetSource, "Static initialization/IniParams defaults exceed resource preload budget", DiagnosticCode::Limit);
         for (Id id = 0; id < plan->Resources().size(); ++id)
         {
             const auto& spec = plan->Resources()[id];
             auto& item = files->resources_[id]; item.kind = spec.kind;
-            if (spec.kind == ResourceKind::Alias) continue; // known null at initialization
+            if (spec.kind == ResourceKind::Alias || IsBufferCopyDestination(spec.kind)) continue;
             if (usage[id].output)
                 Fail(spec.source, "Immutable static resource cannot supply an owning RTV/DSV, including through aliases");
             const auto source = FieldSource(*plan, spec, "filename");
-            if (!spec.filename.empty()) item.bytes = ReadFile(spec, source, limits, total);
-            else if (spec.kind == ResourceKind::PositionsBuffer) item.bytes.resize(16u * 4096u);
+            if (!spec.filename.empty())
+            {
+                if (!spec.absentFile) item.bytes = ReadFile(spec, source, limits, total);
+            }
+            else if (spec.kind == ResourceKind::PositionsBuffer || spec.kind == ResourceKind::WritableStructuredBuffer ||
+                     spec.kind == ResourceKind::WritableTypedBuffer)
+            {
+                const auto bytes = std::uint64_t(spec.stride) * spec.array;
+                if (bytes > limits.perFileBytes || bytes > limits.totalBytes - total)
+                    Fail(spec.source, "Writable resource exceeds preload budget", DiagnosticCode::Limit);
+                item.bytes.resize(static_cast<std::size_t>(bytes));
+            }
+            else if (spec.kind == ResourceKind::WritableRawBuffer)
+            {
+                if (!spec.byteWidth || (spec.byteWidth % 4) || spec.byteWidth > limits.perFileBytes || spec.byteWidth > limits.totalBytes - total)
+                    Fail(spec.source, "Writable raw buffer exceeds preload budget", DiagnosticCode::Limit);
+                item.bytes.resize(spec.byteWidth);
+            }
             else if (!spec.data.empty())
             {
                 const auto data = Trim(spec.data);
@@ -592,30 +242,66 @@ struct ResourceFileLoader
             if (spec.kind == ResourceKind::FileTexture)
             {
                 if (use.vertex || use.index) Fail(spec.source, "Texture2D cannot supply vertex/index buffer bindings");
-                if (LowerAscii(PathUtf8(spec.filename.extension())) != ".dds") Fail(source, "Unsupported texture file format; DDS Texture2D required (PNG/WIC not linked)");
+                if (spec.stride) Fail(FieldSource(*plan, spec, "stride"), "Texture2D stride override unsupported");
+                if (spec.absentFile) continue;
                 detail::DdsImage image;
                 std::string error;
-                if (!detail::DecodeDds(item.bytes, image, error)) Fail(source, std::move(error));
+                const auto extension = LowerAscii(PathUtf8(spec.filename.extension()));
+                if (extension == ".png")
+                {
+                    const auto encoded = item.bytes.size();
+                    if (!detail::DecodePng(item.bytes, image, (std::min)(limits.perFileBytes, limits.totalBytes - total), error)) Fail(source, std::move(error));
+                    total = total - encoded + item.bytes.size();
+                }
+                else if (extension != ".dds") Fail(source, "Expected a DDS or PNG Texture2D");
+                else if (!detail::DecodeDds(item.bytes, image, error)) Fail(source, std::move(error));
                 if (format != DXGI_FORMAT_UNKNOWN && format != image.descriptor.Format)
-                    Fail(FieldSource(*plan, spec, "format"), "Unsupported DDS format reinterpretation/conversion");
-                if (spec.stride) Fail(FieldSource(*plan, spec, "stride"), "Texture2D stride override unsupported");
+                    Fail(FieldSource(*plan, spec, "format"), "Unsupported texture format reinterpretation/conversion");
                 item.texture = image.descriptor; item.viewFormat = image.descriptor.Format;
                 for (const auto mip : image.mips) item.mips.push_back({mip.offset, mip.rowPitch, mip.slicePitch});
                 continue;
             }
-            if (spec.kind == ResourceKind::StructuredBuffer || spec.kind == ResourceKind::PositionsBuffer)
+            if (spec.kind == ResourceKind::WritableTypedBuffer)
             {
-                if (use.vertex || use.index || !spec.array || item.bytes.empty() || item.bytes.size() % spec.array)
+                if (use.index || use.vertex || use.dynamic || (format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R32_FLOAT))
+                    Fail(spec.source, "Typed RWBuffer cannot provide index, vertex or untyped caller bindings");
+                item.stride = FormatElementBytes(format);
+                const bool srv = use.texture || format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+                item.buffer = {static_cast<UINT>(item.bytes.size()), D3D11_USAGE_DEFAULT,
+                               UINT(D3D11_BIND_UNORDERED_ACCESS | (srv ? D3D11_BIND_SHADER_RESOURCE : 0)), 0, 0, 0};
+                item.viewFormat = format;
+                continue;
+            }
+            if (spec.kind == ResourceKind::StructuredBuffer || spec.kind == ResourceKind::PositionsBuffer || spec.kind == ResourceKind::WritableStructuredBuffer)
+            {
+                if (use.vertex || use.index || item.bytes.empty() || item.bytes.size() > UINT32_MAX ||
+                    (spec.array ? item.bytes.size() % spec.array : !spec.stride || item.bytes.size() % spec.stride))
                     Fail(spec.source, "Structured resource has incompatible bindings/array/data");
-                const auto stride = item.bytes.size() / spec.array;
+                const auto stride = spec.array ? item.bytes.size() / spec.array : spec.stride;
                 if (!stride || stride > 2048 || stride % 4 || (spec.stride && spec.stride != stride))
                     Fail(spec.source, "StructuredBuffer requires exact data-derived stride");
                 item.stride = static_cast<UINT>(stride);
+                const bool writable=spec.kind==ResourceKind::PositionsBuffer || spec.kind==ResourceKind::WritableStructuredBuffer;
                 item.buffer = {static_cast<UINT>(item.bytes.size()),
-                    spec.kind == ResourceKind::PositionsBuffer ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE,
-                    UINT(D3D11_BIND_SHADER_RESOURCE | (spec.kind == ResourceKind::PositionsBuffer ? D3D11_BIND_UNORDERED_ACCESS : 0)),
+                    writable ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE,
+                    UINT(D3D11_BIND_SHADER_RESOURCE | (writable ? D3D11_BIND_UNORDERED_ACCESS : 0)),
                     0, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, item.stride};
                 item.viewFormat = DXGI_FORMAT_UNKNOWN;
+                continue;
+            }
+            if (spec.kind == ResourceKind::RawFileBuffer || spec.kind == ResourceKind::WritableRawBuffer)
+            {
+                if (item.bytes.empty() || item.bytes.size() > UINT32_MAX || (item.bytes.size() % 4) ||
+                    (spec.stride && (item.bytes.size() % spec.stride)) ||
+                    (!spec.format.empty() && format != DXGI_FORMAT_R32_TYPELESS))
+                    Fail(spec.source, "Raw ByteAddressBuffer requires 4-byte aligned size and optional R32_TYPELESS format");
+                item.stride = spec.stride ? spec.stride : 4u;
+                const bool writable = spec.kind == ResourceKind::WritableRawBuffer;
+                const UINT defaultBind = D3D11_BIND_SHADER_RESOURCE | (writable ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+                const UINT bindFlags = spec.bindFlags ? spec.bindFlags : defaultBind;
+                item.buffer = {static_cast<UINT>(item.bytes.size()), writable ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE,
+                    bindFlags, 0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+                item.viewFormat = DXGI_FORMAT_R32_TYPELESS;
                 continue;
             }
             if (spec.kind != ResourceKind::FileBuffer && spec.kind != ResourceKind::InlineBuffer) Fail(spec.source, "Unsupported resource kind");
@@ -634,9 +320,23 @@ struct ResourceFileLoader
                 Fail(FieldSource(*plan, spec, "format"), "Typed buffer SRV requires a supported format and exact elements");
             // Vertex and index creation flags are inexpensive, immutable and
             // legal together. Actual bind destination still needs tape preflight.
+            const UINT defaultBind = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
+            const UINT bindFlags = (spec.bindFlags ? spec.bindFlags : defaultBind) | (srv ? D3D11_BIND_SHADER_RESOURCE : 0u);
             item.buffer = {static_cast<UINT>(item.bytes.size()), D3D11_USAGE_IMMUTABLE,
-                UINT(D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | (srv ? D3D11_BIND_SHADER_RESOURCE : 0)), 0, 0, 0};
+                bindFlags, 0, 0, 0};
             item.viewFormat = format;
+            if (format == DXGI_FORMAT_R16_UINT || format == DXGI_FORMAT_R32_UINT)
+            {
+                // Format alone is not sufficient: a typed SRV may use the
+                // same scalar type with a different declared stride.
+                if (item.stride != element) continue;
+                const auto count = item.bytes.size() / item.stride;
+                const auto indexBytes = mi::indices::Nodes(count) * sizeof(mi::indices::Bounds);
+                if (indexBytes > limits.totalBytes - total)
+                    Fail(source, "Index range table exceeds MOD preload budget", DiagnosticCode::Limit);
+                total += indexBytes;
+                item.indexTree = mi::indices::Build(item.bytes, item.stride);
+            }
         }
         files->totalBytes_ = total; files->byteLimit_ = limits.totalBytes;
         return files;
@@ -662,7 +362,7 @@ struct Dx11ResourceLoader
             Fail(source, "Unsupported XXMI track_region_hashes mode; this slice uses exact full-resource identity and separately compiled draw/index ranges");
         }
         auto set = std::make_shared<Dx11StaticResources>();
-        if (files->Commands().Touches().debugOverlay || !files->Commands().SoftwareMouse().empty())
+        if (files->Commands().Touches().debugOverlay || !files->Commands().SoftwareMouse().empty() || !files->Commands().BackbufferShaders().empty())
         {
             std::vector<Diagnostic> diagnostics;
             set->debugOverlay_ = CreateDebugOverlayLibrary(files->PlanOwner(), device, diagnostics);
@@ -683,43 +383,41 @@ struct Dx11ResourceLoader
                 if (FAILED(hr) || !set->raster_[i]) Fail({}, "Exact TexFx raster state creation failed", DiagnosticCode::Unsupported, hr);
             }
         }
-        set->files_ = files; set->firstLease_ = first; set->deviceGeneration_ = generation;
-        set->leases_.resize(files->Resources().size());
-        const auto& parameters = files->Parameters();
-        if (parameters.required)
+        if (files->Commands().Touches().blendCustom)
         {
-            // Every full-size page and its exact-key columns were charged to
-            // the existing preload budget before any device object is created.
-            // Publication is all-or-nothing; a failed page never reaches draw.
-            set->parameters_.resize(parameters.states);
-            D3D11_TEXTURE1D_DESC desc{};
-            desc.Width = IniParameterVectors; desc.MipLevels = desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            desc.Usage = D3D11_USAGE_IMMUTABLE; desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            std::vector<float> values(IniParameterScalars);
-            for (Id scalar = 0; scalar < IniParameterScalars; ++scalar)
-                values[scalar] = IniParameterFloat(parameters.defaults[scalar]);
-            for (std::uint32_t state = 0; state < parameters.states; ++state)
+            static_assert(D3D11_BLEND_OP_ADD == 1 && D3D11_BLEND_OP_MAX == 5 &&
+                          D3D11_BLEND_ZERO == 1 && D3D11_BLEND_ONE == 2 &&
+                          D3D11_BLEND_BLEND_FACTOR == 14 && D3D11_BLEND_INV_BLEND_FACTOR == 15 &&
+                          D3D11_BLEND_INV_SRC1_ALPHA == 19, "Blend enum ABI mismatch");
+            set->blendStates_.resize(files->Commands().BlendStates().size());
+            for (std::size_t i = 0; i < set->blendStates_.size(); ++i)
             {
-                for (const auto& slot : parameters.slots)
-                    values[slot.scalar] = IniParameterFloat(slot.values[state]);
-                auto& page = set->parameters_[state];
-                D3D11_SUBRESOURCE_DATA initial{values.data(), 0, 0};
-                auto hr = device->CreateTexture1D(&desc, &initial, page.texture.GetAddressOf());
-                if (FAILED(hr)) Fail(parameters.source, "DX11 immutable IniParams Texture1D creation failed", DiagnosticCode::Unsupported, hr);
-                D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-                view.Format = desc.Format; view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D; view.Texture1D.MipLevels = 1;
-                hr = device->CreateShaderResourceView(page.texture.Get(), &view, page.srv.GetAddressOf());
-                if (FAILED(hr)) Fail(parameters.source, "DX11 immutable IniParams SRV creation failed", DiagnosticCode::Unsupported, hr);
+                const auto& bs = files->Commands().BlendStates()[i];
+                D3D11_BLEND_DESC desc{};
+                desc.AlphaToCoverageEnable = FALSE;
+                desc.IndependentBlendEnable = FALSE;
+                desc.RenderTarget[0].BlendEnable = bs.blendEnable ? TRUE : FALSE;
+                desc.RenderTarget[0].BlendOp = static_cast<D3D11_BLEND_OP>(bs.blendOp);
+                desc.RenderTarget[0].SrcBlend = static_cast<D3D11_BLEND>(bs.srcBlend);
+                desc.RenderTarget[0].DestBlend = static_cast<D3D11_BLEND>(bs.destBlend);
+                desc.RenderTarget[0].BlendOpAlpha = static_cast<D3D11_BLEND_OP>(bs.blendOpAlpha);
+                desc.RenderTarget[0].SrcBlendAlpha = static_cast<D3D11_BLEND>(bs.srcBlendAlpha);
+                desc.RenderTarget[0].DestBlendAlpha = static_cast<D3D11_BLEND>(bs.destBlendAlpha);
+                desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+                const auto hr = device->CreateBlendState(&desc, set->blendStates_[i].GetAddressOf());
+                if (FAILED(hr) || !set->blendStates_[i])
+                    Fail({}, "CustomShader blend state creation failed", DiagnosticCode::Unsupported, hr);
             }
         }
+        set->files_ = files; set->firstLease_ = first; set->deviceGeneration_ = generation;
+        set->leases_.resize(files->Resources().size());
         for (Id id = 0; id < files->Resources().size(); ++id)
         {
             const auto& input = files->Resources()[id];
             const auto& spec = files->Commands().Resources()[id];
             auto& lease = set->leases_[id];
             lease.identity = ResourceIdentity::KnownNull();
-            if (input.kind == ResourceKind::Alias) continue;
+            if (spec.InitiallyNull()) continue;
             const auto source = FieldSource(files->Commands(), spec, "filename");
             const auto object = first + id;
             HRESULT hr;
@@ -734,21 +432,43 @@ struct Dx11ResourceLoader
                 if (input.buffer.BindFlags & D3D11_BIND_SHADER_RESOURCE)
                 {
                     D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-                    view.Format = input.viewFormat; view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-                    const UINT element = (input.buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ?
-                        input.buffer.StructureByteStride : FormatElementBytes(input.viewFormat);
-                    if (!element || input.buffer.ByteWidth % element) Fail(source, "Invalid structured/typed view element size");
-                    view.Buffer.NumElements = input.buffer.ByteWidth / element;
+                    if (input.buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS)
+                    {
+                        view.Format = DXGI_FORMAT_R32_TYPELESS;
+                        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+                        view.BufferEx.NumElements = input.buffer.ByteWidth / 4;
+                        view.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+                    }
+                    else
+                    {
+                        view.Format = input.viewFormat; view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                        const UINT element = (input.buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ?
+                            input.buffer.StructureByteStride : FormatElementBytes(input.viewFormat);
+                        if (!element || input.buffer.ByteWidth % element) Fail(source, "Invalid structured/typed view element size");
+                        view.Buffer.NumElements = input.buffer.ByteWidth / element;
+                    }
                     hr = device->CreateShaderResourceView(lease.resource.Get(), &view, lease.srv.GetAddressOf());
-                    if (FAILED(hr)) Fail(source, "DX11 typed buffer SRV unsupported by device/format", DiagnosticCode::Unsupported, hr);
+                    if (FAILED(hr)) Fail(source, "DX11 typed/raw buffer SRV unsupported by device/format", DiagnosticCode::Unsupported, hr);
                 }
                 if (input.buffer.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
                 {
                     D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
-                    view.Format = DXGI_FORMAT_UNKNOWN; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-                    view.Buffer.NumElements = input.buffer.ByteWidth / input.buffer.StructureByteStride;
+                    if (input.buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS)
+                    {
+                        view.Format = DXGI_FORMAT_R32_TYPELESS;
+                        view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                        view.Buffer.NumElements = input.buffer.ByteWidth / 4;
+                        view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+                    }
+                    else
+                    {
+                        view.Format = input.viewFormat; view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                        const auto element = view.Format == DXGI_FORMAT_UNKNOWN ? input.buffer.StructureByteStride : FormatElementBytes(view.Format);
+                        if (!element || input.buffer.ByteWidth % element) Fail(source, "Invalid writable buffer element size");
+                        view.Buffer.NumElements = input.buffer.ByteWidth / element;
+                    }
                     hr = device->CreateUnorderedAccessView(lease.resource.Get(), &view, lease.uav.GetAddressOf());
-                    if (FAILED(hr)) Fail(source, "DX11 declared structured output UAV creation failed", DiagnosticCode::Unsupported, hr);
+                    if (FAILED(hr)) Fail(source, "DX11 declared buffer UAV creation failed", DiagnosticCode::Unsupported, hr);
                 }
                 if (!identity.CreateBuffer(object, generation, input.buffer, {input.bytes.data(), input.bytes.size(), 0}))
                     Fail(source, "Unsupported buffer identity descriptor/CPU image");
@@ -803,7 +523,10 @@ struct Dx11ResourceLoader
                 files->Resources()[initial.destination].kind != ResourceKind::Alias ||
                 (initial.resource != InvalidId && (initial.resource >= set->leases_.size() ||
                  files->Resources()[initial.resource].kind == ResourceKind::Alias ||
-                 files->Resources()[initial.resource].kind == ResourceKind::PositionsBuffer)))
+                 IsBufferCopyDestination(files->Resources()[initial.resource].kind) ||
+                 files->Resources()[initial.resource].kind == ResourceKind::PositionsBuffer ||
+                 files->Resources()[initial.resource].kind == ResourceKind::WritableTypedBuffer ||
+                 files->Resources()[initial.resource].kind == ResourceKind::WritableRawBuffer)))
                 Fail(initial.source, "Invalid immutable startup resource binding", DiagnosticCode::InvalidSyntax);
             auto& destination = set->leases_[initial.destination];
             if (initial.resource != InvalidId) destination = set->leases_[initial.resource];
@@ -812,6 +535,126 @@ struct Dx11ResourceLoader
         return set;
     }
 };
+namespace
+{
+bool SameApmiDevice(ID3D11Device* expected, ID3D11DeviceChild* child) noexcept
+{
+    if (!expected || !child) return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> actual;
+    child->GetDevice(actual.GetAddressOf());
+    return actual.Get() == expected;
+}
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Raw(ID3D11Device* device, ID3D11ShaderResourceView* source) noexcept
+{
+    return RawWindow(device, source, std::nullopt);
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Pose(ID3D11Device* device, ID3D11ShaderResourceView* source, UINT capturedBackingBytes) noexcept
+{
+    return RawWindow(device, source, capturedBackingBytes);
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::RawWindow(ID3D11Device* device, ID3D11ShaderResourceView* source, std::optional<UINT> poseBackingBytes) noexcept
+{
+    if (!SameApmiDevice(device, source)) return {};
+    Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+    source->GetResource(resource.GetAddressOf());
+    Dx11ApmiCopySource window;
+    if (!resource || FAILED(resource.As(&window.buffer_))) return {};
+    D3D11_BUFFER_DESC buffer{};
+    window.buffer_->GetDesc(&buffer);
+    if (!(buffer.BindFlags & D3D11_BIND_SHADER_RESOURCE) || buffer.CPUAccessFlags ||
+        (buffer.MiscFlags & ~(D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_BUFFER_STRUCTURED)) ||
+        (buffer.Usage != D3D11_USAGE_DEFAULT && buffer.Usage != D3D11_USAGE_IMMUTABLE)) return {};
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    source->GetDesc(&view);
+    UINT first = 0, count = 0, element = 0;
+    if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX && view.Format == DXGI_FORMAT_R32_TYPELESS &&
+        view.BufferEx.Flags == D3D11_BUFFEREX_SRV_FLAG_RAW && (buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS) && !buffer.StructureByteStride)
+    {
+        first = view.BufferEx.FirstElement; count = view.BufferEx.NumElements; element = 4;
+    }
+    else if (view.ViewDimension == D3D11_SRV_DIMENSION_BUFFER)
+    {
+        first = view.Buffer.FirstElement; count = view.Buffer.NumElements;
+        if (view.Format == DXGI_FORMAT_UNKNOWN && (buffer.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED))
+            element = buffer.StructureByteStride;
+        else if (!buffer.StructureByteStride) element = FormatElementBytes(view.Format);
+    }
+    const auto begin = std::uint64_t(first) * element, bytes = std::uint64_t(count) * element;
+    if (!bytes || bytes > ApmiCopyByteLimit || begin % 4 || bytes % 4 ||
+        begin >= buffer.ByteWidth || bytes > buffer.ByteWidth - begin) return {};
+    window.firstByte_ = static_cast<UINT>(begin);
+    window.bytes_ = static_cast<UINT>(bytes);
+    if (poseBackingBytes && view.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX)
+    {
+        if (*poseBackingBytes != buffer.ByteWidth) return {};
+        const UINT suffix = buffer.ByteWidth - window.firstByte_;
+        if (suffix % 4 || suffix > ApmiCopyByteLimit) return {};
+        window.bytes_ = suffix;
+    }
+    window.destination_ = ResourceKind::RawCopyBuffer;
+    return window;
+}
+
+Dx11ApmiCopySource Dx11ApmiCopySource::Vertex(ID3D11Device* device, ID3D11Buffer* source,
+                                             ID3D11UnorderedAccessView* output, UINT producedBytes) noexcept
+{
+    if (!SameApmiDevice(device, source) || !producedBytes || producedBytes > ApmiCopyByteLimit || producedBytes % ApmiVertexStride) return {};
+    D3D11_BUFFER_DESC buffer{};
+    source->GetDesc(&buffer);
+    if (buffer.ByteWidth != producedBytes || buffer.Usage != D3D11_USAGE_DEFAULT || buffer.MiscFlags || buffer.StructureByteStride || buffer.CPUAccessFlags)
+        return {};
+    if (output)
+    {
+        Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+        output->GetResource(resource.GetAddressOf());
+        output->GetDesc(&view);
+        if (resource.Get() != source || !(buffer.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || view.ViewDimension != D3D11_UAV_DIMENSION_BUFFER ||
+            view.Format != DXGI_FORMAT_R32_FLOAT || view.Buffer.Flags || view.Buffer.FirstElement || view.Buffer.NumElements != producedBytes / 4)
+            return {};
+    }
+    else if (buffer.BindFlags != D3D11_BIND_VERTEX_BUFFER) return {};
+    Dx11ApmiCopySource window;
+    window.buffer_ = source;
+    window.bytes_ = producedBytes;
+    window.destination_ = ResourceKind::VertexCopyBuffer;
+    return window;
+}
+
+bool Dx11ApmiCopySource::Allocate(ID3D11Device* device, Dx11ApmiCopyTarget& destination, ApmiCopyCreateCalls* calls) const noexcept
+{
+    destination = {};
+    if (!*this || !SameApmiDevice(device, buffer_.Get())) return false;
+    const bool raw = destination_ == ResourceKind::RawCopyBuffer;
+    const D3D11_BUFFER_DESC description{bytes_, D3D11_USAGE_DEFAULT, UINT(raw ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_VERTEX_BUFFER), 0,
+        raw ? D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS : 0u, 0};
+    Dx11ApmiCopyTarget target;
+    if (calls) ++calls->buffers;
+    if (FAILED(device->CreateBuffer(&description, nullptr, target.buffer.GetAddressOf())) || !target.buffer) return false;
+    if (raw)
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R32_TYPELESS;
+        view.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        view.BufferEx.NumElements = bytes_ / 4;
+        view.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (calls) ++calls->srvs;
+        if (FAILED(device->CreateShaderResourceView(target.buffer.Get(), &view, target.srv.GetAddressOf())) || !target.srv) return false;
+    }
+    destination = std::move(target);
+    return true;
+}
+
+void Dx11ApmiCopySource::Submit(ID3D11DeviceContext* context, const Dx11ApmiCopyTarget& destination) const noexcept
+{
+    const D3D11_BOX window{firstByte_, 0, 0, firstByte_ + bytes_, 1, 1};
+    context->CopySubresourceRegion(destination.buffer.Get(), 0, 0, 0, 0, buffer_.Get(), 0, &window);
+}
+
 Dx11PreloadResult CreateDx11Resources(std::shared_ptr<const ResourceFiles> files, ID3D11Device* device,
     std::uint64_t generation, std::uint64_t firstLease, HashPolicy policy)
 {
@@ -837,6 +680,22 @@ bool Dx11StaticResources::Resolve(Binding binding, Dx11LeaseView& out) const noe
         binding.byteSize != lease.binding.byteSize || binding.format != lease.binding.format || binding.stride != lease.binding.stride ||
         (lease.buffer.Get() ? binding.offset > binding.byteSize : binding.offset != 0)) return false;
     out = {lease.resource.Get(), lease.buffer.Get(), lease.srv.Get(), binding, lease.identity, lease.sampleableFloat2D, lease.uav.Get()};
+    return true;
+}
+bool Dx11StaticResources::Indices(const Dx11LeaseView& view, DXGI_FORMAT format, std::uint32_t offset,
+    std::uint32_t first, std::uint32_t count, IndexWindow& out) const noexcept
+{
+    out = {};
+    Dx11LeaseView owner;
+    if (!view.buffer || view.identity.origin != ResourceOrigin::Custom || !view.identity.contentKnown || !count ||
+        !Resolve(view.binding, owner) || owner.buffer != view.buffer || owner.resource != view.resource ||
+        owner.identity.contentGeneration != view.identity.contentGeneration || !owner.identity.contentKnown) return false;
+    const auto& file = files_->Resources()[static_cast<std::size_t>(view.binding.object - firstLease_)];
+    if (file.indexTree.empty() || file.viewFormat != format || offset % file.stride) return false;
+    const auto begin = static_cast<std::size_t>(offset / file.stride) + first;
+    mi::indices::Bounds result;
+    if (!mi::indices::Query(file.indexTree, file.bytes, file.stride, begin, count, result)) return false;
+    out = {true, view.binding.object, owner.identity.contentGeneration, offset, first, count, result[0], result[1], format};
     return true;
 }
 bool Dx11StaticResources::Initialize(CommandState& state) const noexcept

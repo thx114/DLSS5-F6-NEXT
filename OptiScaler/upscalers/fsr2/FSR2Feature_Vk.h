@@ -14,7 +14,7 @@ class FSR2FeatureVk : public FSR2Feature, public IFeature_Vk
 
     // From IFeature_Vk
     bool InitInternal(VkCommandBuffer InCmdList, NVSDK_NGX_Parameter* InParameters) override;
-    bool EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
+    FeatureEvaluation EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter* InParameters) override;
 
   public:
     FSR2FeatureVk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)

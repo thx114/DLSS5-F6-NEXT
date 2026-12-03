@@ -112,8 +112,8 @@ void SetCreationParameters(NVSDK_NGX_Parameter* params, const Config& cfg, unsig
     SetUInt(params, "DLSSNR.Style", (unsigned int) cfg.DlssNrStyle.value_or_default());
     SetFloat(params, "DLSSNR.LocalStructureStrength", cfg.DlssNrLocalStructure.value_or_default());
     SetFloat(params, "DLSSNR.LocalToneStrength", cfg.DlssNrLocalTone.value_or_default());
-    SetFloat(params, "DLSSNR.SkinStructureStrength", cfg.DlssNrSkinStructure.value_or_default());
-    SetUInt(params, "DLSSNR.UseAutoMask", cfg.DlssNrAutoMask.value_or_default() ? 1u : 0u);
+    SetFloat(params, "DLSSNR.SkinStructureStrength", 1.0f);
+    SetUInt(params, "DLSSNR.UseAutoMask", 0u);
 
     // UI correction at the model's own default: with no UI layer fed to it there is nothing to
     // correct.
@@ -286,8 +286,8 @@ unsigned int Run(ID3D12GraphicsCommandList* cmdList, ID3D12Device* device, ID3D1
     SetUInt(params, "DLSSNR.Style", (unsigned int) cfg.DlssNrStyle.value_or_default());
     SetFloat(params, "DLSSNR.LocalStructureStrength", cfg.DlssNrLocalStructure.value_or_default());
     SetFloat(params, "DLSSNR.LocalToneStrength", cfg.DlssNrLocalTone.value_or_default());
-    SetFloat(params, "DLSSNR.SkinStructureStrength", cfg.DlssNrSkinStructure.value_or_default());
-    SetUInt(params, "DLSSNR.UseAutoMask", cfg.DlssNrAutoMask.value_or_default() ? 1u : 0u);
+    SetFloat(params, "DLSSNR.SkinStructureStrength", 1.0f);
+    SetUInt(params, "DLSSNR.UseAutoMask", 0u);
 
     const auto result =
         NVNGXProxy::D3D12_EvaluateFeature()(cmdList, g_proxy.feature, params, nullptr);

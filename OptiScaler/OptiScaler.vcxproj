@@ -93,7 +93,7 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="'$(F6LibRelease)'!='true' and exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <ImportGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseDebug|x64'" Label="PropertySheets">
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
@@ -196,7 +196,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderOutputFile>$(IntDir)$(TargetName).pch</PrecompiledHeaderOutputFile>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -231,7 +231,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -244,39 +244,22 @@
       <DelayLoadDLLs>vulkan-1.dll;dxgi.dll;d3d12.dll;D3DCOMPILER_47.dll</DelayLoadDLLs>
       <AdditionalOptions>/ignore:4099</AdditionalOptions>
     </Link>
-    <PostBuildEvent>
-      <Command>md $(SolutionDir)x64\Release\a\
-move $(SolutionDir)x64\Release\$(TargetFileName) $(SolutionDir)x64\Release\a\
-md $(SolutionDir)x64\Release\a\Licenses
-del /Q $(SolutionDir)x64\Release\a\Licenses\*.*
-copy $(SolutionDir)external\xess\LICENSE.txt $(SolutionDir)x64\Release\a\Licenses\XeSS_LICENSE.txt /Y
-copy "$(SolutionDir)READ ME - DLSS Neural Rendering.txt" $(SolutionDir)x64\Release\a\ /Y
-copy "$(SolutionDir)Licenses\RenoDX_ATTRIBUTION.txt" $(SolutionDir)x64\Release\a\Licenses\ /Y
-copy "$(SolutionDir)Licenses\ReShade_GenericDepth_LICENSE.txt" $(SolutionDir)x64\Release\a\Licenses\ /Y
-copy "$(SolutionDir)Licenses\DLSS5Feeder_LICENSE.txt" $(SolutionDir)x64\Release\a\Licenses\ /Y
-copy "$(SolutionDir)Licenses\Inter_OFL.txt" $(SolutionDir)x64\Release\a\Licenses\ /Y
-copy "$(SolutionDir)Licenses\PeripheralWarp_LICENSE.txt" $(SolutionDir)x64\Release\a\Licenses\ /Y
-md $(SolutionDir)x64\Release\a\OptiScaler
-copy $(SolutionDir)external\xess\bin\*.dll $(SolutionDir)x64\Release\a\OptiScaler\ /Y
-copy $(SolutionDir)external\FidelityFX-SDK\docs\license.md $(SolutionDir)x64\Release\a\OptiScaler\Licenses\FidelityFX_v1_LICENSE.md /Y
-copy $(SolutionDir)external\FidelityFX-SDK\PrebuiltSignedDLL\amd_fidelityfx_vk.dll $(SolutionDir)x64\Release\a\OptiScaler\ /Y
-copy $(SolutionDir)external\FidelityFX-SDK-v2\Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll $(SolutionDir)x64\Release\a\OptiScaler\ /Y
-copy $(SolutionDir)external\FidelityFX-SDK-v2\Kits\FidelityFX\signedbin\amd_fidelityfx_upscaler_dx12.dll $(SolutionDir)x64\Release\a\OptiScaler\ /Y
-copy $(SolutionDir)external\FidelityFX-SDK-v2\Kits\FidelityFX\signedbin\amd_fidelityfx_framegeneration_dx12.dll $(SolutionDir)x64\Release\a\OptiScaler\ /Y
-copy $(SolutionDir)external\FidelityFX-SDK-v2\docs\license.md $(SolutionDir)x64\Release\a\Licenses\FidelityFX_v2_LICENSE.md /Y
-md $(SolutionDir)x64\Release\a\OptiScaler\LUTs
-copy "$(SolutionDir)LUTs\*.*" $(SolutionDir)x64\Release\a\OptiScaler\LUTs\ /Y
-copy $(SolutionDir)OptiScaler.ini $(SolutionDir)x64\Release\a\ /Y
-copy $(SolutionDir)setup_windows.bat $(SolutionDir)x64\Release\a\ /Y
-copy $(SolutionDir)setup_linux.sh $(SolutionDir)x64\Release\a\ /Y
-md $(SolutionDir)x64\Release\a\OptiScaler\D3D12_OptiScaler\
-copy "$(SolutionDir)external\directx_agility_sdk\lib\*.dll" $(SolutionDir)x64\Release\a\OptiScaler\D3D12_OptiScaler\ /Y
-copy "$(SolutionDir)external\directx_agility_sdk\LICENSE.txt" $(SolutionDir)x64\Release\a\Licenses\DirectX_LICENSE.txt /Y
-copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y</Command>
-    </PostBuildEvent>
-    <PreBuildEvent>
-      <Command>powershell -NoProfile -Command "Start-Sleep -Milliseconds 1500; $date = Get-Date -Format 'yyyyMMdd_HHmmss'; $commit = (git rev-parse --short HEAD 2&gt;$null); if (-not $commit) { $commit = 'unknown' }; Set-Content -Path '$(ProjectDir)resource_build_date.h' -Value ('#define VER_BUILD_DATE \"' + $date + '\"') -Force; Set-Content -Path '$(ProjectDir)resource_build_commit.h' -Value ('#define VER_BUILD_COMMIT \"' + $commit + '\"') -Force;"</Command>
-    </PreBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(F6LibRelease)'=='true'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(F6VersionInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>F6_LIB_BUILD_VERSION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(F6VersionInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>F6_LIB_BUILD_VERSION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+    <Link>
+      <OutputFile>$(TargetPath)</OutputFile>
+      <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
+      <ProgramDatabaseFile>$(IntDir)$(TargetName).pdb</ProgramDatabaseFile>
+      <AdditionalOptions>/CGTHREADS:$(F6LinkThreads) %(AdditionalOptions)</AdditionalOptions>
+    </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseDebug|x64'">
     <ClCompile>
@@ -290,7 +273,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
       <PrecompiledHeader>Use</PrecompiledHeader>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <AdditionalOptions>/w34996 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -318,7 +301,6 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="hooks\D3D11On12FactoryBoundary.h" />
     <ClInclude Include="hooks\D3D11On12FactoryRoutes.h" />
     <ClInclude Include="runtime\NrPresentationOutput.h" />
-    <ClInclude Include="shaders\dlssnr\DlssNr_GenshinPresentation.inl" />
     <ClInclude Include="runtime\GuideDiagnostics.h" />
     <ClInclude Include="runtime\GuideSourceMetadata.h" />
     <ClInclude Include="runtime\GuideSourceMetadataNgx.h" />
@@ -342,8 +324,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="inputs\taa\TaaTemporalEvidenceDx11.h" />
     <ClInclude Include="inputs\taa\TaaConstantBuffer.h" />
     <ClInclude Include="inputs\taa\TaaPassDx11.h" />
+    <ClInclude Include="inputs\taa\TaaSharedInputsDx11.h" />
     <ClInclude Include="inputs\taa\TaaDepthStencilDx11.h" />
     <ClInclude Include="inputs\taa\TaaInputDx11.h" />
+    <ClInclude Include="inputs\taa\TaaFrameTiming.h" />
     <ClCompile Include="inputs\taa\TaaInputDx11.cpp" />
     <ClInclude Include="inputs\NeoBeforeSrV1.h" />
     <ClInclude Include="inputs\BeforeSrInput.h" />
@@ -370,6 +354,10 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="upscalers\FeatureTransition.h" />
     <ClInclude Include="inputs\FG\UpscalerFrameParameters.h" />
     <ClInclude Include="framegen\dlssg\DlssgOptionsPolicy.h" />
+    <ClInclude Include="framegen\dlssg\DlssgGameInterface.h" />
+    <ClInclude Include="hooks\FactoryHookTarget.h" />
+    <ClInclude Include="menu\PresentQueue.h" />
+    <ClInclude Include="upscalers\Dx11BridgeStateGuard.h" />
     <ClInclude Include="shaders\dlssnr\SceneGuideContract.h" />
   </ItemGroup>
   <ItemGroup>
@@ -707,6 +695,12 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="dllmain.h" />
     <ClInclude Include="menu\menu_dx_base.h" />
     <ClInclude Include="menu\menu_common.h" />
+    <ClInclude Include="menu\MiModPicker.h" />
+    <ClInclude Include="menu\NativeFilePicker.h" />
+    <ClInclude Include="menu\MiPreviewCache.h" />
+    <ClInclude Include="menu\MiRocketCards.h" />
+    <ClInclude Include="menu\F6Motion.h" />
+    <ClInclude Include="menu\NextgenSection.h" />
     <ClInclude Include="menu\NextgenUi.h" />
     <ClInclude Include="menu\MenuInputPolicy.h" />
     <ClInclude Include="menu\menu_dx11.h" />
@@ -764,7 +758,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="gpu_time\GpuTime_Dx12.cpp" />
     <ClCompile Include="hooks\Amdxc64_Hooks.cpp" />
     <ClCompile Include="framegen\FinalOutputEndpoint.cpp" />
-    <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp" />
+    <ClCompile Include="framegen\dlssg\DLSSG_Dx12.cpp">
+      <PreprocessorDefinitions Condition="'$(F6PresentationProbe)'=='true'">F6_PRESENTATION_PROBE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="framegen\dlssg\Kcd2Hdr.cpp" />
     <ClCompile Include="framegen\ffx\FSRFG_Dx12.cpp" />
     <ClCompile Include="framegen\IFGFeature.cpp" />
@@ -1082,6 +1078,31 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="dlssnr\DlssNr_LutStatus.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Proxy.cpp" />
     <ClCompile Include="dlssnr\DlssNr_Menu.cpp" />
+    <ClCompile Include="dlssnr\NrNvfp4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\NrNvfp4.h" />
+    <ClCompile Include="dlssnr\NrFp8Dx12.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\NrFp8Dx12.h" />
+    <ClInclude Include="dlssnr\NrFp8Sequence.h" />
+    <ClInclude Include="dlssnr\NrFp8WeightManifest.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrFfnV2.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrFfnV2.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrSwin4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrSwin4.h" />
+    <ClCompile Include="dlssnr\nvfp4\NrNet4.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="dlssnr\nvfp4\NrNet4.h" />
+    <ClInclude Include="dlssnr\NrModelSelection.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrUploadLifetime.h" />
+    <ClInclude Include="dlssnr\nvfp4\NrAssetLayout.h" />
     <ClCompile Include="dlssnr\DlssNrNative.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -1114,6 +1135,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="OptiScaler.rc" />
+    <ClCompile Include="mods\zzmi\ZzmiSkinning.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="shaders\magnifier\precompile\Magnifier_Shader_Vk.spv" />
@@ -1129,12 +1151,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="integration\HoYoShade.cpp" />
+    <ClCompile Include="integration\HoYoShadeExternalState.cpp" />
+    <ClCompile Include="integration\HoYoShadeNgx_Dx12.cpp" />
     <ClCompile Include="integration\HoYoShadeDepth.cpp" />
     <ClCompile Include="integration\HoYoShadeDepthSemantics.cpp" />
     <ClInclude Include="integration\HoYoShadeDepthSemantics.h" />
     <ClInclude Include="integration\HoYoShadeCorePaths.h" />
     <ClInclude Include="integration\HoYoShadeCoreLoad.h" />
     <ClInclude Include="integration\HoYoShadeDepth.h" />
+    <ClInclude Include="integration\HoYoShadeGpuTiming.h" />
     <ClCompile Include="integration\HoYoShadeOwnedRuntime.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <PreprocessorDefinitions>HOYOSHADE_OWNED_RUNTIME_STANDALONE;HOYOSHADE_OWNED_RUNTIME_PRODUCT_LOGGING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -1166,9 +1191,11 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
 
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="mods\MiHostAvailability.h" />
+    <ClCompile Include="mods\MiUnavailable.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
-    <ClCompile Include="mods\gimi\GimiCommands.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiPlan.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
+    <ClCompile Include="mods\gimi\GimiCommands.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader><FloatingPointModel>Precise</FloatingPointModel></ClCompile>
     <ClCompile Include="mods\gimi\GimiUserState.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiIdentity.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiFormats.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
@@ -1178,9 +1205,23 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="mods\gimi\GimiNativeOverlay.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDrawCache.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDx11Executor.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\gimi\GimiBufferCompute.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiFormatText.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiTextRender.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiRuntime.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureCatalog.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTexturePayload.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureStream.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\textures\MiTextureStorage.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories Condition="'$(MiDirectStorageInclude)' != ''">$(MiDirectStorageInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions Condition="'$(MiDirectStorageInclude)' != ''">MI_DIRECTSTORAGE_SDK;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiMesh.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiOverlay.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiMaterial.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiVertexContract.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="mods\zzmi\ZzmiDx12.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiShaderSource.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiShaderTools.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="mods\gimi\GimiDxbcBridge.cpp">
@@ -1420,11 +1461,19 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="mods\gimi\GimiOutlineContract.h" />
     <ClInclude Include="mods\gimi\GimiDxbcBridge.h" />
     <ClInclude Include="mods\gimi\GimiConfig.h" />
+    <ClInclude Include="mods\gimi\GimiResourceTypes.h" />
+    <ClInclude Include="mods\gimi\GimiDx11Plan.h" />
+    <ClInclude Include="mods\gimi\GimiCaptureDiagnostics.h" />
     <ClInclude Include="mods\gimi\GimiPlan.h" />
     <ClInclude Include="mods\gimi\GimiCommands.h" />
     <ClInclude Include="mods\gimi\GimiUserState.h" />
+    <ClInclude Include="mods\gimi\MiRocketCatalog.h" />
+    <ClInclude Include="mods\gimi\GimiSelection.h" />
+    <ClInclude Include="mods\gimi\GimiSelectionPlan.h" />
     <ClInclude Include="mods\gimi\GimiExpression.h" />
+    <ClInclude Include="mods\gimi\GimiCompileDiagnostic.h" />
     <ClInclude Include="mods\gimi\GimiIdentity.h" />
+    <ClInclude Include="mods\gimi\GimiIndexContent.h" />
     <ClInclude Include="mods\gimi\GimiFormats.h" />
     <ClInclude Include="mods\gimi\GimiDds.h" />
     <ClInclude Include="mods\gimi\GimiResources.h" />
@@ -1434,8 +1483,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="mods\gimi\GimiDrawCache.h" />
     <ClInclude Include="mods\gimi\GimiDx11Resources.h" />
     <ClInclude Include="mods\gimi\GimiDx11Executor.h" />
+    <ClInclude Include="mods\gimi\GimiDx11Raster.h" />
+    <ClInclude Include="mods\gimi\GimiBufferCompute.h" />
     <ClInclude Include="mods\gimi\GimiFormatText.h" />
     <ClInclude Include="mods\gimi\GimiRuntime.h" />
+    <ClInclude Include="mods\MiWorkLane.h" />
+    <ClInclude Include="mods\textures\MiTextureCatalog.h" />
+    <ClInclude Include="mods\textures\MiTexturePayload.h" />
+    <ClInclude Include="mods\textures\MiTextureStorage.h" />
+    <ClInclude Include="mods\textures\MiTextureStream.h" />
     <ClInclude Include="mods\gimi\GimiPresentSource.h" />
     <ClInclude Include="mods\gimi\GimiShaderSource.h" />
   </ItemGroup>
@@ -1447,11 +1503,15 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="runtime\SwapchainColorSpace.h" />
     <ClInclude Include="runtime\GameIdentity.h" />
     <ClInclude Include="runtime\HookCpuTiming.h" />
+    <ClInclude Include="runtime\PipelineTiming.h" />
+    <ClInclude Include="runtime\DeferredDestroy.h" />
     <ClInclude Include="dlssnr\DlssNrStageTiming.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Inputs.cpp" />
-    <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Lifetime.cpp" />
+    <ClCompile Include="framegen\dlssg\DLSSG_Dx12_Lifetime.cpp">
+      <PreprocessorDefinitions Condition="'$(F6PresentationProbe)'=='true'">F6_PRESENTATION_PROBE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="framegen\dlssg\DLSSG_Dx12_Internal.h" />
@@ -1463,4 +1523,9 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="shaders\dlssnr\NrGpuExecutionLifetime.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClInclude Include="shaders\dlssnr\NrGpuExecutionLifetime.h" />
   </ItemGroup>
+  <Import Project="integration\neo\Hosted.targets" Condition="'$(F6LibRelease)'!='true' and '$(F6NeoSource)'!=''" />
+  <Target Name="RequireF6LibRelease" BeforeTargets="PrepareForBuild;Link" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Error Condition="'$(F6LibRelease)'!='true' or '$(F6VersionInclude)'=='' or '$(F6LinkThreads)'=='' or '$(TargetPath)'==''"
+           Text="Use build.ps1 for standard Release x64." />
+  </Target>
 </Project>

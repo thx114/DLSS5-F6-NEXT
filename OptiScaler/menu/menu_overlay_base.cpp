@@ -31,12 +31,25 @@ void MenuOverlayBase::Init(HWND InHandle, bool isUWP)
 }
 
 
-bool MenuOverlayBase::RenderMenu()
+bool MenuOverlayBase::SamplePhysicalInput()
+{
+    return Config::Instance()->OverlayMenu.value_or_default() && MenuCommon::SamplePhysicalInput();
+}
+
+bool MenuOverlayBase::RenderMenu(bool inputSampled)
 {
     if (!Config::Instance()->OverlayMenu.value_or_default())
         return false;
 
-    return MenuCommon::RenderMenu();
+    return MenuCommon::RenderMenu(inputSampled);
+}
+
+void MenuOverlayBase::RecordPhysicalFrameTiming()
+{
+    if (!Config::Instance()->OverlayMenu.value_or_default())
+        return;
+
+    MenuCommon::RecordPhysicalFrameTiming();
 }
 
 void MenuOverlayBase::Present() { MenuCommon::Present(); }

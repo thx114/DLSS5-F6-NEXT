@@ -1,101 +1,4 @@
-
-#ifdef VK_MODE
-[[vk::binding(0, 0)]]
-cbuffer Params : register(b0, space0)
-#else
-cbuffer Params : register(b0)
-#endif
-{
-    uint  gMode;
-    float gWhitePoint;
-    uint  gWidth;
-    uint  gHeight;
-    float gTransferStrength;
-    float gColourStrength;
-    uint  gDebugView;
-    float gMaxRatio;
-    uint  gPassthrough;
-    float gMvScaleX;     // motion vector units -> pixels of this dispatch
-    float gMvScaleY;
-    uint  gGuideWidth;   // the motion texture's valid region
-    uint  gGuideHeight;
-    uint  gCompareMode;  // 0 off, 1 side by side, 2 wipe
-    float gCompareSplit; // where the wipe cuts, 0..1
-    float gCompareZoom;  // side by side: 1 fits the frame, 2 fills the half
-    uint  gCompareSwap;  // put the edited frame on the other side
-    uint  gTransfer;     // 0 classic, 1 matched residual -- how a below-size model comes back
-    float gDebugScale;   // what the debug views are scaled by, held still while the meter moves
-    uint  gReversibleMode; // 0 knee, 1 Neutwo+composed, 2 Neutwo+replace, 3 hybrid+composed, 4 hybrid+replace,
-                           // 5 HLG+composed, 6 PQ+composed, 7 linear+composed (ini only) -- see ProxyCurve
-    uint  gApplyModel;     // 0 output the clean frame (pass still runs), 1 apply the model's edit
-    uint  gUseGameExposure;// D3D12 source-1 only: 1 = read the game's live exposure in-shader (t4)
-    float gExposurePreMul; // the residual modes' fixed scale; game exposure now uses gPreExposure and the Trim fields below
-    uint  gSkinProtection;
-    uint  gShowSkinMask;
-    float gSkinDetail;
-    float gSkinColour;
-    float gEnvironmentDetail;
-    float gEnvironmentColour;
-    float gReplaceDetailStrength; // Replace modes only: how much native high-frequency detail is
-                                   // restored below 100% model resolution. 0 = current behaviour.
-    float gModelWorkScale; // Set from C++, not inferred from gSource's bound size -- SGSR1's
-                           // pre-resolve enlarge (DX12) makes that read native once it succeeds,
-                           // even though the model itself ran small. 1.0 = not reduced.
-    float gPreExposure;
-    uint  gExposureSourceWidth;
-    uint  gExposureSourceHeight;
-    uint  gMeterCopiesExposure; // meter mode: 1 courier the game's exposure, 0 average every tile pixel
-    float gExposureTrim;
-    uint  gUseExposureWhitePoint; // 1 = automatic exposure, read in-shader (t4 on D3D12, the motion slot on Vulkan)
-    uint  gExposureTrimAnchorCount;
-    uint  gExposureTrimPreview;
-    float gExposureTrimAnchorExposure0;
-    float gExposureTrimAnchorTrim0;
-    float gExposureTrimAnchorExposure1;
-    float gExposureTrimAnchorTrim1;
-    float gExposureTrimAnchorExposure2;
-    float gExposureTrimAnchorTrim2;
-    float gExposureTrimAnchorExposure3;
-    float gExposureTrimAnchorTrim3;
-    float gExposureTrimAnchorExposure4;
-    float gExposureTrimAnchorTrim4;
-    float gExposureTrimAnchorExposure5;
-    float gExposureTrimAnchorTrim5;
-    float gExposureTrimAnchorExposure6;
-    float gExposureTrimAnchorTrim6;
-    float gExposureTrimAnchorExposure7;
-    float gExposureTrimAnchorTrim7;
-    float gAutoExposureShadowProtection;
-    // How much of a multipass boundary's raw answer to take, versus staying at this pass's own
-    // proxy. 1.0 = today's behaviour. See DlssNrConstants::PassFeedback for the full comment.
-    float gPassFeedback;
-    // Multiplies the base white point read from the live exposure sample. Automatic following the game's exposure binds
-    // the game's texture and puts the learned calibration here (DlssNr_FollowGame.h). 0 (unset) and 1 are the identity.
-    float gExposureBaseScale;
-    // Colour encoding override where the game's frame is read and written: 3 gamma 2.2, 4 PQ, anything else none.
-    // See DlssNrConstants::InputEncoding.
-    uint  gInputEncoding;
-    // Resolve only: gOriginal is the game's own texture (still in gInputEncoding), not the encode's kept copy.
-    uint  gOriginalIsGameColour;
-    uint gLookMode;
-    float gLookStrength;
-    float gLookBrighten;
-    float gLookDarken;
-    float gLookColour;
-    float gLookHue;
-    float gLookShadows;
-    float gLookMidtones;
-    float gLookHighlights;
-    float gLookMaxBrighten;
-    float gLookMaxDarken;
-    float gLookMaxColour;
-    float gLookTone;
-    float gLookDetail;
-    float gLookDetailRadius;
-    float gLookHalo;
-    float gLookHaloBrightSide;
-    uint gLayerLookUiMask; // mode 14 only; t4 contains the genuine draw mask
-};
+#include "dlssnr_params.hlsli"
 
 // Bringing an impossible colour back into a possible one.
 //
@@ -452,73 +355,7 @@ static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
 // kRatioFloor, the dual-floor ratio idiom's shared constant, lives in here too (dlssnr_detail_reuse.hlsl uses it).
 #include "dlssnr_replace_curve.hlsli"
 
-// The Colour encoding override, at the edges where the game's own frame is read (encode, meters) and written back
-// (resolve). Everything between works in the two domains the pass always had -- tone-mapped sRGB (passthrough) and
-// linear light -- so a gamma 2.2 frame is re-encoded as sRGB of the same light, and a PQ frame is decoded to linear
-// BT.709 light, and both are turned back on the way out. gInputEncoding 0 (and 1, 2) converts nothing.
-//
-// The sRGB curve here is not clipped at 1: a tone-mapped frame in a float buffer can carry values above white, and
-// they must come back as they went in. It selects per channel rather than blending, so +inf stays +inf. PQ is read
-// exactly as Finished Picture reads it (dlssnr_pq.hlsli: ST 2084, BT.2020 -> BT.709), then put on the pass's scale
-// with the ITU-R BT.2408 reference white (203 nits) at 1.0. Colours outside BT.709 are clipped by the pass, as they
-// are on Finished Picture.
-#include "dlssnr_pq.hlsli"
-
-static const uint kInputGamma22 = 3u;
-static const uint kInputPq = 4u;
-static const float kScrgbPerReferenceWhite = 203.0 / 80.0; // scRGB units (80 nits) in one reference white
-
-// Per channel with a scalar ?: -- fxc has no select() and dxc (HLSL 2021) refuses a vector ?:.
-float SrgbEncodeUnclipped1(float v)
-{
-    v = max(v, 0.0);
-    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
-
-float SrgbDecodeUnclipped1(float v)
-{
-    v = max(v, 0.0);
-    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
-}
-
-float3 SrgbEncodeUnclipped(float3 v)
-{
-    return float3(SrgbEncodeUnclipped1(v.r), SrgbEncodeUnclipped1(v.g), SrgbEncodeUnclipped1(v.b));
-}
-
-float3 SrgbDecodeUnclipped(float3 v)
-{
-    return float3(SrgbDecodeUnclipped1(v.r), SrgbDecodeUnclipped1(v.g), SrgbDecodeUnclipped1(v.b));
-}
-
-// ST 2084 signal (BT.2020) -> linear BT.709 light, 1.0 = the reference white.
-float3 PqToReferenceLinear(float3 e)
-{
-    return mul(kBt2020To709, DecodePQ(e)) / kScrgbPerReferenceWhite;
-}
-
-float3 ReferenceLinearToPq(float3 l)
-{
-    return EncodePQ(mul(kBt709To2020, l * kScrgbPerReferenceWhite));
-}
-
-float3 DecodeGameColour(float3 c)
-{
-    if (gInputEncoding == kInputGamma22)
-        return SrgbEncodeUnclipped(pow(max(c, 0.0), 2.2));
-    if (gInputEncoding == kInputPq)
-        return PqToReferenceLinear(c);
-    return c;
-}
-
-float3 EncodeGameColour(float3 c)
-{
-    if (gInputEncoding == kInputGamma22)
-        return pow(SrgbDecodeUnclipped(c), 1.0 / 2.2);
-    if (gInputEncoding == kInputPq)
-        return ReferenceLinearToPq(c);
-    return c;
-}
+#include "dlssnr_game_colour.hlsli"
 
 // gOriginal in the pass's working domain, whichever texture is bound as it.
 float4 OriginalInPassDomain(float4 original)
@@ -997,89 +834,204 @@ bool LookIsNeutral()
         gLookDetail == 1.0 && gLookHalo == 0.0 && gLookHaloBrightSide == 0.0;
 }
 
-float3 ApplyLookEdit(float3 original, float3 result, float2 cmpUv, float normScale, bool proxyDomain)
+float3 ApplyNonNeutralLook(float3 original, float3 result, float2 cmpUv, float normScale, bool proxyDomain)
 {
-    // F5 final edit stage. v10.7 supplies control intent/ranges, not this algorithm.
-    // Disabled and neutral paths avoid a colour-space round trip.
-    if (gLookMode != 0)
+    float3 edit = result - original;
+    if (gLookTone != 1.0 || gLookDetail != 1.0 || gLookHalo > 0.0 || gLookHaloBrightSide > 0.0)
     {
-        if (gLookStrength == 0.0)
-            result = original;
-        else
+        // Separate the model's edit in its shared proxy domain. Sampling
+        // coordinates follow compare/zoom; clamp sampler handles edges.
+        float2 radius = float2(gLookDetailRadius * 0.01 * gHeight / gWidth,
+                               gLookDetailRadius * 0.01);
+        float3 centre = LookEditAt(cmpUv, proxyDomain);
+        float3 broad = (LookEditAt(cmpUv + float2(radius.x, 0), proxyDomain) +
+                        LookEditAt(cmpUv - float2(radius.x, 0), proxyDomain) +
+                        LookEditAt(cmpUv + float2(0, radius.y), proxyDomain) +
+                        LookEditAt(cmpUv - float2(0, radius.y), proxyDomain) + centre) / 5.0;
+        // Preserve the final compositor's local sign and magnitude: proxy
+        // low-pass only determines the broad fraction of the current edit.
+        float3 fraction = saturate(abs(broad) / max(abs(centre), 1e-5));
+        fraction *= step(0.0, broad * centre);
+        float3 broadEdit = edit * fraction;
+        float3 fineEdit = edit - broadEdit;
+        // A negative fine edit beside a bright neighbor witnesses a dark
+        // halo. A negative fine edit on the bright side of a dark neighbor
+        // witnesses a dark skirt. Uniform darkening has no fine residual.
+        float baseY = max(dot(max(original, 0.0), kLuma), 1e-5);
+        float fineY = dot(fineEdit, kLuma);
+        if (fineY < 0.0 && (gLookHalo > 0.0 || gLookHaloBrightSide > 0.0))
         {
-            float3 edit = result - original;
-            if (gLookTone != 1.0 || gLookDetail != 1.0 || gLookHalo > 0.0 || gLookHaloBrightSide > 0.0)
-            {
-                // Separate the model's edit in its shared proxy domain. Sampling
-                // coordinates follow compare/zoom; clamp sampler handles edges.
-                float2 radius = float2(gLookDetailRadius * 0.01 * gHeight / gWidth,
-                                       gLookDetailRadius * 0.01);
-                float3 broad = (LookEditAt(cmpUv + float2(radius.x, 0), proxyDomain) +
-                                LookEditAt(cmpUv - float2(radius.x, 0), proxyDomain) +
-                                LookEditAt(cmpUv + float2(0, radius.y), proxyDomain) +
-                                LookEditAt(cmpUv - float2(0, radius.y), proxyDomain) + LookEditAt(cmpUv, proxyDomain)) / 5.0;
-                // Preserve the final compositor's local sign and magnitude: proxy
-                // low-pass only determines the broad fraction of the current edit.
-                float3 centre = LookEditAt(cmpUv, proxyDomain);
-                float3 fraction = saturate(abs(broad) / max(abs(centre), 1e-5));
-                fraction *= step(0.0, broad * centre);
-                float3 broadEdit = edit * fraction;
-                float3 fineEdit = edit - broadEdit;
-                // A negative fine edit beside a bright neighbor witnesses a dark
-                // halo. A negative fine edit on the bright side of a dark neighbor
-                // witnesses a dark skirt. Uniform darkening has no fine residual.
-                float baseY = max(dot(max(original, 0.0), kLuma), 1e-5);
-                float fineY = dot(fineEdit, kLuma);
-                if (fineY < 0.0 && (gLookHalo > 0.0 || gLookHaloBrightSide > 0.0))
-                {
-                    float north = dot(max(LookBaseAt(cmpUv + float2(0, radius.y), normScale, proxyDomain), 0.0), kLuma);
-                    float south = dot(max(LookBaseAt(cmpUv - float2(0, radius.y), normScale, proxyDomain), 0.0), kLuma);
-                    float east = dot(max(LookBaseAt(cmpUv + float2(radius.x, 0), normScale, proxyDomain), 0.0), kLuma);
-                    float west = dot(max(LookBaseAt(cmpUv - float2(radius.x, 0), normScale, proxyDomain), 0.0), kLuma);
-                    float high = max(max(north, south), max(east, west));
-                    float low = min(min(north, south), min(east, west));
-                    float brightNeighbor = saturate((high-baseY)/max(high, 1e-5));
-                    float darkNeighbor = saturate((baseY-low)/baseY);
-                    float suppression = max(gLookHalo * brightNeighbor, gLookHaloBrightSide * darkNeighbor);
-                    fineEdit -= original / baseY * fineY * suppression;
-                }
-                edit = broadEdit * gLookTone + fineEdit * gLookDetail;
-            }
-            float3 candidate = max(original + edit, 0.0);
-            float lo = max(dot(max(original, 0.0), kLuma), 1e-5);
-            float ln = max(dot(candidate, kLuma), 1e-5);
-            float t = saturate(lo);
-            float zone = gLookShadows * (1.0-t)*(1.0-t) +
-                         gLookMidtones * 2.0*t*(1.0-t) + gLookHighlights*t*t;
-            float amount = gLookStrength * zone;
-            float stops = clamp(log2(ln / lo), -32.0, 32.0);
-            stops *= amount * (stops >= 0.0 ? gLookBrighten : gLookDarken);
-            // Smooth ceilings/floors approach the configured stop bound.
-            if (stops > 0.0 && gLookMaxBrighten > 0.0)
-                stops = gLookMaxBrighten * (1.0-exp(-stops/gLookMaxBrighten));
-            if (stops < 0.0 && gLookMaxDarken > 0.0)
-                stops = -gLookMaxDarken * (1.0-exp(stops/gLookMaxDarken));
-            float3 baseChroma = original / lo;
-            float3 change = candidate / ln - baseChroma;
-            float3 axis = baseChroma - 1.0;
-            float axis2 = dot(axis, axis);
-            float3 radial = axis2 > 1e-5 ? axis * dot(change, axis) / axis2 : change;
-            change = (radial * gLookColour + (change-radial) * gLookHue) * amount;
-            change -= dot(change, kLuma);
-            if (gLookMaxColour > 0.0)
-            {
-                float magnitude = length(change);
-                float cap = exp2(gLookMaxColour)-1.0;
-                float bounded = cap * (1.0-exp(-magnitude/max(cap, 1e-6)));
-                change *= bounded / max(magnitude, 1e-5);
-            }
-            if (!LookIsNeutral())
-                result = ClampAp1((baseChroma + change) * lo * exp2(clamp(stops, -32.0, 32.0)));
-            if (!all(isfinite(result))) result = original;
+            float north = dot(max(LookBaseAt(cmpUv + float2(0, radius.y), normScale, proxyDomain), 0.0), kLuma);
+            float south = dot(max(LookBaseAt(cmpUv - float2(0, radius.y), normScale, proxyDomain), 0.0), kLuma);
+            float east = dot(max(LookBaseAt(cmpUv + float2(radius.x, 0), normScale, proxyDomain), 0.0), kLuma);
+            float west = dot(max(LookBaseAt(cmpUv - float2(radius.x, 0), normScale, proxyDomain), 0.0), kLuma);
+            float high = max(max(north, south), max(east, west));
+            float low = min(min(north, south), min(east, west));
+            float brightNeighbor = saturate((high-baseY)/max(high, 1e-5));
+            float darkNeighbor = saturate((baseY-low)/baseY);
+            float suppression = max(gLookHalo * brightNeighbor, gLookHaloBrightSide * darkNeighbor);
+            fineEdit -= original / baseY * fineY * suppression;
         }
+        edit = broadEdit * gLookTone + fineEdit * gLookDetail;
+    }
+    float3 candidate = max(original + edit, 0.0);
+    float lo = max(dot(max(original, 0.0), kLuma), 1e-5);
+    float ln = max(dot(candidate, kLuma), 1e-5);
+    float t = saturate(lo);
+    float zone = gLookShadows * (1.0-t)*(1.0-t) +
+                 gLookMidtones * 2.0*t*(1.0-t) + gLookHighlights*t*t;
+    float amount = gLookStrength * zone;
+    float stops = clamp(log2(ln / lo), -32.0, 32.0);
+    stops *= amount * (stops >= 0.0 ? gLookBrighten : gLookDarken);
+    // Smooth ceilings/floors approach the configured stop bound.
+    if (stops > 0.0 && gLookMaxBrighten > 0.0)
+        stops = gLookMaxBrighten * (1.0-exp(-stops/gLookMaxBrighten));
+    if (stops < 0.0 && gLookMaxDarken > 0.0)
+        stops = -gLookMaxDarken * (1.0-exp(stops/gLookMaxDarken));
+    float3 baseChroma = original / lo;
+    float3 change = candidate / ln - baseChroma;
+    float3 axis = baseChroma - 1.0;
+    float axis2 = dot(axis, axis);
+    float3 radial = axis2 > 1e-5 ? axis * dot(change, axis) / axis2 : change;
+    change = (radial * gLookColour + (change-radial) * gLookHue) * amount;
+    change -= dot(change, kLuma);
+    if (gLookMaxColour > 0.0)
+    {
+        float magnitude = length(change);
+        float cap = exp2(gLookMaxColour)-1.0;
+        float bounded = cap * (1.0-exp(-magnitude/max(cap, 1e-6)));
+        change *= bounded / max(magnitude, 1e-5);
+    }
+    result = ClampAp1((baseChroma + change) * lo * exp2(clamp(stops, -32.0, 32.0)));
+    return all(isfinite(result)) ? result : original;
+}
+
+float3 ApplyLookEdit(float3 original, float3 result, float2 cmpUv, float normScale)
+{
+    if (gLookMode == 0) return result;
+    if (gLookStrength == 0.0) return original;
+    if (LookIsNeutral()) return all(isfinite(result)) ? result : original;
+    return ApplyNonNeutralLook(original, result, cmpUv, normScale, false);
+}
+
+float3 ApplyRegionStrengths(float3 source, float3 edited, float detail, float colour)
+{
+    if (detail == 0.0 && colour == 0.0) return source;
+    if (detail == 1.0 && colour == 1.0) return edited;
+    const float baseY = dot(max(source, 0.0), kLuma);
+    const float editedY = dot(max(edited, 0.0), kLuma);
+    const float3 baseChroma = source / max(baseY, 1e-6);
+    const float3 editedChroma = edited / max(editedY, 1e-6);
+    return ClampAp1(lerp(baseChroma, editedChroma, colour) * lerp(baseY, editedY, detail));
+}
+
+// Keep the warm skin response and include softly lit rose tones found on
+// cel-shaded skin. Limit the rose extension to muted colours.
+float FaithfulSkinWeight(float3 sourceLight)
+{
+    const float3 lab = ToOkLab(max(sourceLight, 0.0));
+    const float chroma = length(lab.yz);
+    const float alignment = dot(lab.yz, float2(0.642788, 0.766044)) / max(chroma, 1e-6);
+    const float roseAlignment = dot(lab.yz, float2(0.923880, 0.382683)) / max(chroma, 1e-6);
+    const float rose = smoothstep(0.90, 0.975, roseAlignment) * (1.0 - smoothstep(0.08, 0.12, chroma));
+    return max(smoothstep(0.80, 0.98, alignment), rose) * smoothstep(0.014, 0.040, chroma) *
+           (1.0 - smoothstep(0.12, 0.21, chroma)) * smoothstep(0.22, 0.37, lab.x);
+}
+
+float3 FaithfulSkinEdit(float3 sourceLight, float3 editedLight)
+{
+    const float baseY = dot(max(sourceLight, 0.0), kLuma);
+    const float editedY = dot(max(editedLight, 0.0), kLuma);
+    const float editStops = log2(max(editedY, 1e-6) / max(baseY, 1e-6)) * gSkinDetail;
+    // Keep some local shading. The soft knee bounds brightening and darkening
+    // even when SkinDetail is set above one or the model returns black.
+    const float stops = 0.70 * editStops / (1.0 + abs(editStops) / 1.5);
+    const float3 baseChroma = sourceLight / max(baseY, 1e-6);
+    const float3 editedChroma = editedY > 1e-6 ? editedLight / editedY : baseChroma;
+    return ClampAp1(lerp(baseChroma, editedChroma, 0.20 * gSkinColour) * (baseY * exp2(stops)));
+}
+
+float CustomSkinWeight(float3 delta)
+{
+    const float luma = dot(delta, kLuma);
+    const float distance = length(delta - luma) + 0.45 * abs(luma);
+    return 1.0 - smoothstep(gSkinTargetRange * 0.5, gSkinTargetRange, distance);
+}
+
+float ExtraSkinWeight(float3 display, uint swatch)
+{
+    [branch] if (swatch == 0u)
+        return 0.0;
+    const uint rgb = swatch - 1u;
+    return CustomSkinWeight(display - float3(rgb >> 16, (rgb >> 8) & 255u, rgb & 255u) / 255.0);
+}
+
+float3 ApplyRegionalEdit(float3 source, float3 edited, float normScale)
+{
+    [branch] if (gSkinProtection == 2u)
+    {
+        // Passthrough is sRGB; HDR is already linear and normalized to paper
+        // white. Keep hue and exposure math in linear light in either case.
+        const float3 sourceLight = gPassthrough != 0 ? SrgbDecodeUnclipped(source) : source / normScale;
+        float mask;
+        [branch] if (gSkinTargetRange > 0.0)
+        {
+            const float3 display = gPassthrough != 0 ? saturate(source) : LinearToSrgb(saturate(sourceLight));
+            // Allow modest shading changes within the chosen colour family.
+            mask = CustomSkinWeight(display - float3(gSkinTargetR, gSkinTargetG, gSkinTargetB));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb2));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb3));
+            mask = max(mask, ExtraSkinWeight(display, gSkinTargetRgb4));
+        }
+        else
+            mask = FaithfulSkinWeight(sourceLight);
+        if (gShowSkinMask != 0) return mask.xxx * normScale;
+        if (all(source == edited)) return edited;
+        const float3 environment = ApplyRegionStrengths(source, edited, gEnvironmentDetail, gEnvironmentColour);
+        [branch] if (mask <= 0.0) return environment;
+
+        float3 skin = source;
+        if (gSkinDetail != 0.0 || gSkinColour != 0.0)
+        {
+            const float3 editedLight = gPassthrough != 0 ? SrgbDecodeUnclipped(edited) : edited / normScale;
+            const float3 skinLight = FaithfulSkinEdit(sourceLight, editedLight);
+            skin = gPassthrough != 0 ? SrgbEncodeUnclipped(skinLight) : skinLight * normScale;
+        }
+        return mask >= 1.0 ? skin : lerp(environment, skin, mask);
     }
 
-    return result;
+    const float3 displayRgb = gPassthrough != 0 ? source : LinearToSrgb(saturate(source / normScale));
+    const float mask = SkinColourWeight(displayRgb);
+    if (gShowSkinMask != 0) return mask.xxx * normScale;
+    return ApplyRegionStrengths(source, edited, lerp(gEnvironmentDetail, gSkinDetail, mask),
+                                lerp(gEnvironmentColour, gSkinColour, mask));
+}
+
+float3 ApplyLayerLook(float3 base, float3 raw, uint2 pixel)
+{
+    const float3 rawRgb = SanitizeFinite3(raw, 0.5);
+    // Preserve exact endpoints without going through the working colour domain.
+    if (gLookMode == 0 || LookIsNeutral())
+    {
+        if (gPassthrough != 0 || (all(base >= 0.0) && all(base <= 1.0) &&
+                                  all(rawRgb >= 0.0) && all(rawRgb <= 1.0))) return rawRgb;
+        return CubeScaleResidual(base, rawRgb);
+    }
+    if (gLookStrength == 0.0) return base;
+    const float3 restored = CubeScaleResidual(base, rawRgb);
+    const float2 uv = (float2(pixel) + 0.5) / float2(gWidth, gHeight);
+    const float3 workingBase = LayerLookToWorking(base);
+    const float3 looked = ApplyNonNeutralLook(workingBase, LayerLookToWorking(restored), uv, 1.0, true);
+    const float3 encoded = LayerLookToProxy(SanitizeFinite3(looked, workingBase));
+    return CubeScaleResidual(base, SanitizeFinite3(encoded, base));
+}
+
+float3 FeedbackProxy(float3 base, float3 raw)
+{
+    // Preserve hue when restoring the next model's [0,1] input. At feedback
+    // 1 take the restored value exactly; lerp would add another rounding.
+    const float3 restored = CubeScaleResidual(base, SanitizeFinite3(raw, 0.5));
+    return saturate(gPassFeedback >= 1.0 ? restored : base + gPassFeedback * (restored - base));
 }
 
 [numthreads(8, 8, 1)]
@@ -1468,71 +1420,38 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     }
     if (gMode == 14)
     {
-        float4 raw = gSource.Load(int3(id.xy, 0));
-        // t4 is the existing optional SRV slot, bound to the true R8 draw mask
-        // for this mode only. Exact native pixel coordinates; never depth, a
-        // stand-in texture, model history or an inferred resize. Preserve the
-        // pre-Look model answer, not the pre-model proxy or another layer.
+        float4 answer = gSource.Load(int3(id.xy, 0));
         #ifndef VK_MODE
-        if (gLayerLookUiMask != 0 && gExposure.Load(int3(id.xy, 0)).r > 0.0)
+        const bool feedNext = (gLayerLookFlags & 2u) != 0;
+        const bool shielded = (gLayerLookFlags & 1u) != 0 && gExposure.Load(int3(id.xy, 0)).r > 0.0;
+        if (shielded && !feedNext)
         {
-            gTarget[id.xy] = raw;
+            gTarget[id.xy] = answer;
             return;
         }
         #endif
-        float3 base = SanitizeFinite3(gModel.Load(int3(id.xy, 0)).rgb, 0.5);
-        float3 rawRgb = SanitizeFinite3(raw.rgb, 0.5);
-        float3 restored = CubeScaleResidual(base, rawRgb);
-        // Exact no-op/zero endpoints avoid lossy round trips through inverse
-        // proxy curves (and their poles). The current layer's input is the base.
-        if (gLookMode == 0 || LookIsNeutral())
+        const float3 base = SanitizeFinite3(gModel.Load(int3(id.xy, 0)).rgb, 0.5);
+        #ifndef VK_MODE
+        if (!shielded)
+        #endif
+            answer.rgb = ApplyLayerLook(base, answer.rgb, id.xy);
+        #ifndef VK_MODE
+        if (feedNext)
         {
-            // An already-valid proxy needs no residual arithmetic either:
-            // base + (answer-base) can lose one ULP near an inverse pole.
-            if (gPassthrough != 0 || (all(base >= 0.0) && all(base <= 1.0) &&
-                                      all(rawRgb >= 0.0) && all(rawRgb <= 1.0)))
-                restored = rawRgb;
-            gTarget[id.xy] = float4(restored, raw.a);
-            return;
+            // Match the old typed Look scratch store/load before clamping.
+            if ((gLayerLookFlags & 4u) != 0)
+                answer.rgb = f16tof32(f32tof16(answer.rgb));
+            answer.rgb = FeedbackProxy(base, answer.rgb);
         }
-        if (gLookStrength == 0.0)
-        {
-            gTarget[id.xy] = float4(base, raw.a);
-            return;
-        }
-        float2 uv = (float2(id.xy) + 0.5) / float2(gWidth, gHeight);
-        float3 workingBase = LayerLookToWorking(base);
-        float3 looked = ApplyLookEdit(workingBase, LayerLookToWorking(restored), uv, 1.0, true);
-        float3 encoded = LayerLookToProxy(SanitizeFinite3(looked, workingBase));
-        gTarget[id.xy] = float4(CubeScaleResidual(base, SanitizeFinite3(encoded, base)), raw.a);
+        #endif
+        gTarget[id.xy] = answer;
         return;
     }
     if (gMode == 12)
     {
-        // An intermediate pass's raw answer, restored to the same [0,1]-per-channel range the
-        // encode step guarantees every pass's input, before it becomes the next pass's input.
-        // Not a re-run of the encode curve: the value is already in the encoded domain, so only
-        // the channel range needs restoring, not a second knee/Neutwo/Hybrid transform.
-        //
-        // CubeScaleResidual against this pass's own proxy (gModel, already valid), not a per-channel
-        // saturate: shrinks the model's edit (raw - proxy) by one scalar until it re-enters the unit
-        // cube, so an overshooting channel doesn't get clipped alone and shift hue -- same reasoning
-        // as the Replace guard and Composed boundedRatio elsewhere in this file.
-        float4 raw = gSource.Load(int3(id.xy, 0));
-        float4 proxy = gModel.Load(int3(id.xy, 0));
-        float3 sanProxy = SanitizeFinite3(proxy.rgb, 0.5);
-        float3 restored = CubeScaleResidual(sanProxy, SanitizeFinite3(raw.rgb, 0.5));
-        // Under-relax the hand-off to the next pass: 1.0 (default) takes the full restored answer,
-        // exactly today's behaviour. Below 1.0, blend back toward this pass's own proxy instead --
-        // the next pass then receives something closer to what the model was actually trained on
-        // (a frame it has not already edited) rather than compounding further off-distribution with
-        // every extra pass. A convex combination of two values already in the unit cube (proxy is
-        // guaranteed valid; restored was just range-restored above) cannot itself leave the cube, so
-        // this needs no additional clamp. The >= 1.0 branch is required, not an optimisation: lerp's
-        // own rounding (proxy + 1*(restored-proxy)) is not guaranteed bit-exact to `restored`, and
-        // this path must be exact so PassFeedback=1 is provably identical to code that predates it.
-        float3 damped = gPassFeedback >= 1.0 ? restored : sanProxy + gPassFeedback * (restored - sanProxy);
-        gTarget[id.xy] = float4(saturate(damped), raw.a);
+        const float4 raw = gSource.Load(int3(id.xy, 0));
+        const float3 base = SanitizeFinite3(gModel.Load(int3(id.xy, 0)).rgb, 0.5);
+        gTarget[id.xy] = float4(FeedbackProxy(base, raw.rgb), raw.a);
         return;
     }
     if (gMode == 2)
@@ -2017,32 +1936,13 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     if (IsReplace(gReversibleMode) && gPassthrough == 0)
         result = ApplyReplaceGuard(result, original, originalLuma, guard);
 
-    result = ApplyLookEdit(original, result, cmpUv, normScale, false);
+    result = ApplyLookEdit(original, result, cmpUv, normScale);
 
     // Back out of the normalised space the composition worked in.
     result *= normScale;
 
-    if (gSkinProtection != 0)
-    {
-        // Classify the untouched frame, never NR's recoloured output. Controls
-        // attenuate the final edit, including replace mode and all model passes.
-        float3 displayRgb = gPassthrough != 0 ? original : LinearToSrgb(saturate(original));
-        float mask = SkinColourWeight(displayRgb);
-        float detail = lerp(gEnvironmentDetail, gSkinDetail, mask);
-        float colour = lerp(gEnvironmentColour, gSkinColour, mask);
-        float baseY = dot(max(originalSample.rgb, 0.0), kLuma);
-        float editedY = dot(max(result, 0.0), kLuma);
-        float wantedY = lerp(baseY, editedY, detail);
-        float3 baseChroma = originalSample.rgb / max(baseY, 1e-6);
-        float3 editedChroma = result / max(editedY, 1e-6);
-        // Exact endpoints avoid changing the default image or fully protected pixels.
-        if (detail == 0.0 && colour == 0.0)
-            result = originalSample.rgb;
-        else if (detail != 1.0 || colour != 1.0)
-            result = ClampAp1(lerp(baseChroma, editedChroma, colour) * wantedY);
-        if (gShowSkinMask != 0)
-            result = mask.xxx * normScale;
-    }
+    [branch] if (gSkinProtection != 0)
+        result = ApplyRegionalEdit(originalSample.rgb, result, normScale);
 
     // The side being shown untouched takes the frame as it arrived, past every step above.
     if (showOriginal)

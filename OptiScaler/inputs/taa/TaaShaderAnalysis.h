@@ -3,6 +3,7 @@
 #include "TaaProfile.h"
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
+#include <dxgiformat.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@ struct Constant { unsigned slot=0, offset=0; bool operator==(const Constant&) co
 struct Recipe {
     Profile profile;
     unsigned historySlot=0;
+    DXGI_FORMAT colorView=DXGI_FORMAT_UNKNOWN; // required view of an identified colour contract
     std::optional<Constant> zParameters;
     // Recognizing temporal reprojection does not prove raster jitter. Some
     // engines apply it in the vertex/projection pass rather than this shader.
@@ -35,15 +37,19 @@ struct ObservationContract {
     std::vector<ObservationRole> roles;
     CapturePolicy capture=CapturePolicy::Consecutive;
 };
+inline bool ContentMatches(const void* bytes,size_t size,size_t expectedSize,uint64_t hash,uint64_t expectedHash) {
+    if(!bytes||size!=expectedSize||hash!=expectedHash)return false;
+    uint64_t actual=0xcbf29ce484222325ull;
+    for(size_t i=0;i<size;++i){actual^=static_cast<const unsigned char*>(bytes)[i];actual*=0x100000001b3ull;}
+    return actual==expectedHash;
+}
 inline std::optional<ObservationContract> Observe(const void* bytes,size_t size,uint64_t hash) {
     // PID33600's complete DXBC: size + whole-byte FNV + embedded DXBC checksum.
     // SHA256 E801EE77421186D363AF5AB55E3F108E3A8247D484FA13AB61AD4CCFF280F8AC.
     // This known unresolved program needs same-draw CB/state and producer evidence.
     static constexpr unsigned char checksum[]{0x61,0xc1,0xdd,0xe0,0x88,0xe9,0x02,0xc0,0x90,0x51,0x1b,0xe4,0x7e,0xf0,0x7e,0xca};
     if(!bytes||size!=4668||hash!=0xB12FF59247A26796ull||std::memcmp(static_cast<const unsigned char*>(bytes)+4,checksum,sizeof(checksum)))return {};
-    uint64_t actual=0xcbf29ce484222325ull;
-    for(size_t i=0;i<size;++i){actual^=static_cast<const unsigned char*>(bytes)[i];actual*=0x100000001b3ull;}
-    if(actual!=hash)return {};
+    if(!ContentMatches(bytes,size,4668,hash,0xB12FF59247A26796ull))return {};
     return ObservationContract{"conditional-packed-temporal-v1",{{0,"depth_hint"},{1,"motion_hint"},{2,"color_hint"},{3,"history_hint"},{4,"classification_hint"}},CapturePolicy::SeedThenJoined};
 }
 struct Result {
@@ -438,6 +444,11 @@ inline Result Analyze(const void* bytes,size_t size,Stage stage,uint64_t hash,st
     const std::string_view text(static_cast<const char*>(disassembly->GetBufferPointer()),disassembly->GetBufferSize());
     if(assembly)assembly->assign(text.data(),text.size());
     const Coordinates ir(text);
+    // This exact scene-radiance resolve (PID29148/PS0835) sharpens and clips
+    // HDR RGB at 64500 without a display transfer. Its source uses the HDR SR
+    // intent, unlike generic coordinate-only recipes. This is a byte/role
+    // contract, never a floating-format or executable-name heuristic.
+    const bool radianceResolve=stage==Stage::Pixel&&ContentMatches(bytes,size,4384,hash,0x0835130E06208EA4ull);
     result.threadsX=ir.threadsX;result.threadsY=ir.threadsY;
     result.constantBuffers=ir.constantBuffers;
     if(stage==Stage::Pixel)result.observation=Observe(bytes,size,hash);
@@ -528,6 +539,9 @@ inline Result Analyze(const void* bytes,size_t size,Stage stage,uint64_t hash,st
         }
         if(!output)continue;
         p.motionSlot=motionSlot;p.encoding=*encoding;p.jitterSlot=jitter[0].slot;p.jitterOffsetX=jitter[0].offset;p.jitterOffsetY=jitter[1].offset;
+        if(radianceResolve&&p.colorSlot==1&&recipe.historySlot==2&&p.motionSlot==3&&p.outputSlot==0) {
+            p.hdr=true;p.hdrDeclared=true;recipe.colorView=DXGI_FORMAT_R11G11B10_FLOAT;
+        }
         const auto duplicate=std::find_if(result.recipes.begin(),result.recipes.end(),[&](const Recipe& r){return r.profile==p&&r.historySlot==recipe.historySlot;});
         if(duplicate==result.recipes.end())result.recipes.push_back(recipe);
     }

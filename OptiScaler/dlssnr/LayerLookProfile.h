@@ -58,9 +58,11 @@ struct Profile
     bool protectUi = false;
     std::array<float, 16> values {};
 };
-inline float Bound(float value, const Parameter& p)
+// low/high describe the drag rail only. Typed finite values survive persistence,
+// inheritance and GPU upload unchanged. Non-finite input uses the neutral value.
+inline float Sanitize(float value, const Parameter& p)
 {
-    return std::isfinite(value) ? std::clamp(value, p.low, p.high) : p.neutral;
+    return std::isfinite(value) ? value : p.neutral;
 }
 template<class Storage, class Visitor> void Visit(Storage& storage, Visitor visitor)
 {
@@ -85,7 +87,7 @@ template<class Storage> Profile Capture(const Storage& storage)
 {
     Profile result;
     result.enabled = storage.DlssNrLookMode.value_or_default();
-    Visit(storage, [&](unsigned i, const auto& option) { result.values[i] = Bound(option.value_or_default(), Parameters[i]); });
+    Visit(storage, [&](unsigned i, const auto& option) { result.values[i] = Sanitize(option.value_or_default(), Parameters[i]); });
     return result;
 }
 // Runtime policy must not rewrite the legacy INI value or any Look parameter.
@@ -124,7 +126,7 @@ template<class Configuration> Profile Resolve(const Configuration& config, unsig
         if (overrides == 0) continue;
         Visit(storage, [&](unsigned i, const auto& option) {
             if ((overrides & (uint32_t{1} << i)) != 0)
-                result.values[i] = Bound(option.value_or_default(), Parameters[i]);
+                result.values[i] = Sanitize(option.value_or_default(), Parameters[i]);
         });
     }
     result.enabled = config.DlssNrLayerLookMode.value_or_default() && enabled;
@@ -139,7 +141,7 @@ template<class Storage> void Reset(Storage& storage)
     storage.uiMask = 0u;
     Visit(storage, [](unsigned i, auto& option) { option = Parameters[i].neutral; });
 }
-// Exact bounded GPU profile values; explicit scalar bits, never padding.
+// Exact finite GPU profile values; explicit scalar bits, never padding.
 inline uint64_t Revision(const Profile& profile)
 {
     if (!profile.enabled) return 0;
@@ -154,14 +156,8 @@ inline uint64_t Revision(const Profile& profile)
     if (profile.protectUi) { hash ^= 1u; hash *= 1099511628211ull; }
     return hash;
 }
-template<class Configuration> uint64_t ChainRevision(const Configuration& config, unsigned activePassCount)
+inline uint64_t AppendRevision(uint64_t chain, unsigned pass, uint64_t revision)
 {
-    uint64_t hash = 0;
-    for (unsigned pass = 0; pass < std::min(activePassCount, MaxPassCount); ++pass)
-    {
-        const auto profile = Resolve(config, pass);
-        if (profile.enabled) hash = (hash * 1000003ull) ^ Revision(profile) ^ (uint64_t(pass + 1) << 56);
-    }
-    return hash;
+    return (chain * 1000003ull) ^ revision ^ (uint64_t(pass + 1) << 56);
 }
 }

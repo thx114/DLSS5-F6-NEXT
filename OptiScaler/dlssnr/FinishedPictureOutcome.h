@@ -47,6 +47,7 @@ struct FinishedPictureOutcome
     uint64_t fenceValue = 0;
     // Endpoint identity is independent of whether any commands were submitted.
     uint64_t endpointSerial = 0, owner = 0, device = 0, producerQueue = 0;
+    uint64_t sceneAttempt = 0, sceneSnapshot = 0;
     uint32_t thread = 0;
     bool bridgeEndpoint = false;
     // Correlation/veto only. Never completion or permission to retire a texture.

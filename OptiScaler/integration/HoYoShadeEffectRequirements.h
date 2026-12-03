@@ -12,7 +12,7 @@ inline bool Effect(std::string_view path, std::string_view name) noexcept {
 enum class Status { Ready, DefinitionUnknown, LaunchpadMissing, LaunchpadOrder, NormalsUnknown };
 struct Plan {
     Status status = Status::Ready;
-    bool depth = false, launchpadNormals = false;
+    bool depth = false, launchpadNormals = false, mxaoDepthInput = false;
     int normalsMode = -1;
 };
 template<class Source> Plan Inspect(const Source& source) noexcept {
@@ -25,7 +25,11 @@ template<class Source> Plan Inspect(const Source& source) noexcept {
             plan.depth = true;
             if (technique.name == "MartysMods_Launchpad") launchpad = i;
         }
-        if (Effect(technique.effect, "MartysMods_MXAO.fx")) { plan.depth = true; mxao = i; }
+        if (Effect(technique.effect, "MartysMods_MXAO.fx")) {
+            plan.depth = true;
+            plan.mxaoDepthInput |= technique.name == "MartysMods_MXAO";
+            mxao = i;
+        }
     }
     float blend = 1.0f;
     for (const auto& uniform : source.uniforms) {

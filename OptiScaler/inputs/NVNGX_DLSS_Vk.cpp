@@ -694,15 +694,15 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
     VkInstance VulkanInstance, VkPhysicalDevice PhysicalDevice,
     const NVSDK_NGX_FeatureDiscoveryInfo* FeatureDiscoveryInfo, NVSDK_NGX_FeatureRequirement* OutSupported)
 {
+    if (!FeatureDiscoveryInfo) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    NVSDK_NGX_FeatureRequirement ignored{};
+    if (!OutSupported) OutSupported = &ignored;
     LOG_DEBUG("for FeatureID: {0}", (int) FeatureDiscoveryInfo->FeatureID);
 
     if (FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_SuperSampling ||
         (State::Instance().activeFgInput == FGInput::NvngxFG && Nvngx_FG::isVulkanAvailable() &&
          FeatureDiscoveryInfo->FeatureID == NVSDK_NGX_Feature_FrameGeneration))
     {
-        if (OutSupported == nullptr)
-            OutSupported = new NVSDK_NGX_FeatureRequirement();
-
         OutSupported->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
         OutSupported->MinHWArchitecture = 0;
 
@@ -714,7 +714,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureRequirements(
     if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::NVNGXModule() == nullptr)
         NVNGXProxy::InitNVNGX();
 
-    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::D3D12_GetFeatureRequirements() != nullptr)
+    if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::VULKAN_GetFeatureRequirements() != nullptr)
     {
         LOG_DEBUG("calling NVNGXProxy::VULKAN_GetFeatureRequirements");
         auto result = NVNGXProxy::VULKAN_GetFeatureRequirements()(VulkanInstance, PhysicalDevice, FeatureDiscoveryInfo,
@@ -1021,7 +1021,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     }
 
     auto handleId = InFeatureHandle->Id;
-    if (VkContexts[handleId].feature == nullptr) // prevent source api name flicker when dlssg is active
+    auto foundContext = VkContexts.find(handleId);
+    if (foundContext == VkContexts.end() || !foundContext->second.feature) // prevent source api name flicker when dlssg is active
         state.setInputApiName = state.currentInputApiName;
 
     const auto targetApiName =
@@ -1076,8 +1077,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     if (InCallback)
         LOG_WARN("callback exist");
 
-    IFeature_Vk* deviceContext = nullptr;
-    auto contextData = &VkContexts[handleId];
+    if (!InParameters)
+        return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    if (foundContext == VkContexts.end())
+        return NVSDK_NGX_Result_FAIL_FeatureNotFound;
+    auto* contextData = &foundContext->second;
 
     if (state.changeBackend[handleId])
     {
@@ -1092,7 +1096,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
         }
     }
 
-    deviceContext = VkContexts[handleId].feature.get();
+    auto* deviceContext = contextData->feature.get();
+    if (!deviceContext)
+        return NVSDK_NGX_Result_FAIL_FeatureNotFound;
     state.currentFeature = deviceContext;
 
     UpscalerTimeVk::UpscaleStart(InCmdList);
@@ -1110,22 +1116,22 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
                        : nullptr;
     if (nrColor)
         InParameters->Set(NVSDK_NGX_Parameter_Color, (void*) nrColor);
-    auto upscaleResult = deviceContext->Evaluate(InCmdList, InParameters);
+    const auto evaluation = deviceContext->Evaluate(InCmdList, InParameters);
     if (nrColor)
         InParameters->Set(NVSDK_NGX_Parameter_Color, originalColor);
 
-    if (!upscaleResult)
+    UpscalerTimeVk::UpscaleEnd(InCmdList);
+    const bool failed = evaluation == FeatureEvaluation::Failed;
+    if (failed)
         ImGui::InsertNotification({ ImGuiToastType::Error, 10000, "Upscaler failed to run!" });
 
-    if ((!upscaleResult || !deviceContext->IsInited()) &&
+    if ((failed || !deviceContext->IsInited()) &&
         Config::Instance()->VulkanUpscaler.value_or_default() != Upscaler::FSR22)
     {
         state.newBackend = Upscaler::FSR22;
         state.changeBackend[handleId] = true;
         return NVSDK_NGX_Result_Success;
     }
-
-    UpscalerTimeVk::UpscaleEnd(InCmdList);
 
     // Same pass, for OptiScaler's own upscalers rather than native DLSS. Natively on Vulkan now: the
     // model exports a complete Vulkan surface and OptiScaler's vkCreateDevice hook already adds the
@@ -1140,11 +1146,11 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer 
     // Asked of the live feature rather than of the config: the config is what was requested and the
     // feature is what is actually running, and they differ for a frame after any backend change and
     // permanently after a fallback.
-    if (upscaleResult && !bridged)
+    if (evaluation == FeatureEvaluation::OutputRecorded && !bridged)
         DlssNr::EvaluateAfterUpscaleVk(InCmdList, InParameters, vkInstance, vkPD, vkDevice,
                                       rayReconstruction, nrHandled);
 
-    return upscaleResult ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail;
+    return failed ? NVSDK_NGX_Result_Fail : NVSDK_NGX_Result_Success;
 }
 
 NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown(void)

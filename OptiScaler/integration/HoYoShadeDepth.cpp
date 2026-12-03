@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "HoYoShadeDepth.h"
 #include <native/NativeSubmissionReceipt.h>
+#include <d3dcompiler.h>
 #include <cstring>
 #include <stdexcept>
 
@@ -20,6 +21,85 @@ bool FenceValid(ID3D12Fence* fence, uint64_t value) noexcept
     return fence && value && value != UINT64_MAX &&
         SUCCEEDED(fence->GetDevice(IID_PPV_ARGS(&device))) && device &&
         SUCCEEDED(device->GetDeviceRemovedReason()) && fence->GetCompletedValue() != UINT64_MAX;
+}
+constexpr char DepthTransformShader[] = R"hlsl(
+Texture2D<float> Source : register(t0);
+RWTexture2D<float> Target : register(u0);
+cbuffer Direction : register(b0) { uint Flags; }
+[numthreads(8, 8, 1)]
+void main(uint3 p : SV_DispatchThreadID)
+{
+    uint w, h;
+    Source.GetDimensions(w, h);
+    if (p.x >= w || p.y >= h) return;
+    uint y = (Flags & 2) ? h - 1 - p.y : p.y;
+    float z = Source.Load(int3(p.x, y, 0));
+    Target[p.xy] = (Flags & 1) ? 1.0 - z : z;
+}
+)hlsl";
+bool MatchesCopyView(reshade::api::device& device, reshade::api::resource resource, reshade::api::resource_view srv,
+    uint32_t width, uint32_t height, DXGI_FORMAT storage, DXGI_FORMAT typed)
+{
+    using namespace reshade::api;
+    if (!srv.handle || device.get_resource_from_view(srv).handle != resource.handle) return false;
+    const auto texture = device.get_resource_desc(resource);
+    if (texture.type != resource_type::texture_2d || texture.texture.width != width || texture.texture.height != height ||
+        texture.texture.depth_or_layers != 1 || texture.texture.levels != 1 || texture.texture.samples != 1 ||
+        static_cast<DXGI_FORMAT>(texture.texture.format) != storage) return false;
+    const auto view = device.get_resource_view_desc(srv);
+    if (view.type != resource_view_type::texture_2d || static_cast<DXGI_FORMAT>(view.format) != typed ||
+        view.texture.first_level != 0 || (view.texture.levels != 1 && view.texture.levels != UINT32_MAX) ||
+        view.texture.first_layer != 0) return false;
+    // A D3D11 TEXTURE2D view has no array fields. The SDK leaves layers at
+    // zero; the backing allocation above has already proved one layer.
+    return view.texture.layers == 1 || view.texture.layers == UINT32_MAX ||
+        (device.get_api() == device_api::d3d11 && view.texture.layers == 0);
+}
+bool PrepareTransform(reshade::api::device& device, Cache& cache)
+{
+    using namespace reshade::api;
+    if (cache.transformPipeline.handle) return true;
+    if (!device.check_format_support(format::r32_float, resource_usage::unordered_access)) return false;
+    Microsoft::WRL::ComPtr<ID3DBlob> code;
+    if (FAILED(D3DCompile(DepthTransformShader, sizeof(DepthTransformShader) - 1, "BeforeSR depth direction",
+        nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))) return false;
+    const resource_desc desc(cache.width, cache.height, 1, 1, format::r32_float, 1, memory_heap::default_,
+        resource_usage::shader_resource | resource_usage::unordered_access);
+    const resource_view_desc view(format::r32_float, 0, 1, 0, 1);
+    const pipeline_layout_param params[] {
+        constant_range{0, 0, 0, 4, shader_stage::compute},
+        descriptor_range{0, 0, 0, 1, shader_stage::compute, 1, descriptor_type::texture_shader_resource_view},
+        descriptor_range{0, 0, 0, 1, shader_stage::compute, 1, descriptor_type::texture_unordered_access_view},
+    };
+    shader_desc shader{code->GetBufferPointer(), code->GetBufferSize()};
+    const pipeline_subobject compute{pipeline_subobject_type::compute_shader, 1, &shader};
+    return device.create_resource(desc, nullptr, resource_usage::shader_resource, &cache.transformed) &&
+        device.create_resource_view(cache.transformed, resource_usage::shader_resource, view, &cache.transformedSrv) &&
+        MatchesCopyView(device, cache.transformed, cache.transformedSrv, cache.width, cache.height,
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT) &&
+        device.create_resource_view(cache.transformed, resource_usage::unordered_access, view, &cache.transformedUav) &&
+        device.create_pipeline_layout(static_cast<uint32_t>(std::size(params)), params, &cache.transformLayout) &&
+        device.create_pipeline(cache.transformLayout, 1, &compute, &cache.transformPipeline);
+}
+
+bool PrepareTransformSource(reshade::api::device& device, Cache& cache, const Access& input)
+{
+    using namespace reshade::api;
+    if (cache.transformSource.Get() == input.resource && cache.transformSourceSrv.handle) return true;
+    if (cache.transformSourceSrv.handle) device.destroy_resource_view(cache.transformSourceSrv);
+    cache.transformSourceSrv = {0};
+    cache.transformSource.Reset();
+    const resource source{reinterpret_cast<uint64_t>(input.resource)};
+    if (!device.create_resource_view(source, resource_usage::shader_resource,
+            resource_view_desc(format::r32_float, 0, 1, 0, 1), &cache.transformSourceSrv) ||
+        !MatchesCopyView(device, source, cache.transformSourceSrv, input.width, input.height,
+            cache.sourceFormat, DXGI_FORMAT_R32_FLOAT)) {
+        if (cache.transformSourceSrv.handle) device.destroy_resource_view(cache.transformSourceSrv);
+        cache.transformSourceSrv = {0};
+        return false;
+    }
+    cache.transformSource = input.resource;
+    return true;
 }
 // Source annotations are private runtime parameters, never compile definitions
 // or edits to the natural runtime's global preset. bufready_depth is standard.
@@ -100,14 +180,17 @@ public:
 bool BindTexture(reshade::api::effect_runtime* runtime,reshade::api::resource_view view,bool reversed,bool yFlipped)
 {
     if(!runtime || !view.handle)return false;
-    ResetReadiness(runtime);runtime->update_texture_bindings("DEPTH",view,view);
     bool reflected=false;
-    runtime->enumerate_texture_variables(nullptr,[&](auto* r,auto variable) {
-        reshade::api::resource_view a{0},b{0};r->get_texture_binding(variable,&a,&b);
-        reflected|=a.handle==view.handle && b.handle==view.handle;
-    });
-    Access facts;facts.reversed=reversed;facts.yFlipped=yFlipped;
-    Uniforms(runtime,reflected,&facts);return reflected;
+    try {
+        runtime->update_texture_bindings("DEPTH",view,view);
+        runtime->enumerate_texture_variables(nullptr,[&](auto* r,auto variable) {
+            reshade::api::resource_view a{0},b{0};r->get_texture_binding(variable,&a,&b);
+            reflected|=a.handle==view.handle && b.handle==view.handle;
+        });
+        Access facts;facts.reversed=reversed;facts.yFlipped=yFlipped;
+        Uniforms(runtime,reflected,&facts);
+    } catch (...) { ResetReadiness(runtime); throw; }
+    return reflected;
 }
 void ResetReadiness(reshade::api::effect_runtime* runtime)
 {
@@ -120,72 +203,139 @@ void Clear(reshade::api::effect_runtime* runtime)
     Uniforms(runtime, false, nullptr);
     runtime->update_texture_bindings("DEPTH", {0}, {0});
 }
-void Cache::Destroy(reshade::api::device* device) noexcept
+void Cache::DestroyChecked(reshade::api::device& owner)
 {
-    if (srv.handle && this->device != device) return; // never destroy a foreign SDK view
-    try { if (device && srv.handle) device->destroy_resource_view(srv); } catch (...) {}
-    try { if (device && copy.handle) device->destroy_resource(copy); } catch (...) {}
-    srv = {0}; copy = {0}; width = height = 0; sourceFormat = typedFormat = DXGI_FORMAT_UNKNOWN; this->device = nullptr;
+    if (device && device != &owner) throw std::logic_error("foreign SDK depth cache");
+    if (transformPipeline.handle) { owner.destroy_pipeline(transformPipeline); transformPipeline = {0}; }
+    if (transformLayout.handle) { owner.destroy_pipeline_layout(transformLayout); transformLayout = {0}; }
+    if (transformedUav.handle) { owner.destroy_resource_view(transformedUav); transformedUav = {0}; }
+    if (transformedSrv.handle) { owner.destroy_resource_view(transformedSrv); transformedSrv = {0}; }
+    if (transformed.handle) { owner.destroy_resource(transformed); transformed = {0}; }
+    if (transformSourceSrv.handle) { owner.destroy_resource_view(transformSourceSrv); transformSourceSrv = {0}; }
+    transformSource.Reset();
+    if (srv.handle) { owner.destroy_resource_view(srv); srv = {0}; }
+    if (copy.handle) { owner.destroy_resource(copy); copy = {0}; }
+    width = height = 0; sourceFormat = typedFormat = DXGI_FORMAT_UNKNOWN; device = nullptr;
 }
-Prepared::Prepared(const Access& input, reshade::api::device* device, reshade::api::resource_view view, Cache& cache)
-    : input_(input), device_(device), srv_(view), cache_(&cache), lifetime_(input.reader) {}
+void Cache::Destroy(reshade::api::device* owner) noexcept
+{
+    if (!owner || (device && device != owner)) return;
+    try { DestroyChecked(*owner); } catch (...) { quarantined = true; }
+}
+reshade::api::resource_view Cache::RecordCopy(reshade::api::command_list* list, reshade::api::resource source,
+    Transform transform)
+{
+    using namespace reshade::api;
+    list->barrier(copy, resource_usage::shader_resource, resource_usage::copy_dest);
+    list->copy_resource(source, copy);
+    list->barrier(copy, resource_usage::copy_dest, resource_usage::shader_resource);
+    return transform == Transform::None ? srv : RecordTransform(list, srv, transform);
+}
+
+reshade::api::resource_view Cache::RecordTransform(reshade::api::command_list* list,
+    reshade::api::resource_view source, Transform transform)
+{
+    using namespace reshade::api;
+    list->barrier(transformed, resource_usage::shader_resource, resource_usage::unordered_access);
+    const uint32_t constants[4]{static_cast<uint32_t>(transform)};
+    list->bind_pipeline(pipeline_stage::compute_shader, transformPipeline);
+    list->push_constants(shader_stage::compute, transformLayout, 0, 0, 4, constants);
+    list->push_descriptors(shader_stage::compute, transformLayout, 1,
+        {{0}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &source});
+    list->push_descriptors(shader_stage::compute, transformLayout, 2,
+        {{0}, 0, 0, 1, descriptor_type::texture_unordered_access_view, &transformedUav});
+    list->dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    if (device->get_api() == device_api::d3d11) {
+        // Release the UAV before ReShade tries to bind this resource as DEPTH.
+        const resource_view unbind{0};
+        list->push_descriptors(shader_stage::compute, transformLayout, 2,
+            {{0}, 0, 0, 1, descriptor_type::texture_unordered_access_view, &unbind});
+    }
+    list->barrier(transformed, resource_usage::unordered_access, resource_usage::shader_resource);
+    return transformedSrv;
+}
+Prepared::Prepared(const Access& input, reshade::api::device* device, Cache& cache, Transform transform, bool samplesSource)
+    : input_(input), device_(device), transform_(transform), cache_(&cache), lifetime_(input.reader), samplesSource_(samplesSource) {}
 Prepared::~Prepared()
 {
     if (lifetime_.Began() && (!lifetime_.Completed() || lifetime_.Quarantined())) cache_->quarantined = true;
 }
-void Prepared::Transition(ID3D12GraphicsCommandList* list, bool restore)
+void Prepared::Transition(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES readState, bool restore)
 {
-    if (input_.entryState == D3D12_RESOURCE_STATE_COPY_SOURCE) return;
+    if (input_.entryState == readState) return;
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = input_.resource;
     barrier.Transition.Subresource = input_.subresource;
-    barrier.Transition.StateBefore = restore ? D3D12_RESOURCE_STATE_COPY_SOURCE : input_.entryState;
-    barrier.Transition.StateAfter = restore ? input_.entryState : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barrier.Transition.StateBefore = restore ? readState : input_.entryState;
+    barrier.Transition.StateAfter = restore ? input_.entryState : readState;
     list->ResourceBarrier(1, &barrier);
 }
-bool Prepared::Begin(reshade::api::effect_runtime* runtime, reshade::api::command_list* sdkList,
-                     ID3D12GraphicsCommandList* nativeList)
+bool Prepared::Bind(reshade::api::effect_runtime* runtime, bool requireMxaoInput)
 {
+    const auto view = transform_ == Transform::None ? cache_->srv : cache_->transformedSrv;
+    if (!runtime || runtime->get_device() != device_ || cache_->quarantined || !view.handle) return false;
     ResetReadiness(runtime);
-    if (cache_->quarantined || lifetime_.Began() || !runtime || runtime->get_device() != device_ || !sdkList || sdkList->get_device() != device_ ||
-        !runtime->get_command_queue() || runtime->get_command_queue()->get_native() != reinterpret_cast<uint64_t>(input_.queue) ||
-        !nativeList || sdkList->get_native() != reinterpret_cast<uint64_t>(nativeList) ||
-        nativeList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !input_.reader->Validate(input_)) return false;
-    Microsoft::WRL::ComPtr<ID3D12Device> listOwner, queueOwner;
-    if (FAILED(nativeList->GetDevice(IID_PPV_ARGS(&listOwner))) ||
-        FAILED(input_.queue->GetDevice(IID_PPV_ARGS(&queueOwner))) || !Same(listOwner.Get(), queueOwner.Get())) return false;
-    runtime_ = runtime; list_ = sdkList; nativeList_ = nativeList;
-    if (!lifetime_.Begin()) return false; // BEFORE any potentially recorded GPU work
-    // Copy only while holding the real producer reader. DEPTH references an
-    // owned stable texture, so it can stay bound after the input is returned.
-    Transition(nativeList, false);
-    sdkList->barrier(cache_->copy, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
-    sdkList->copy_resource({reinterpret_cast<uint64_t>(input_.resource)}, cache_->copy);
-    sdkList->barrier(cache_->copy, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
-    Transition(nativeList, true);
-    restored_ = true; lifetime_.Restored();
+    bool reflectedCatalog = false;
     const auto reflected = [&] {
+        if (requireMxaoInput) {
+            const auto input = runtime->find_texture_variable("MartysMods_MXAO.fx", "DepthInputTex");
+            if (!input.handle) return false;
+            reflectedCatalog = true;
+            reshade::api::resource_view linear{}, srgb{};
+            runtime->get_texture_binding(input, &linear, &srgb);
+            return linear.handle == view.handle && srgb.handle == view.handle;
+        }
         bool bound = false;
         runtime->enumerate_texture_variables(nullptr, [&](auto* r, auto variable) {
+            reflectedCatalog = true;
             reshade::api::resource_view linear{0}, srgb{0};
             r->get_texture_binding(variable, &linear, &srgb);
-            if (linear.handle == srv_.handle && srgb.handle == srv_.handle) bound = true;
+            if (linear.handle == view.handle && srgb.handle == view.handle) bound = true;
         });
         return bound;
     };
     bool bound = reflected();
-    if (!bound) {
-        runtime->update_texture_bindings("DEPTH", srv_, srv_);
+    if (!bound && reflectedCatalog) {
+        runtime->update_texture_bindings("DEPTH", view, view);
         bound = reflected();
     }
-    Uniforms(runtime, bound, &input_);
+    if (bound) runtime_ = runtime;
     return bound;
+}
+bool Prepared::Record(reshade::api::effect_runtime* runtime, reshade::api::command_list* sdkList,
+                      ID3D12GraphicsCommandList* nativeList, ID3D12CommandQueue* recordingQueue, bool flipDepth)
+{
+    if (!runtime || runtime_ != runtime || runtime->get_device() != device_ || cache_->quarantined ||
+        !sdkList || sdkList->get_device() != device_ || !recordingQueue ||
+        recordingQueue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT || !nativeList ||
+        sdkList->get_native() != reinterpret_cast<uint64_t>(nativeList) ||
+        nativeList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !input_.reader->Validate(input_)) return false;
+    const auto* sdkQueue = runtime->get_command_queue();
+    if (!sdkQueue || sdkQueue->get_native() != reinterpret_cast<uint64_t>(recordingQueue)) return false;
+    Microsoft::WRL::ComPtr<ID3D12Device> listOwner, queueOwner, producerOwner;
+    if (FAILED(nativeList->GetDevice(IID_PPV_ARGS(&listOwner))) ||
+        FAILED(recordingQueue->GetDevice(IID_PPV_ARGS(&queueOwner))) || !Same(listOwner.Get(), queueOwner.Get()) ||
+        (recordingQueue != input_.queue && (FAILED(input_.queue->GetDevice(IID_PPV_ARGS(&producerOwner))) ||
+            !Same(queueOwner.Get(), producerOwner.Get())))) return false;
+    if (!lifetime_.Begin()) return false;
+    list_ = sdkList; nativeList_ = nativeList;
+    const auto state = samplesSource_ ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    Transition(nativeList, state, false);
+    if (samplesSource_) cache_->RecordTransform(sdkList, cache_->transformSourceSrv, transform_);
+    else cache_->RecordCopy(sdkList, {reinterpret_cast<uint64_t>(input_.resource)}, transform_);
+    Transition(nativeList, state, true);
+    restored_ = true; lifetime_.Restored();
+    Access facts;
+    facts.reversed = input_.reversed != ReversesZ(transform_);
+    facts.yFlipped = (input_.yFlipped != flipDepth) != FlipsY(transform_);
+    facts.validityPaired = input_.validityPaired;
+    Uniforms(runtime, true, &facts);
+    return true;
 }
 void Prepared::End(reshade::api::effect_runtime* runtime, reshade::api::command_list* sdkList,
                    ID3D12GraphicsCommandList* nativeList)
 {
-    if (!lifetime_.Began()) { Clear(runtime); return; }
     if (!restored_ || runtime != runtime_ || sdkList != list_ || nativeList != nativeList_ ||
         !sdkList || sdkList->get_device() != device_ || !nativeList ||
         sdkList->get_native() != reinterpret_cast<uint64_t>(nativeList)) {
@@ -200,12 +350,14 @@ bool Prepared::Complete(ID3D12Fence* fence, uint64_t value) noexcept
     return completed;
 }
 std::shared_ptr<Prepared> Prepare(const Access& a, ID3D12Device* nativeDevice,
-                                 reshade::api::device* sdkDevice, Cache& cache, reshade::api::effect_runtime* runtime)
+                                 reshade::api::device* sdkDevice, Cache& cache, reshade::api::effect_runtime* runtime,
+                                 Transform transform)
 {
     if (cache.quarantined || !a.resource || !a.reader || !nativeDevice || !sdkDevice || !a.owner || !a.generation || !a.epoch ||
         !a.queue || a.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
         !FenceValid(a.readyFence, a.readyValue) || !Compatible(a.resource->GetDesc(), a) ||
-        !a.reader->Validate(a) || sdkDevice->get_api() != reshade::api::device_api::d3d12) return {};
+        !a.reader->Validate(a) || sdkDevice->get_api() != reshade::api::device_api::d3d12 ||
+        (transform != Transform::None && a.validityPaired)) return {};
     Microsoft::WRL::ComPtr<ID3D12Device> resourceDevice;
     if (FAILED(a.resource->GetDevice(IID_PPV_ARGS(&resourceDevice))) ||
         !Same(resourceDevice.Get(), nativeDevice) || FAILED(nativeDevice->GetDeviceRemovedReason())) return {};
@@ -216,32 +368,42 @@ std::shared_ptr<Prepared> Prepare(const Access& a, ID3D12Device* nativeDevice,
     if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width != a.width ||
         desc.texture.height != a.height || desc.texture.depth_or_layers != 1 || desc.texture.levels != 1 ||
         desc.texture.samples != 1 || static_cast<DXGI_FORMAT>(desc.texture.format) != a.resource->GetDesc().Format) return {};
-    if (cache.srv.handle && cache.device != sdkDevice) return {};
-    const auto sourceFormat = a.resource->GetDesc().Format;
-    if (!cache.srv.handle || cache.width != a.width || cache.height != a.height ||
-        cache.sourceFormat != sourceFormat || cache.typedFormat != a.typedFormat) {
-        // This exact runtime is idle. Detach its old descriptor before freeing
-        // the old view, including a format/extent change after effects reload.
+    const auto storage = a.resource->GetDesc().Format;
+    const bool canSampleSource = a.typedFormat == DXGI_FORMAT_R32_FLOAT && a.sharedShaderRead && transform != Transform::None &&
+        a.entryState == D3D12_RESOURCE_STATE_COMMON &&
+        (a.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    if (!PrepareCopy(sdkDevice, runtime, cache, a.width, a.height, storage, a.typedFormat, transform)) return {};
+    const bool samplesSource = canSampleSource && PrepareTransformSource(*sdkDevice, cache, a);
+    return std::make_shared<Prepared>(a, sdkDevice, cache, transform, samplesSource);
+}
+bool PrepareCopy(reshade::api::device* sdkDevice, reshade::api::effect_runtime* runtime, Cache& cache,
+    uint32_t width, uint32_t height, DXGI_FORMAT sourceFormat, DXGI_FORMAT typedFormat, Transform transform)
+{
+    if (!sdkDevice || cache.quarantined || (cache.device && cache.device != sdkDevice) ||
+        (transform != Transform::None && !ScalarDepthView(typedFormat))) return false;
+    if (!cache.srv.handle || cache.width != width || cache.height != height ||
+        cache.sourceFormat != sourceFormat || cache.typedFormat != typedFormat) {
+        // The preceding read has retired. Revoke either DEPTH view before freeing it.
         if (cache.srv.handle) Clear(runtime);
-        cache.Destroy(sdkDevice);
-        reshade::api::resource_desc copyDesc(a.width, a.height, 1, 1,
+        cache.DestroyChecked(*sdkDevice);
+        reshade::api::resource_desc copyDesc(width, height, 1, 1,
             static_cast<reshade::api::format>(sourceFormat), 1, reshade::api::memory_heap::default_,
             reshade::api::resource_usage::shader_resource | reshade::api::resource_usage::copy_dest);
-        const reshade::api::resource_view_desc viewDesc(static_cast<reshade::api::format>(a.typedFormat), 0, 1, 0, 1);
+        const reshade::api::resource_view_desc viewDesc(static_cast<reshade::api::format>(typedFormat), 0, 1, 0, 1);
         cache.device = sdkDevice;
         if (!sdkDevice->create_resource(copyDesc, nullptr, reshade::api::resource_usage::shader_resource, &cache.copy) ||
-            !sdkDevice->create_resource_view(cache.copy, reshade::api::resource_usage::shader_resource, viewDesc, &cache.srv)) {
-            cache.Destroy(sdkDevice); return {};
+            !sdkDevice->create_resource_view(cache.copy, reshade::api::resource_usage::shader_resource, viewDesc, &cache.srv) ||
+            !MatchesCopyView(*sdkDevice, cache.copy, cache.srv, width, height, sourceFormat, typedFormat)) {
+            cache.DestroyChecked(*sdkDevice); return false;
         }
-        cache.width = a.width; cache.height = a.height; cache.sourceFormat = sourceFormat; cache.typedFormat = a.typedFormat;
+        cache.width = width; cache.height = height; cache.sourceFormat = sourceFormat; cache.typedFormat = typedFormat;
     }
-    const auto viewDesc = sdkDevice->get_resource_view_desc(cache.srv);
-    if (sdkDevice->get_resource_from_view(cache.srv).handle != cache.copy.handle ||
-        viewDesc.type != reshade::api::resource_view_type::texture_2d ||
-        static_cast<DXGI_FORMAT>(viewDesc.format) != a.typedFormat || viewDesc.texture.first_level != 0 ||
-        (viewDesc.texture.levels != 1 && viewDesc.texture.levels != UINT32_MAX) || viewDesc.texture.first_layer != 0 ||
-        (viewDesc.texture.layers != 1 && viewDesc.texture.layers != UINT32_MAX)) return {};
-    return std::make_shared<Prepared>(a, sdkDevice, cache.srv, cache);
+    if (transform != Transform::None && !PrepareTransform(*sdkDevice, cache)) {
+        Clear(runtime);
+        cache.DestroyChecked(*sdkDevice);
+        return false;
+    }
+    return true;
 }
 Input FromNative(const native::FrameInput& frame, ID3D12CommandQueue* queue, const native::SyncPoint& ready,
                  uint64_t stream, uint64_t generation) noexcept

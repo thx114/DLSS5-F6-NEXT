@@ -3,6 +3,9 @@
 #include "DlssNrFeature_Vk.h"
 #include "DlssNrFeature_Dx12.h"
 #include "PassProfiles.h"
+#include "LayerResolution.h"
+#include "NrVkRecordings.h"
+#include <hooks/VulkanwDx12_Hooks.h>
 #include "ModelScalarPolicy.h"
 
 #include <Config.h>
@@ -24,11 +27,14 @@
 #include <shaders/dlssnr/DlssNr_ExposureMeter.h>
 #include <shaders/dlssnr/DlssNr_ExposureCalibrate_Run.h>
 #include <dlssnr/DlssNrNative.h>
+#include <dlssnr/NrNvfp4.h>
+#include <dlssnr/NrFp8Dx12.h>
 #include <dlssnr/DlssNr_GameDefaults.h>
 #include <dlssnr/DlssNr_VkExtensions.h>
 #include <dlssnr/DlssNrDetailReuseHost.h>
 #include <shaders/dlssnr/DlssNrDetailReuse_Vk.h>
 #include <shaders/dlssnr/DlssNrSpatial_Vk.h>
+#include <shaders/dlssnr/DlssNr_NativeSpatialPack.h>
 #include <shaders/dlssnr/DlssNr_Spatial.h>
 #include <shaders/output_scaling/OS_Vk.h>
 #include <shaders/sgsr1/SGSR1_Vk.h>
@@ -125,6 +131,17 @@ struct VkState
     // What the model writes, the proxy it is shown, and the frame as the upscaler left it.
     OwnedImage output;
     OwnedImage scratch;
+    LayerResolution::Plan layerPlan {};
+    struct LayerPair { OwnedImage input, answer; };
+    struct LayerSlot
+    {
+        uint64_t recording {};
+        VkEvent finished {};
+        std::array<LayerPair, MaxPassCount> surfaces {};
+        bool failed {};
+    };
+    std::array<LayerSlot, 4> layerSlots {};
+    std::unique_ptr<DlssNr_Vk> layerTransfer;
     OwnedImage proxy;
     OwnedImage keep;
     OwnedImage preColor;
@@ -176,7 +193,8 @@ struct VkState
     VkQueryPool queryPool = VK_NULL_HANDLE;
     float timestampPeriod = 0.0f;
     unsigned long long timedFrames = 0;
-    std::optional<double> lastGpuTime;
+    std::atomic<double> lastGpuTime { 0.0 };
+    std::atomic<uint64_t> lastGpuTimeTick { 0 };
 
     // Whether the game hands over an exposure texture, and what it said when it did.
     bool exposureOffered = false;
@@ -304,6 +322,19 @@ void DestroyImage(OwnedImage& img)
         vkFreeMemory(g_vk.device, img.memory, nullptr);
 
     img = OwnedImage {};
+}
+
+void ReleaseLayerWorkspaces()
+{
+    g_vk.layerTransfer.reset();
+    for (auto& slot : g_vk.layerSlots)
+    {
+        for (auto& pair : slot.surfaces) { DestroyImage(pair.input); DestroyImage(pair.answer); }
+        if (slot.finished) vkDestroyEvent(g_vk.device, slot.finished, nullptr);
+        slot = {};
+    }
+    g_vk.layerPlan = {};
+    VkNrRecordings::ForgetDevice();
 }
 
 uint32_t FindMemoryTypeIndex(uint32_t typeBits, VkMemoryPropertyFlags properties)
@@ -480,14 +511,14 @@ void DestroyMeterReadback()
 // A layout transition with the access masks that go with it. Vulkan has no equivalent of D3D12's
 // state promotion, so every read and every write says which layout it needs and this is how it gets
 // there. Tracked per image so a no-op transition is not recorded.
-void Transition(VkCommandBuffer cmd, OwnedImage& img, VkImageLayout to)
+void Transition(VkCommandBuffer cmd, OwnedImage& img, VkImageLayout to, bool discard = false)
 {
-    if (img.image == VK_NULL_HANDLE || img.layout == to)
+    if (img.image == VK_NULL_HANDLE || (!discard && img.layout == to))
         return;
 
     VkImageMemoryBarrier barrier {};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.oldLayout = img.layout;
+    barrier.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : img.layout;
     barrier.newLayout = to;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -503,7 +534,7 @@ void Transition(VkCommandBuffer cmd, OwnedImage& img, VkImageLayout to)
         default: return VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         }
     };
-    barrier.srcAccessMask = access(img.layout);
+    barrier.srcAccessMask = discard ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : access(img.layout);
     barrier.dstAccessMask = access(to);
 
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
@@ -723,7 +754,14 @@ ExposureStatus GameExposureStatusVk()
     return s;
 }
 
-std::optional<double> LastGpuTimeVk() { return g_vk.lastGpuTime; }
+std::optional<double> LastGpuTimeVk()
+{
+    const auto tick = g_vk.lastGpuTimeTick.load(std::memory_order_acquire);
+    if (tick == 0 || GetTickCount64() - tick > 5000)
+        return std::nullopt;
+    const auto ms = g_vk.lastGpuTime.load(std::memory_order_relaxed);
+    return ms > 0 ? std::optional<double>(ms) : std::nullopt;
+}
 
 DetailReuseInfo DetailReuseStatusVk() { return DetailReuseVk::Published(); }
 
@@ -784,6 +822,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     }
     else if (retryStep == RetryStep::Release)
     {
+        if (!VkNrRecordings::CanDrain()) { g_vkRetry.Request(); return; }
         if (g_vk.device != VK_NULL_HANDLE && vkDeviceWaitIdle(g_vk.device) != VK_SUCCESS)
         {
             g_vk.failed = false; // Fail() keeps the first reason otherwise
@@ -1043,11 +1082,12 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         outputWidth = declaredWidth;
         outputHeight = declaredHeight;
     }
+    const bool motionLowRes = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto guides = ResolveGuideRegions(
         { depth->Resource.ImageViewInfo.Width, depth->Resource.ImageViewInfo.Height },
         { motion->Resource.ImageViewInfo.Width, motion->Resource.ImageViewInfo.Height },
         { renderWidth, renderHeight }, { outputWidth, outputHeight },
-        (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0, depthX, depthY, motionX, motionY);
+        motionLowRes, depthX, depthY, motionX, motionY);
     if (!guides.depth.valid() || !guides.motion.valid())
         return;
     const auto guideWidth = guides.depth.width, guideHeight = guides.depth.height;
@@ -1061,13 +1101,24 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     // reduced path below never runs, so the default is byte-for-byte what it was.
     // Above 1 the model supersamples (up to 2x): the proxy is enlarged, the model runs above native,
     // and superDown averages the answer back. Vulkan matches the D3D12 cap.
-    float workScale = cfg.DlssNrWorkingScale.value_or_default();
-    workScale = std::isfinite(workScale) ? std::clamp(workScale, 0.25f, 2.0f) : 1.0f;
+    const auto scales = LayerResolution::Resolve(cfg.DlssNrWorkingScale.value_or_default(),
+                                                 cfg.DlssNrPasses.value_or_default(), cfg.DlssNrLayerResolution);
+    const unsigned passes = scales.count;
+    const float workScale = scales.shared;
     const uint32_t workWidth = std::max(1u, (uint32_t) (width * workScale + 0.5f));
     const uint32_t workHeight = std::max(1u, (uint32_t) (height * workScale + 0.5f));
     const bool reduced = workWidth != width || workHeight != height;
-    const unsigned int passes = std::clamp(cfg.DlssNrPasses.value_or_default(),
-                                           1u, DlssNr::MaxPassCount);
+    if (Profiles::WantsFp8(cfg, passes))
+    {
+        for (const auto preset : { Fp8::ModelTwoDouble4k, Fp8::ModelTwoTriple4k })
+            Fp8::RefuseDx12(preset, "FP8 is not available on native Vulkan");
+        return;
+    }
+    if (Profiles::WantsNvfp4(cfg, passes))
+    {
+        Nvfp4::Refuse("NVFP4 requires D3D12 processing; native Vulkan keeps the original picture");
+        return;
+    }
 
     g_vk.instance = instance;
     g_vk.physicalDevice = physicalDevice;
@@ -1083,6 +1134,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         g_vk.physicalDevice = physicalDevice;
     }
 
+    VkNrRecordings::observing.store(true, std::memory_order_relaxed);
     if (!LoadForwarder())
         return;
 
@@ -1218,10 +1270,22 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
 
     const uint32_t modelWidth = spatial ? EdgeCompressionVk::Layout().modelW : workWidth;
     const uint32_t modelHeight = spatial ? EdgeCompressionVk::Layout().modelH : workHeight;
+    const LayerResolution::Extent grid {modelWidth, modelHeight};
+    const auto layers = LayerResolution::Layout(scales, {width, height}, grid, spatial,
+        [spatial](unsigned size, unsigned base) { return spatial ? Spatial::AlignedExtent(size, base) : size; });
+    const auto commandInfo = Vulkan_wDx12::cmdBufferStateTracker.GetNrRecordingInfo(cmdBuffer);
+    if (layers.conversions && (!commandInfo.flags || (*commandInfo.flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)))
+    {
+        static bool warned = false;
+        if (!warned) LOG_WARN("DLSS-NR Vulkan: mixed layer sizes require a tracked non-simultaneous primary command buffer");
+        warned = true;
+        g_vk.reset = true;
+        return;
+    }
 
     // Resize. The feature is built for a size and has to be rebuilt when the frame OR the working
     // size changes -- moving the slider is a rebuild, which is why it is compared here.
-    bool profileChanged = g_vk.activePasses != passes;
+    bool profileChanged = g_vk.activePasses != passes || layers.custom != g_vk.layerPlan.custom;
     for (unsigned int pass = 0; pass < passes; ++pass)
     {
         const auto profile = Profiles::EffectivePassProfile(cfg, pass);
@@ -1242,8 +1306,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         // resource that in-flight GPU work still touches is device removal (ERR_GFX_STATE, reproduced
         // on RDR2 and Enshrouded by dragging the model-resolution slider). Drain the device first.
         // Only the rare resize path reaches here, so the CPU stall is a one-off hitch, not per-frame.
-        if (g_vk.device != VK_NULL_HANDLE)
-            vkDeviceWaitIdle(g_vk.device);
+        if (g_vk.device != VK_NULL_HANDLE && (!VkNrRecordings::CanDrain() || vkDeviceWaitIdle(g_vk.device) != VK_SUCCESS)) return;
 
         if (g_vk.feature != nullptr && g_vk.release != nullptr)
         {
@@ -1257,10 +1320,17 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
             feature = nullptr;
         }
         DestroyImage(g_vk.scratch);
+        ReleaseLayerWorkspaces();
         DestroyImage(g_vk.lutScratch); // recreated at the new size when a LutFile still wants it
         g_vk.lutScratchFailed = false;
 
         const VkFormat working = VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (layers.conversions)
+        {
+            g_vk.layerTransfer = std::make_unique<DlssNr_Vk>("NR layer resolution", device, physicalDevice, true);
+            if (!g_vk.layerTransfer->IsInit()) { Fail("could not initialise layer resolution transfers"); return; }
+        }
+        g_vk.layerPlan = layers;
 
         // The meter is a fixed 64x64 whatever the frame is, so it is only built the once -- but it is
         // built alongside the rest so that a failure here is caught by the same check.
@@ -1329,6 +1399,9 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         g_vk.reset = true;
     }
 
+    const auto recording = VkNrRecordings::Track(cmdBuffer, commandInfo.pool,
+        (commandInfo.flags.value_or(0) & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0, layers.conversions != 0);
+    if (!recording) { g_vk.reset = true; return; }
     bool created = false;
     for (unsigned int pass = 0; pass < passes; ++pass)
     {
@@ -1337,7 +1410,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
             continue;
         const auto profile = Profiles::EffectivePassProfile(cfg, pass);
         const auto& tuning = profile.tuning;
-        feature = g_vk.create((void*) cmdBuffer, g_vk.capabilityParams, modelWidth, modelHeight,
+        const auto extent = layers.For(pass, grid);
+        feature = g_vk.create((void*) cmdBuffer, g_vk.capabilityParams, extent.width, extent.height,
                              (int) profile.preset, tuning.intensity,
                              (int) profile.style, tuning.structure, tuning.tone,
                              tuning.skin, tuning.autoMask ? 1 : 0, 1);
@@ -1348,7 +1422,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         }
 
         LOG_INFO("DLSS-NR Vulkan: pass {} built at {}x{} (frame {}x{}, {} SR)", pass + 1,
-                 modelWidth, modelHeight, width, height, beforeSr ? "before" : "after");
+                 extent.width, extent.height, width, height, beforeSr ? "before" : "after");
         created = true;
         g_vk.reset = true;
     }
@@ -1370,6 +1444,41 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         vkCmdSetEvent(cmdBuffer, g_vk.creationReady, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         g_vk.creationPending = true;
         return;
+    }
+
+    VkState::LayerSlot* layerWorkspace = nullptr;
+    struct LayerMarker
+    {
+        VkCommandBuffer commands;
+        VkEvent event {};
+        ~LayerMarker() { if (event) vkCmdSetEvent(commands, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }
+    } layerMarker {cmdBuffer};
+    if (layers.conversions)
+    {
+        for (auto& slot : g_vk.layerSlots)
+        {
+            if (slot.recording && slot.recording != recording && !VkNrRecordings::Closed(slot.recording)) continue;
+            if (slot.recording && slot.recording != recording && vkGetEventStatus(device, slot.finished) != VK_EVENT_SET &&
+                vkDeviceWaitIdle(device) != VK_SUCCESS) return;
+            if (slot.failed) continue;
+            VkEventCreateInfo info {VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+            if (!slot.finished && vkCreateEvent(device, &info, nullptr, &slot.finished) != VK_SUCCESS) { slot.failed = true; continue; }
+            if (slot.recording != recording && vkResetEvent(device, slot.finished) != VK_SUCCESS) return;
+            layerWorkspace = &slot;
+            break;
+        }
+        if (!layerWorkspace) { g_vk.reset = true; return; }
+        for (unsigned pass = 0; pass < passes; ++pass)
+        {
+            const auto extent = layers.custom[pass];
+            if (!extent.width || layers.owner[pass] != pass) continue;
+            auto& pair = layerWorkspace->surfaces[pass];
+            if ((!pair.input.Valid() && !CreateImage(pair.input, extent.width, extent.height, VK_FORMAT_R16G16B16A16_SFLOAT, true)) ||
+                (!pair.answer.Valid() && !CreateImage(pair.answer, extent.width, extent.height, VK_FORMAT_R16G16B16A16_SFLOAT, true)))
+            { layerWorkspace->failed = true; g_vk.reset = true; return; }
+        }
+        layerWorkspace->recording = recording;
+        layerMarker.event = layerWorkspace->finished;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1524,21 +1633,6 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     encode.Passthrough = linearHdr ? 0u : 1u;
     encode.InputEncoding = shaderConversion; // carried into the resolve, which starts as a copy
     encode.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
-    encode.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
-    encode.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
-    const auto strength = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 1.0f; };
-    encode.SkinProtection = cfg.DlssNrSkinProtection.value_or_default();
-    encode.ShowSkinMask = cfg.DlssNrShowSkinMask.value_or_default();
-    encode.SkinDetail = strength(cfg.DlssNrSkinDetail.value_or_default());
-    encode.SkinColour = cfg.DlssNrSkinToneEnabled.value_or_default() ? strength(cfg.DlssNrSkinColour.value_or_default()) : 0.0f;
-    encode.EnvironmentDetail = strength(cfg.DlssNrEnvironmentDetail.value_or_default());
-    encode.EnvironmentColour = strength(cfg.DlssNrEnvironmentColour.value_or_default());
-    encode.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
-    DlssNrLook::Fill(encode, cfg); // sampled every resolve frame, including reused model frames
-    encode.ReplaceDetailStrength = cfg.DlssNrReplaceDetailStrength.value_or_default();
-    encode.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
-    encode.MaxRatio = std::clamp(cfg.DlssNrMaxRatio.value_or_default(), 1.0f, 8.0f);
-    encode.Transfer = cfg.DlssNrTransfer.value_or_default();
     // Tone-mapped frames keep the Paper white scale; a linear HDR frame is shown at its base white point, or at the
     // white point in force when no exposure is known yet.
     encode.DebugScale = !linearHdr                ? cfg.DlssNrWhitePointScale.value_or_default()
@@ -2093,11 +2187,14 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                                                          {}, {} };
         const DlssNrSpatial_Vk::Read guideReads[3] = { {}, depthRead, motionRead };
 
+        const auto guideConstants = DlssNr::Spatial::GuidePackConstants(
+            spatialLayout, guides, gameMvX, gameMvY, width, height, renderWidth, renderHeight,
+            motionLowRes, false);
         const bool packed =
             depthRead.view != VK_NULL_HANDLE &&
             EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 100, guides, 1.0f, 1.0f),
                                               colourReads, EdgeCompressionVk::color.view, VK_NULL_HANDLE) &&
-            EdgeCompressionVk::pass->Dispatch(cmdBuffer, MakeConstants(spatialLayout, 101, guides, gameMvX, gameMvY),
+            EdgeCompressionVk::pass->Dispatch(cmdBuffer, guideConstants,
                                               guideReads, EdgeCompressionVk::depth.view, EdgeCompressionVk::motion.view);
 
         if (!packed)
@@ -2117,14 +2214,18 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
     }
     else
     {
-        // Match D3D12: preserve the game's vector encoding, then adjust only for the NR working scale.
-        mvX *= (float) workWidth / width;
-        mvY *= (float) workHeight / height;
+        // Match D3D12: nvngx_dlssnr interprets DLSSNR.MVecScale in MVecSubrect (guides.motion) pixels.
+        const auto unitScale = DlssNr::Spatial::ResolveMotionToTargetScale(
+            guides.motion.width, guides.motion.height, width, height, renderWidth, renderHeight,
+            guides.motion.width, guides.motion.height, motionLowRes, false);
+        mvX *= unitScale.x;
+        mvY *= unitScale.y;
     }
 
     OwnedImage* answer = &g_vk.output;
     OwnedImage* input = modelInput;
     int evaluated = 1;
+    bool transferFailed = false;
 
     // Reuse detail between frames (DlssNr_DetailReuse_Vk.inl): every other frame skips the model and moves the previous
     // frame's detail onto this frame's input instead. On such a frame the answer is in g_vk.output, in GENERAL.
@@ -2163,6 +2264,9 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                                                (unsigned long long) workHeight })
             revision = revision * 1000003ull ^ part;
         reuseFrame.revision = revision;
+        if (layers.conversions)
+            for (const auto extent : layers.custom)
+                reuseFrame.revision = reuseFrame.revision * 1000003ull ^ (uint64_t(extent.width) << 32 | extent.height);
     }
     reuseFrame.cmd = cmdBuffer;
     reuseFrame.device = device;
@@ -2190,6 +2294,27 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
         const bool passReset = g_vk.reset || (pass > 0 && g_vk.laterPassesNeedReset);
         Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_GENERAL);
+        const auto extent = layers.For(pass, grid);
+        const bool resized = extent != grid;
+        auto* providerInput = resized ? &layerWorkspace->surfaces[layers.owner[pass]].input : input;
+        auto* providerAnswer = resized ? &layerWorkspace->surfaces[layers.owner[pass]].answer : answer;
+        const auto transfer = [&](DlssNrMode mode, OwnedImage& source, OwnedImage& target, VkImageView reference, VkImageView base) {
+            Transition(cmdBuffer, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            Transition(cmdBuffer, target, VK_IMAGE_LAYOUT_GENERAL, mode == DlssNrMode_LayerInput);
+            DlssNrConstants params {};
+            params.Mode = mode;
+            params.Width = target.width;
+            params.Height = target.height;
+            return g_vk.layerTransfer->Dispatch(cmdBuffer, params, target.width, target.height, source.view, reference,
+                                                base, VK_NULL_HANDLE, target.view, VK_NULL_HANDLE);
+        };
+        if (resized)
+        {
+            if (!transfer(DlssNrMode_LayerInput, *input, *providerInput, VK_NULL_HANDLE, VK_NULL_HANDLE))
+            { transferFailed = true; evaluated = 0; break; }
+            Transition(cmdBuffer, *providerInput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            Transition(cmdBuffer, *providerAnswer, VK_IMAGE_LAYOUT_GENERAL, true);
+        }
         const auto profile = Profiles::EffectivePassProfile(cfg, pass);
         const auto& tuning = profile.tuning;
         void* const passFeature = pass == 0 ? g_vk.feature : g_vk.laterFeatures[pass];
@@ -2202,7 +2327,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                                     nullptr, false);
         evaluated = g_vk.evaluate(
             (void*) cmdBuffer, passFeature, g_vk.capabilityParams,
-            &input->ngx, modelDepth, spatial ? modelMotion : reusePlan.motion, &answer->ngx, modelWidth, modelHeight,
+            &providerInput->ngx, modelDepth, spatial ? modelMotion : reusePlan.motion, &providerAnswer->ngx, extent.width, extent.height,
             spatial ? modelWidth : guideWidth, spatial ? modelHeight : guideHeight,
             spatial ? modelWidth : guides.motion.width, spatial ? modelHeight : guides.motion.height,
             spatial ? 0u : guides.depth.x, spatial ? 0u : guides.depth.y,
@@ -2215,6 +2340,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                      "is off for this session");
         if (evaluated != 1)
             break;
+        if (resized && !transfer(DlssNrMode_LayerReturn, *providerAnswer, *answer, providerInput->view, input->view))
+        { transferFailed = true; evaluated = 0; break; }
         if (pass + 1 < runPasses)
         {
             input = answer;
@@ -2259,6 +2386,7 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
 
     if (evaluated != 1)
     {
+        if (transferFailed) { g_vk.reset = true; return; }
         LOG_ERROR("DLSS-NR Vulkan: evaluate returned {}", evaluated);
 
         if (spatial)
@@ -2316,6 +2444,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
 
     DlssNrConstants resolve = encode;
     resolve.Mode = DlssNrMode_Resolve;
+    DlssNrLook::FillFinal(resolve, cfg, false);
+    resolve.ModelWorkScale = (reduced && workScale < 1.0f) ? workScale : 1.0f;
 
     // Supersampling down-leg (Vulkan). Average the Nx model answer back to native with the chosen
     // filter so the resolve composites a native answer against the native proxy 1:1 -- not the single
@@ -2510,7 +2640,8 @@ static void EvaluateAtSeamVk(VkCommandBuffer cmdBuffer, NVSDK_NGX_Parameter* par
                 // it or the pair straddled a device change.
                 if (ms > 0.0 && ms < 1000.0)
                 {
-                    g_vk.lastGpuTime = ms;
+                    g_vk.lastGpuTime.store(ms, std::memory_order_relaxed);
+                    g_vk.lastGpuTimeTick.store(GetTickCount64(), std::memory_order_release);
                     // Each frame's pair is read once, so full and reused frames both land here.
                     DetailReuseVk::RecordGpuTime(ms);
                 }
@@ -2584,6 +2715,7 @@ void ReleaseNrObjects()
 
     DestroyImage(g_vk.output);
     DestroyImage(g_vk.scratch);
+    ReleaseLayerWorkspaces();
     DestroyImage(g_vk.proxy);
     DestroyImage(g_vk.proxySmall);
     DestroyImage(g_vk.outputNative);
@@ -2612,6 +2744,7 @@ void ReleaseNrObjects()
 
 void ShutdownVk(bool deviceAlive)
 {
+    VkNrRecordings::observing.store(false, std::memory_order_relaxed);
     ModelScalars::Invalidate(ModelScalars::Consumer::Vulkan);
     if (!deviceAlive)
     {
@@ -2639,6 +2772,10 @@ void ShutdownVk(bool deviceAlive)
         g_vk.queryPool = VK_NULL_HANDLE;
         g_vk.output = OwnedImage {};
         g_vk.scratch = OwnedImage {};
+        g_vk.layerTransfer.release();
+        g_vk.layerSlots = {};
+        g_vk.layerPlan = {};
+        VkNrRecordings::ForgetDevice();
         g_vk.proxy = OwnedImage {};
         g_vk.proxySmall = OwnedImage {};
         g_vk.outputNative = OwnedImage {};
@@ -2670,7 +2807,8 @@ void ShutdownVk(bool deviceAlive)
         g_vk.workHeight = 0;
         g_vk.timedFrames = 0;
         g_vk.meterFrames = 0;
-        g_vk.lastGpuTime.reset();
+        g_vk.lastGpuTimeTick.store(0, std::memory_order_release);
+        g_vk.lastGpuTime.store(0.0, std::memory_order_relaxed);
         g_vk.ngxInitialised = false;
         g_vk.floatSlotKnown = false; // the next block is a new one
         g_vk.paramsFromCore = false;
@@ -2685,8 +2823,12 @@ void ShutdownVk(bool deviceAlive)
 
     // The device is alive (real teardown): drain before freeing so nothing the GPU is still using is
     // destroyed under it, the same rule as the resize path.
-    if (g_vk.device != VK_NULL_HANDLE)
-        vkDeviceWaitIdle(g_vk.device);
+    if (g_vk.device != VK_NULL_HANDLE && (!VkNrRecordings::CanDrain() || vkDeviceWaitIdle(g_vk.device) != VK_SUCCESS))
+    {
+        LOG_WARN("DLSS-NR Vulkan: abandoning the retiring device generation with outstanding recordings");
+        ShutdownVk(false);
+        return;
+    }
 
     ReleaseNrObjects();
 
@@ -2710,7 +2852,8 @@ void ShutdownVk(bool deviceAlive)
     }
 
     g_vk.timedFrames = 0;
-    g_vk.lastGpuTime.reset();
+    g_vk.lastGpuTimeTick.store(0, std::memory_order_release);
+    g_vk.lastGpuTime.store(0.0, std::memory_order_relaxed);
 
     // Features and the parameter block are gone: NGX lets go of this device (NVSDK_NGX_VULKAN_Shutdown1).
     if (g_vk.device != VK_NULL_HANDLE && g_vk.ngxInitialised && g_vk.shutdown != nullptr)

@@ -5,18 +5,13 @@
 namespace interop {
 // The external bridge ABI is confined to this ingress adapter. TAA and ordinary
 // NGX inputs do not load/query a bridge and never fabricate a Neo frame.
-inline BeforeSrInput QueryBeforeSrInput(const void* caller, ID3D11DeviceContext* context,
+inline BeforeSrInput ReadNeoBeforeSrInput(neo::interop::QueryBeforeSrFrameV1 query, ID3D11DeviceContext* context,
     ID3D11Resource* color, ID3D11Resource* depth, ID3D11Resource* motion) noexcept {
     BeforeSrInput result;
     result.origin = SrInputOrigin::NeoBridge;
     result.query = BeforeSrQuery::Invalid;
-    if (!caller || !context || !color || !depth || !motion) return result;
+    if (!context || !color || !depth || !motion) return result;
     result.query = BeforeSrQuery::NoExport;
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-        reinterpret_cast<LPCWSTR>(caller), &module)) return result;
-    const auto query = reinterpret_cast<neo::interop::QueryBeforeSrFrameV1>(
-        GetProcAddress(module, neo::interop::k_query_before_sr_frame_v1));
     if (query) {
         neo::interop::BeforeSrFrameV1 f;
         const auto hr = query(context, color, depth, &f);
@@ -44,7 +39,17 @@ inline BeforeSrInput QueryBeforeSrInput(const void* caller, ID3D11DeviceContext*
             result.query=BeforeSrQuery::Matched;
         }
     }
-    FreeLibrary(module);
+    return result;
+}
+inline BeforeSrInput QueryBeforeSrInput(const void* caller, ID3D11DeviceContext* context,
+    ID3D11Resource* color, ID3D11Resource* depth, ID3D11Resource* motion) noexcept {
+    HMODULE module = nullptr;
+    const auto query = caller && context && color && depth && motion && GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(caller), &module) ?
+        reinterpret_cast<neo::interop::QueryBeforeSrFrameV1>(GetProcAddress(module, neo::interop::k_query_before_sr_frame_v1)) : nullptr;
+    auto result = ReadNeoBeforeSrInput(query, context, color, depth, motion);
+    if (!caller) result.query = BeforeSrQuery::Invalid;
+    if (module) FreeLibrary(module);
     return result;
 }
 } // namespace interop

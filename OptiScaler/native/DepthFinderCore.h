@@ -89,8 +89,11 @@ class DepthFinderCore
   public:
     using LogFn = std::function<void(const std::string&)>;
 
-    // Arms the hooks' counting. `log` receives the "Depth finder" lines.
+    // Serialize these transitions with BeginPresent/EndPresent on the adapter's frame owner.
+    // Started remains true during automatic upscaler stand-down; Active controls hook counting.
     void Start(LogFn log);
+    void Stop();
+    bool Started() const { return _started.load(std::memory_order_relaxed); }
     bool Active() const { return _active.load(std::memory_order_relaxed); }
 
     // Whether the adapter should copy the picked depth at all (the overlay or the motion step wants it).
@@ -206,8 +209,8 @@ class DepthFinderCore
     LogFn _log;
     HookCounters _counters;
 
-    // Whether the hooks count. Cleared while the game is seen making an upscaler call, so a game that has one pays a relaxed
-    // load per call and nothing more.
+    std::atomic<bool> _started { false };
+    // Cleared while the game calls an upscaler, so those hooks pay a relaxed load and nothing more.
     std::atomic<bool> _active { false };
     std::atomic<bool> _upscalerSeen { false };       // an upscaler call was seen within the last kQuietPresents presents
     std::atomic<uint64_t> _presentsNow { 0 };        // _presents, readable without the lock

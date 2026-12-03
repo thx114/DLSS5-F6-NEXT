@@ -11,12 +11,18 @@ class UpscalerInputsDx12
     inline static ID3D12Device* _device = nullptr;
 
   public:
+    struct FrameInputs
+    {
+        IFGFeature_Dx12* owner = nullptr;
+        dlssg::NativeSource nativeSource {};
+        DLSSG_Dx12::UpscalerColourSourcePtr colourSource;
+    };
+
     static void Init(ID3D12Device* device);
     static void Reset();
-    static dlssg::NativeSource UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
-                             IFeature_Dx12* feature);
+    static FrameInputs UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
+                                     IFeature_Dx12* feature, long sourceFrame);
     static void UpscaleEnd(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
-                           IFeature_Dx12* feature, bool succeeded=true,
-                           const DLSSG_Dx12::UpscalerColourSourcePtr& colourSource={},
-                           ID3D12Resource* evaluatedOutput=nullptr);
+                           IFeature_Dx12* feature, ID3D12Resource* recordedOutput,
+                           const FrameInputs& inputs);
 };

@@ -1,9 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <Windows.h>
+#include <string>
 
 namespace HoYoShade::CoreLoad
 {
+// ReShade reads these settings during its first LoadLibrary call.
+class LoadEnvironment
+{
+    const wchar_t* name_ = nullptr;
+    std::wstring previous_;
+    bool absent_ = false;
+public:
+    LoadEnvironment() = default;
+    LoadEnvironment(const LoadEnvironment&) = delete;
+    LoadEnvironment& operator=(const LoadEnvironment&) = delete;
+    ~LoadEnvironment() { Restore(); }
+    bool Set(const wchar_t* name, const wchar_t* value)
+    {
+        SetLastError(ERROR_SUCCESS);
+        const auto capacity = GetEnvironmentVariableW(name, nullptr, 0);
+        const auto error = GetLastError();
+        absent_ = !capacity && error == ERROR_ENVVAR_NOT_FOUND;
+        if (!capacity && !absent_ && error != ERROR_SUCCESS) return false;
+        if (capacity) {
+            previous_.resize(capacity);
+            SetLastError(ERROR_SUCCESS);
+            const auto size = GetEnvironmentVariableW(name, previous_.data(), capacity);
+            if (size >= capacity || (!size && GetLastError() != ERROR_SUCCESS)) return false;
+            previous_.resize(size);
+        }
+        if (!SetEnvironmentVariableW(name, value)) return false;
+        name_ = name;
+        return true;
+    }
+    bool Restore() noexcept
+    {
+        if (!name_) return true;
+        if (!SetEnvironmentVariableW(name_, absent_ ? nullptr : previous_.c_str())) return false;
+        name_ = nullptr;
+        return true;
+    }
+};
+
 // LoadLibrary also succeeds when another loader won the race. Only a first
 // image-load notification on this call's thread establishes F6 ownership.
 // The notification does not call other DLLs, allocate, or touch ReShade.

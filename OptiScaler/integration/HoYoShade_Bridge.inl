@@ -1,14 +1,6 @@
 // Included inside namespace HoYoShade. Source association and execution
 // placement only. GPU ownership remains with the owned-stage input lease.
 namespace {
-struct BridgeSourceEntry
-{
-    const void* wrapper = nullptr;
-    IDXGISwapChain* chain = nullptr; // wrapper withdraws before Release
-    uint64_t deviceIdentity = 0, chainDeviceIdentity = 0;
-    uint64_t generation = 0, sequence = 0, stream = 0;
-    unsigned resizing = 0;
-};
 struct BridgeSources
 {
     std::array<BridgeSourceEntry, 8> entries;
@@ -23,6 +15,23 @@ uint64_t BridgeDeviceIdentity(IUnknown* device)
 bool BridgeDeviceMatches(const BridgeSourceEntry& entry, uint64_t identity)
 {
     return identity && (identity == entry.deviceIdentity || identity == entry.chainDeviceIdentity);
+}
+void AdvanceBridgeGeneration(BridgeSourceEntry& entry) noexcept
+{
+    entry.stream = entry.sequence = 0;
+    auto& generation = Sources().generation;
+    entry.generation = generation == UINT64_MAX ? 0 : ++generation;
+}
+const BridgeSourceEntry* FindBridgeGeneration(uint64_t chain, uint64_t generation) noexcept
+{
+    if (chain && generation) for (const auto& entry : Sources().entries)
+        if (Key(entry.chain) == chain && entry.generation == generation) return &entry;
+    return nullptr;
+}
+void InvalidateBridgeChain(uint64_t chain) noexcept
+{
+    if (chain) for (auto& entry : Sources().entries)
+        if (Key(entry.chain) == chain && !entry.resizing) AdvanceBridgeGeneration(entry);
 }
 }
 void RegisterBridgeSource(const void* wrapper, IDXGISwapChain* chain, ID3D11Device* device) noexcept
@@ -54,10 +63,15 @@ void ForgetBridgeSource(const void* wrapper) noexcept
 BridgeSourceResize::BridgeSourceResize(const void* owner) noexcept : wrapper(owner)
 {
     try { std::lock_guard lock(Get().executionMutex);
-        for (auto& entry : Sources().entries) if (entry.wrapper == wrapper) {
-            entry.stream = entry.sequence = 0; ++entry.resizing;
-            entry.generation = Sources().generation == UINT64_MAX ? 0 : ++Sources().generation;
-        }
+        for (auto& entry : Sources().entries) if (entry.wrapper == wrapper) ++entry.resizing;
+    } catch (...) {}
+}
+void BridgeSourceResize::Complete(HRESULT realResult) noexcept
+{
+    if (FAILED(realResult)) return;
+    try { std::lock_guard lock(Get().executionMutex);
+        for (auto& entry : Sources().entries)
+            if (entry.wrapper == wrapper && entry.resizing) AdvanceBridgeGeneration(entry);
     } catch (...) {}
 }
 BridgeSourceResize::~BridgeSourceResize()
@@ -73,10 +87,10 @@ void BeginBeforeSrSource(ID3D11DeviceContext* context, uint64_t stream) noexcept
         if (context) context->GetDevice(&device);
         std::lock_guard lock(Get().executionMutex);
         const auto identity = BridgeDeviceIdentity(device.Get());
-        for (auto& entry : Sources().entries) if (entry.wrapper &&
+        for (auto& entry : Sources().entries) if (entry.wrapper && !entry.resizing &&
             (entry.stream == stream || BridgeDeviceMatches(entry, identity))) {
             entry.stream = stream;
-            if (!entry.resizing && entry.generation && entry.sequence != UINT64_MAX) ++entry.sequence;
+            if (entry.generation && entry.sequence != UINT64_MAX) ++entry.sequence;
         }
     } catch (...) {}
 }

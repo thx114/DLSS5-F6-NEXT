@@ -1,9 +1,13 @@
 // Not built with the precompiled header: self-contained so the host GPU test can compile it alone.
 #include "OpticalFlow_Dx12.h"
+#include "OpticalFlow_FinishedGuide_Dxil.h"
+#include "OpticalFlow_TunedGuide_Dxil.h"
+#include "OpticalFlow_Smooth_Dxil.h"
 
 #include "../native/F5LowShaderBytecode.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace
@@ -11,6 +15,7 @@ namespace
 
 constexpr uint32_t kDescriptorsPerPass = 10; // eight SRVs and two UAVs
 constexpr uint32_t kPassesPerFrame = 1 + 2 + (OpticalFlowDx12::kLevels - 1) + OpticalFlowDx12::kLevels + 1 + 1 + 1 + 1;
+constexpr uint32_t kBidirectionalPasses = OpticalFlowDx12::kLevels + 2 + 1;
 constexpr uint32_t kFramesInFlight = 8;
 constexpr DXGI_FORMAT kLumaFormat = DXGI_FORMAT_R32_FLOAT;
 constexpr DXGI_FORMAT kFlowFormat = DXGI_FORMAT_R16G16B16A16_FLOAT; // typed UAV stores of this are required of every device
@@ -37,7 +42,7 @@ OpticalFlowDx12::~OpticalFlowDx12()
     ReleaseTextures();
 
     for (ID3D12PipelineState** pso : { &_luma, &_lumaSdr, &_lumaScRgb, &_lumaPq, &_down, &_match, &_median, &_smooth,
-                                       &_visualise, &_global })
+                                       &_visualise, &_global, &_buildFinishedGuide, &_tunedFinishedGuide })
         if (*pso != nullptr)
             (*pso)->Release();
 
@@ -48,6 +53,23 @@ OpticalFlowDx12::~OpticalFlowDx12()
 }
 
 bool OpticalFlowDx12::Init(ID3D12Device* device)
+{
+    return InitPipelines(device, false);
+}
+
+bool OpticalFlowDx12::InitForFinishedPicture(ID3D12Device* device, bool bidirectional)
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL shaderModel { D3D_SHADER_MODEL_6_0 };
+    if (!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))) ||
+        shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_0)
+    {
+        _error = "finished-picture optical flow requires shader model 6.0";
+        return false;
+    }
+    return InitPipelines(device, true, bidirectional);
+}
+
+bool OpticalFlowDx12::InitPipelines(ID3D12Device* device, bool finishedPicture, bool bidirectional)
 {
     if (device == nullptr)
     {
@@ -126,17 +148,19 @@ bool OpticalFlowDx12::Init(ID3D12Device* device)
                                 Entry { "Median", &_median }, Entry { "Smooth", &_smooth },
                                 Entry { "Visualise", &_visualise }, Entry { "Global", &_global } })
     {
-        const auto* code = Compile(entry.name, &_error);
-
-        if (code == nullptr)
-            return false;
-
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso {};
         pso.pRootSignature = _rootSignature;
-        pso.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+        if (finishedPicture && entry.target == &_smooth)
+            pso.CS = { OpticalFlowSmoothDxil::Bytecode, sizeof(OpticalFlowSmoothDxil::Bytecode) };
+        else
+        {
+            const auto* code = Compile(entry.name, &_error);
+            if (!code)
+                return false;
+            pso.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+        }
 
         const HRESULT hr = device->CreateComputePipelineState(&pso, IID_PPV_ARGS(entry.target));
-        code->Release();
 
         if (FAILED(hr))
         {
@@ -182,9 +206,26 @@ bool OpticalFlowDx12::Init(ID3D12Device* device)
         return false;
     }
 
+    if (bidirectional)
+    {
+        static_assert(offsetof(Constants, sceneCutEnabled) == 17 * sizeof(uint32_t));
+        static_assert(offsetof(Constants, finishedPair) == 28 * sizeof(uint32_t));
+        static_assert(offsetof(Constants, finishedNativeVeto) == 29 * sizeof(uint32_t));
+        static_assert(offsetof(Constants, finishedHasTrust) == 30 * sizeof(uint32_t));
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso {};
+        pso.pRootSignature = _rootSignature;
+        pso.CS = { OpticalFlowFinishedGuideDxil::Bytecode, sizeof(OpticalFlowFinishedGuideDxil::Bytecode) };
+        if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&_buildFinishedGuide))))
+        {
+            _error = "creating the finished-picture guide pipeline";
+            return false;
+        }
+    }
+
     D3D12_DESCRIPTOR_HEAP_DESC heap {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = kDescriptorsPerPass * kPassesPerFrame * kFramesInFlight;
+    _heapCapacity = kDescriptorsPerPass * (kPassesPerFrame + (bidirectional ? kBidirectionalPasses : 0)) * kFramesInFlight;
+    heap.NumDescriptors = _heapCapacity;
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 
     if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&_heap))))
@@ -245,6 +286,8 @@ void OpticalFlowDx12::ReleaseTextures()
     release(_flowMedian);
     release(_globalFlow);
     release(_flow);
+    release(_reverse);
+    release(_finishedGuide);
     release(_preview);
 
     for (Tex& age : _age)
@@ -253,7 +296,8 @@ void OpticalFlowDx12::ReleaseTextures()
 
 bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
 {
-    if (width == _width && height == _height && _flow.resource != nullptr)
+    if (width == _width && height == _height && _flow.resource != nullptr && _preview.resource != nullptr &&
+        (!_buildFinishedGuide || (_reverse.resource && _finishedGuide.resource)))
         return true;
 
     // The previous work may still be reading these; a size change is rare (a resolution change) and the caller is expected
@@ -289,6 +333,11 @@ bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
         if (!CreateTexture(age, (width + 1) / 2, (height + 1) / 2, kAgeFormat, L"OpticalFlow_StillAge"))
             return false;
 
+    if (_buildFinishedGuide &&
+        (!CreateTexture(_reverse, (width + 1) / 2, (height + 1) / 2, kFlowFormat, L"OpticalFlow_Reverse") ||
+         !CreateTexture(_finishedGuide, width, height, kFlowFormat, L"OpticalFlow_FinishedGuide")))
+        return false;
+
     return CreateTexture(_flowMedian, (width + 1) / 2, (height + 1) / 2, kFlowFormat, L"OpticalFlow_FlowMedian") &&
            CreateTexture(_globalFlow, 1, 1, kFlowFormat, L"OpticalFlow_Global") &&
            CreateTexture(_flow, (width + 1) / 2, (height + 1) / 2, kFlowFormat, L"OpticalFlow_Flow") &&
@@ -322,7 +371,7 @@ void OpticalFlowDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState*
     StampBegin(list);
 
     const UINT first = _heapCursor;
-    _heapCursor = (_heapCursor + kDescriptorsPerPass) % (kDescriptorsPerPass * kPassesPerFrame * kFramesInFlight);
+    _heapCursor = (_heapCursor + kDescriptorsPerPass) % _heapCapacity;
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = _heap->GetCPUDescriptorHandleForHeapStart();
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = _heap->GetGPUDescriptorHandleForHeapStart();
@@ -348,12 +397,18 @@ void OpticalFlowDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState*
 
     for (int i = 0; i < 8; ++i)
     {
+        auto* resource = sources[i];
         D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
         srv.Format = formats[i];
+        if ((pso == _buildFinishedGuide || pso == _tunedFinishedGuide) && i >= 2 && i <= 4)
+        {
+            resource = i == 2 ? src2 : i == 3 ? src3 : src4;
+            srv.Format = i == 4 ? kStateFormat : DXGI_FORMAT_R8_UNORM;
+        }
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
-        _device->CreateShaderResourceView(sources[i], &srv, cpu);
+        _device->CreateShaderResourceView(resource, &srv, cpu);
         cpu.ptr += _descriptorSize;
     }
 
@@ -407,12 +462,16 @@ void OpticalFlowDx12::StampEnd(ID3D12GraphicsCommandList* list, ID3D12PipelineSt
                                : pso == _median                                                       ? "median"
                                : pso == _smooth                                                       ? "smooth"
                                : pso == _global                                                       ? "global"
+                               : pso == _buildFinishedGuide                                           ? "finished-guide"
                                                                                                       : "other";
 }
 
 bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* color, DXGI_FORMAT colorFormat,
                                ID3D12Resource* depth, DXGI_FORMAT depthFormat, bool depthReversed, Encoding encoding)
 {
+    _guideSourceReady = false;
+    _guideReady = false;
+    _reverseValid = false;
     if (_device == nullptr || _match == nullptr || list == nullptr || color == nullptr)
         return false;
 
@@ -467,8 +526,6 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 
     const bool history = _flowValid; // the last frame made a flow: its levels are candidates
     _flowValid = false;
-    auto& levelNow = _levelFlow[_current];
-    auto& levelBefore = _levelFlow[1 - _current];
 
     // Depth-aware matching, when there is depth.
     const bool depthMatching = _settings.depthMatching && depth != nullptr && depthFormat != DXGI_FORMAT_UNKNOWN;
@@ -477,33 +534,40 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 
     bool wroteAge = false; // the finest match wrote this frame's ages
 
-    if (_havePrevious)
+    const auto matchPair = [&](bool reverse, Tex& output)
     {
+        const auto& from = reverse ? previous : current;
+        const auto& to = reverse ? current : previous;
+        auto& levels = _levelFlow[reverse ? 1 - _current : _current];
+        const auto& historyLevels = _levelFlow[1 - _current];
+        const bool temporal = !reverse && history && _settings.useHistory;
+        const bool hasDepth = !reverse && depthMatching;
+        const bool hasGlobal = !reverse && _globalReady;
         for (int level = kLevels - 1; level >= 0; --level)
         {
             const bool coarsest = level == kLevels - 1;
 
             constants = Constants {};
-            constants.sizeX = current[level].width;
-            constants.sizeY = current[level].height;
+            constants.sizeX = from[level].width;
+            constants.sizeY = from[level].height;
             constants.radius = coarsest ? _settings.coarseRadius : _settings.radius;
             constants.hasPrediction = coarsest ? 0 : 1;
             constants.lambda = _settings.lambda;
-            constants.hasHistory = (history && _settings.useHistory) ? 1 : 0;
+            constants.hasHistory = temporal ? 1 : 0;
             constants.coarseCells = (uint32_t) std::clamp(_settings.coarseCells, 1, 9);
             constants.knee = _settings.confidenceKnee;
-            constants.depthMatching = depthMatching ? 1 : 0;
-            constants.depthX = depthMatching ? (uint32_t) depthDesc.Width : 1;
-            constants.depthY = depthMatching ? depthDesc.Height : 1;
+            constants.depthMatching = hasDepth ? 1 : 0;
+            constants.depthX = hasDepth ? (uint32_t) depthDesc.Width : 1;
+            constants.depthY = hasDepth ? depthDesc.Height : 1;
             constants.reversed = depthReversed ? 1 : 0;
-            constants.hasGlobal = _globalReady ? 1 : 0;
+            constants.hasGlobal = hasGlobal ? 1 : 0;
             constants.inverseRefinement = _settings.inverseRefinement ? 1 : 0;
             constants.sceneCutEnabled = _sceneCutRan ? 1 : 0;
             constants.zeroMargin = level == 0 ? _settings.zeroMargin : 0.0f;
             constants.zeroReach = (uint32_t) std::clamp(_settings.zeroReach, 0, 64);
             constants.scale = 1.0f / (float) (2 << level); // full-resolution pixels in this level's
-            constants.stillFrames = level == 0 ? (uint32_t) std::clamp(_settings.stillFrames, 0, 255) : 0;
-            constants.hasAge = _ageValid ? 1 : 0;
+            constants.stillFrames = !reverse && level == 0 ? (uint32_t) std::clamp(_settings.stillFrames, 0, 255) : 0;
+            constants.hasAge = !reverse && _ageValid ? 1 : 0;
             constants.stillEpsilon = _settings.stillEpsilon;
             constants.stillMargin = _settings.stillMargin;
 
@@ -514,8 +578,8 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 
             if (!coarsest)
             {
-                constants.auxX = current[level + 1].width;
-                constants.auxY = current[level + 1].height;
+                constants.auxX = from[level + 1].width;
+                constants.auxY = from[level + 1].height;
             }
 
             // The finest level reads the last frame's ages and writes this frame's (no pass of its own).
@@ -528,10 +592,10 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
                 Transition(list, _age[_current], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
 
-            Pass(list, _match, current[level].resource, kLumaFormat, previous[level].resource, kLumaFormat,
-                 coarsest ? nullptr : levelNow[level + 1].resource, kFlowFormat, levelNow[level], kFlowFormat,
-                 constants, (history && _settings.useHistory) ? levelBefore[level].resource : nullptr, kFlowFormat,
-                 depthMatching ? depth : nullptr, depthFormat, _globalReady ? _globalFlow.resource : nullptr,
+            Pass(list, _match, from[level].resource, kLumaFormat, to[level].resource, kLumaFormat,
+                 coarsest ? nullptr : levels[level + 1].resource, kFlowFormat, levels[level], kFlowFormat,
+                 constants, temporal ? historyLevels[level].resource : nullptr, kFlowFormat,
+                 hasDepth ? depth : nullptr, depthFormat, hasGlobal ? _globalFlow.resource : nullptr,
                  kFlowFormat, _sceneCutRan ? _sceneCut.Flag() : nullptr, kStateFormat);
 
             if (keepAge)
@@ -543,19 +607,23 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
         }
 
         constants = Constants {};
-        constants.sizeX = _flow.width;
-        constants.sizeY = _flow.height;
+        constants.sizeX = output.width;
+        constants.sizeY = output.height;
         constants.scale = 2.0f; // the half-resolution level's pixels to full-resolution ones
-        Pass(list, _median, levelNow[0].resource, kFlowFormat, nullptr, DXGI_FORMAT_UNKNOWN, nullptr,
+        Pass(list, _median, levels[0].resource, kFlowFormat, nullptr, DXGI_FORMAT_UNKNOWN, nullptr,
              DXGI_FORMAT_UNKNOWN, _flowMedian, kFlowFormat, constants);
 
         constants = Constants {};
-        constants.sizeX = _flow.width;
-        constants.sizeY = _flow.height;
+        constants.sizeX = output.width;
+        constants.sizeY = output.height;
         constants.radius = std::clamp(_settings.smoothRadius, 0, 4); // the shader's tile holds at most four pixels around a group
-        Pass(list, _smooth, _flowMedian.resource, kFlowFormat, current[0].resource, kLumaFormat, nullptr,
-             DXGI_FORMAT_UNKNOWN, _flow, kFlowFormat, constants);
+        Pass(list, _smooth, _flowMedian.resource, kFlowFormat, from[0].resource, kLumaFormat, nullptr,
+             DXGI_FORMAT_UNKNOWN, output, kFlowFormat, constants);
+    };
 
+    if (_havePrevious)
+    {
+        matchPair(false, _flow);
         if (_settings.globalCandidate)
         {
             // What the whole frame did, for the next one to try everywhere (see Global).
@@ -575,6 +643,14 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 
         _globalReady = _settings.globalCandidate;
         _flowValid = true;
+
+        if (_buildFinishedGuide)
+        {
+            matchPair(true, _reverse);
+            Transition(list, _reverse,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            _reverseValid = true;
+        }
     }
 
     // The flow can be read by a pixel shader too (the menu preview, a consumer's sampling).
@@ -587,6 +663,53 @@ bool OpticalFlowDx12::Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* 
 
     _current = 1 - _current;
     _havePrevious = true;
+    _guideSourceReady = _buildFinishedGuide != nullptr;
+    return true;
+}
+
+bool OpticalFlowDx12::BuildFinishedPictureGuide(ID3D12GraphicsCommandList* list, ID3D12Resource* halfHardDistrust,
+                                               ID3D12Resource* nativeVeto, DXGI_FORMAT nativeVetoFormat,
+                                               const float* tuning, bool explain)
+{
+    if (!list || !_guideSourceReady || (_flowValid && (!_reverseValid || !halfHardDistrust)))
+        return false;
+
+    const auto matches = [](ID3D12Resource* texture, uint32_t width, uint32_t height, DXGI_FORMAT format)
+    {
+        const auto desc = texture->GetDesc();
+        return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width && desc.Height == height &&
+               desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && desc.Format == format;
+    };
+
+    if ((halfHardDistrust && !matches(halfHardDistrust, _flow.width, _flow.height, DXGI_FORMAT_R8_UNORM)) ||
+        (nativeVeto && (nativeVetoFormat != DXGI_FORMAT_R8_UNORM || !matches(nativeVeto, _width, _height, nativeVetoFormat))))
+        return false;
+
+    Constants constants {};
+    constants.sizeX = _width;
+    constants.sizeY = _height;
+    constants.auxX = _flow.width;
+    constants.auxY = _flow.height;
+    constants.sceneCutEnabled = _sceneCutRan ? 1 : 0;
+    constants.finishedPair = _reverseValid ? 1 : 0;
+    constants.finishedNativeVeto = nativeVeto ? 1 : 0;
+    constants.finishedHasTrust = halfHardDistrust ? 1 : 0;
+
+    if (tuning) {
+        if (!_tunedFinishedGuide) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+            pipeline.pRootSignature = _rootSignature;
+            pipeline.CS = { nr_tuned_guide, sizeof(nr_tuned_guide) };
+            if (FAILED(_device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&_tunedFinishedGuide)))) return false;
+        }
+        constants.lambda = tuning[0]; constants.scale = tuning[1]; constants.knee = tuning[2];
+        constants.padding = explain;
+    }
+    Pass(list, tuning ? _tunedFinishedGuide : _buildFinishedGuide, _flow.resource, kFlowFormat, _reverse.resource, kFlowFormat, halfHardDistrust,
+         DXGI_FORMAT_R8_UNORM, _finishedGuide, kFlowFormat, constants, nativeVeto, nativeVetoFormat,
+         _sceneCutRan ? _sceneCut.Flag() : nullptr, kStateFormat);
+    _guideReady = true;
+    _guideSourceReady = false;
     return true;
 }
 

@@ -3,7 +3,7 @@
 cbuffer Params : register(b0)
 {
     uint mode; float exposureScale; uint width; uint height;
-    float sceneIsLinear; float unusedColour; uint unusedDebug; float maxRatio;
+    float sceneIsLinear; uint flipGainY; uint reserved; float maxRatio;
 };
 Texture2D<float4> source : register(t0);
 Texture2D<float4> reference : register(t1);
@@ -41,7 +41,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         // t0 = finished picture, t2 = log-gain carrier upscaled by private DLSS.
         // Apply bounded relative changes in linear light. This approximates the game's
         // unknown tonemapper and colour grading; no scene-linear delta is added to display code.
-        float3 carrier = original.Load(int3(id.xy, 0)).rgb;
+        uint gainRow = flipGainY != 0 ? height - 1u - id.y : id.y;
+        float3 carrier = original.Load(int3(id.x, gainRow, 0)).rgb;
         if (!all(isfinite(carrier)) || all(carrier == 0.5))
         { target[id.xy] = pixel; return; }
         float limit = clamp(maxRatio, 1.0, 8.0);

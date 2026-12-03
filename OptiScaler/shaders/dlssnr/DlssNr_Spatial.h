@@ -283,6 +283,7 @@ struct Published {
     uint32_t nativeW = 0, nativeH = 0, ordinaryW = 0, ordinaryH = 0, modelW = 0, modelH = 0;
     float scale = 1;
     Rect center{}, work{};
+    float centerX = 0, centerY = 0, workX = 0, workY = 0;
 };
 
 inline Published Publish(const Layout& layout, Status status, bool vulkan)
@@ -296,6 +297,8 @@ inline Published Publish(const Layout& layout, Status status, bool vulkan)
     if (status == Status::Active) {
         p.modelW = layout.modelW; p.modelH = layout.modelH;
         p.center = layout.centerBounds; p.work = layout.workBounds;
+        p.centerX = layout.settings.centerX; p.centerY = layout.settings.centerY;
+        p.workX = layout.settings.workX; p.workY = layout.settings.workY;
     }
     return p;
 }
@@ -308,7 +311,7 @@ inline const char* Describe(Status status)
     case Status::Off: return "off";
     case Status::Active: return "on";
     case Status::Proxy: return "not used with the driver-proxy backend";
-    case Status::GameFgInput: return "temporarily unavailable on native DLSS-G input after a device hang; NR continues";
+    case Status::GameFgInput: return "temporarily unavailable on this native DLSS-G or bridged presentation route; NR continues";
     case Status::BadSettings: return "a setting is outside its range";
     case Status::TooSmall: return "the packed picture would be under a quarter of the frame";
     case Status::NothingToCompress: return "the working size is 100% on both axes";
@@ -357,7 +360,6 @@ class Tracker
 
         layout_ = next;
         signature_ = signature;
-        valid_ = true;
 
         frame.status = next.status;
 
@@ -369,6 +371,9 @@ class Tracker
             frame.status = fallback_;
 
         frame.active = frame.status == Status::Active;
+        frame.resetHistory |= valid_ && frame.active != wasActive_;
+        wasActive_ = frame.active;
+        valid_ = true;
         const uint32_t w = frame.active ? next.modelW : 0, h = frame.active ? next.modelH : 0;
         frame.changed = frame.status != loggedStatus_ || w != loggedW_ || h != loggedH_;
         loggedStatus_ = frame.status;
@@ -389,6 +394,7 @@ class Tracker
     Status fallback_ = Status::Off;
     uint64_t signature_ = 0;
     bool valid_ = false;
+    bool wasActive_ = false;
     Status loggedStatus_ = Status::Off;
     uint32_t loggedW_ = 0, loggedH_ = 0;
 };
@@ -426,8 +432,14 @@ inline Constants MakeConstants(const Layout& layout, uint32_t mode, const GuideR
     return c;
 }
 
+inline Constants CanonicalGuidePack(const Layout& layout, uint32_t workWidth, uint32_t workHeight) {
+    const GuideRegion work {0, 0, workWidth, workHeight};
+    return MakeConstants(layout, 101, {work, work}, float(layout.nativeW) / workWidth, float(layout.nativeH) / workHeight);
+}
+
 // A point-load extraction in the existing typed guides PSO. No vector scaling, Z remap or colour transform.
-inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, bool motionFlipY) {
+inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, bool motionFlipY,
+                                 float motionOffsetX = 0.0f, float motionOffsetY = 0.0f) {
     Constants c{};
     c.mode = 104;
     c.width = std::max(regions.depth.width, regions.motion.width);
@@ -436,6 +448,8 @@ inline Constants NormalizeGuides(const GuideRegions& regions, bool depthFlipY, b
     c.depthRect[2] = static_cast<float>(regions.depth.width); c.depthRect[3] = static_cast<float>(regions.depth.height);
     c.motionRect[0] = static_cast<float>(regions.motion.x); c.motionRect[1] = static_cast<float>(regions.motion.y);
     c.motionRect[2] = static_cast<float>(regions.motion.width); c.motionRect[3] = static_cast<float>(regions.motion.height);
+    c.motionScale[0] = motionOffsetX;
+    c.motionScale[1] = motionOffsetY;
     c.padding[0] = depthFlipY ? 1.0f : 0.0f;
     c.padding[1] = motionFlipY ? 1.0f : 0.0f;
     return c;

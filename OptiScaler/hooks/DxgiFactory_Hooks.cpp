@@ -3,6 +3,7 @@
 #include <runtime/F6InputPolicy.h>
 #include <runtime/PrivateGraphicsScope.h>
 #include "DxgiFactory_Hooks.h"
+#include "FactoryHookTarget.h"
 #include "SwapchainCreateRule.h"
 #include "ProviderOutputCreation.h"
 #include "DxgiSwapchainSizing.h"
@@ -11,6 +12,7 @@
 #include "D3D12_Hooks.h"
 
 #include <Config.h>
+#include <framegen/FinalOutputEndpoint.h>
 
 #include <misc/IdentifyGpu.h>
 #include <spoofing/Dxgi_Spoofing.h>
@@ -295,7 +297,9 @@ void DxgiFactoryHooks::FactoryCreateDomain::Returned(HRESULT result, IDXGIFactor
 
 void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory)
 {
-    if (!pFactory) return;
+    const auto target = FactoryHookTarget::Resolve(pFactory);
+    if (!target) return;
+    pFactory = target.Get();
     std::lock_guard lifecycle(factoryHookMutex);
     HookOwnership::Own::Batch batch;
     const auto table = *reinterpret_cast<PVOID**>(pFactory);
@@ -354,6 +358,25 @@ void DxgiFactoryHooks::NoteCreateStatus(HRESULT result, IDXGISwapChain* swapChai
     if (creationDesc != nullptr)
         creationDesc->Windowed = fullscreen == FALSE;
     LOG_INFO("Swapchain made with status {:X}, exclusive full screen: {}", (UINT) result, fullscreen != FALSE);
+}
+
+void DxgiFactoryHooks::PublishNativeFgSwapchain(IDXGISwapChain* chain, ID3D12CommandQueue* gameQueue,
+                                               const DXGI_SWAP_CHAIN_DESC* creationDesc)
+{
+    if (!chain) return;
+    auto& state = State::Instance();
+    if (creationDesc) state.currentSwapchainDesc = *creationDesc;
+    else chain->GetDesc(&state.currentSwapchainDesc);
+
+    if (!gameQueue || state.swapchainInteropApi != SwapchainInteropApi::None || VkPresentBridge::OutputActive() ||
+        framegen::final_output::CreationScope::Active() || !state.currentFGSwapchain) return;
+    if (chain != state.currentFGSwapchain)
+    {
+        const auto identity = ComIdentity::Get(chain);
+        if (!identity || identity != ComIdentity::Get(state.currentFGSwapchain)) return;
+    }
+    state.swapchainApi = DX12;
+    LOG_INFO("Native DX12 game source: FG proxy={:X}, game queue={:X}", (size_t)chain, (size_t)gameQueue);
 }
 
 HRESULT DxgiFactoryHooks::CreateDx12BridgeSwapChain(IDXGIFactory* factory, ID3D12CommandQueue* queue,
@@ -548,7 +571,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChain(IDXGIFactory* realFactory, IUnknown* p
 
             if (FGSCResult == S_OK)
             {
-                State::Instance().currentSwapchainDesc = localDesc;
+                PublishNativeFgSwapchain(*ppSwapChain, static_cast<ID3D12CommandQueue*>(real), &localDesc);
                 return FGSCResult;
             }
         }
@@ -941,7 +964,7 @@ HRESULT DxgiFactoryHooks::CreateSwapChainForHwnd(IDXGIFactory2* realFactory, IUn
 
             if (FGSCResult == S_OK)
             {
-                ((IDXGISwapChain*) *ppSwapChain)->GetDesc(&State::Instance().currentSwapchainDesc);
+                PublishNativeFgSwapchain(*ppSwapChain, static_cast<ID3D12CommandQueue*>(real));
                 return FGSCResult;
             }
         }
