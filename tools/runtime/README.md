@@ -123,3 +123,25 @@ pwsh -NoProfile -File .\tools\runtime\Invoke-ExactGameEntry.ps1 `
 
 - 脚本首行要求**已提升权限**的会话，且 `LauncherPath` 必须是存在的绝对 exe 路径，否则在动作前就 throw。
 - 记录目录固定写到 `%TEMP%\hys-exact-entry-<guid>\`（原逻辑，未改）。
+
+## 外部注入链 helper（Invoke-F6ExternalInjectChain.ps1）
+
+用于「游戏进程内需要多个模块、且顺序有依赖」的本地链路：外部帧生成提供者必须先于宿主初始化，插件 DLL 最后加载。
+
+```powershell
+# 已在提升权限的 PowerShell 会话中运行
+pwsh -NoProfile -File .\tools\runtime\Invoke-F6ExternalInjectChain.ps1 `
+  -GameExe '<game exe absolute path>' `
+  -Entries @(
+    @{ Name='external-fg'; Path='<dll absolute path>'; DelayMs=250 },
+    @{ Name='bridge';      Path='<dll absolute path>'; DelayMs=300 },
+    @{ Name='optiscaler';  Path='<dll absolute path>'; DelayMs=600 },
+    @{ Name='plugin';      Path='<dll absolute path>'; DelayMs=0   }
+  )
+```
+
+- 只注入调用方给出的绝对路径；不发现、不复制、不改写任何 DLL，也不改启动器数据库 / profiles / 预设。
+- 启动前先校验全部必填条目，缺文件直接 throw；可选条目（`Required=$false`）缺失时跳过并记日志。
+- 日志缺省写到 `%TEMP%\f6-inject-chain-<utc>\inject-chain.log`；全部成功 exit 0，任一条失败 exit 3。
+
+**验证边界**：脚本在本仓库只做**语法与参数校验**，未在仓库内启动游戏执行；注入顺序、配置与实测数据见 [docs/F6-EXTERNAL-INJECT-20261214.md](../../docs/F6-EXTERNAL-INJECT-20261214.md)。

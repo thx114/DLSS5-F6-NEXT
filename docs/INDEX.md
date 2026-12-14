@@ -12,6 +12,7 @@
 - [Look shader 工具说明](../tools/shaders/README.md)：从既有 recipe 迁入后的调用方法和验证范围。
 - [许可与署名](../Licenses/README.md)、[主许可证](../LICENSE)。
 - [CLI 导航](../CLI.md)：启动器历史接口说明，不代表本轮已运行游戏。
+- [外部注入链](F6-EXTERNAL-INJECT-20261214.md)：外部 FG 提供者 + 插件 DLL 的有序注入、配置判据与实测边界（2026-12-14）。
 
 ## 迁移基线整理记录（2026-11-04）
 
